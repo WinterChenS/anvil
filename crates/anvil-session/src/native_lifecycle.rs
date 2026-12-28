@@ -1085,6 +1085,10 @@ pub struct NativeStructuredOutput {
     pub outcome: StructuredOutcome,
     pub summary: String,
     pub reason: Option<String>,
+    /// Optional model judgement that the page shows stored credentials are
+    /// invalid/expired and the user must update them. Only meaningful for a
+    /// `handoff` outcome; absent/false means no credential update request.
+    pub request_credential: Option<bool>,
 }
 
 /// Bounded view of the host-read async result artifact.
@@ -1244,10 +1248,18 @@ pub fn parse_structured_output(
         }
         Some(_) => return Err("structuredOutput.reason must be a string".to_string()),
     };
+    let request_credential = match object.get("requestCredential") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            return Err("structuredOutput.requestCredential must be a boolean".to_owned());
+        }
+    };
     Ok(Some(NativeStructuredOutput {
         outcome,
         summary,
         reason,
+        request_credential,
     }))
 }
 
@@ -10002,6 +10014,7 @@ mod tests {
         assert_eq!(structured.outcome, StructuredOutcome::Done);
         assert_eq!(structured.summary, "已完成");
         assert_eq!(structured.reason, None);
+        assert_eq!(structured.request_credential, None, "absent defaults to none");
 
         for (outcome, expected) in [
             ("handoff", StructuredOutcome::Handoff),
@@ -10021,6 +10034,24 @@ mod tests {
             assert_eq!(parsed.outcome, expected);
             assert_eq!(parsed.summary, "summary");
             assert_eq!(parsed.reason.as_deref(), Some("reason"));
+            assert_eq!(parsed.request_credential, None);
+        }
+
+        // Optional model-judged credential update request (handoff only).
+        for (raw, expected) in [(Some(true), Some(true)), (Some(false), Some(false)), (None, None)] {
+            let mut structured = serde_json::Map::new();
+            structured.insert("outcome".into(), json!("handoff"));
+            structured.insert("summary".into(), json!("summary"));
+            if let Some(value) = raw {
+                structured.insert("requestCredential".into(), json!(value));
+            }
+            let parsed = parse_structured_output(&json!({
+                "results": [{ "structuredOutput": Value::Object(structured) }]
+            }))
+            .expect("requestCredential parse")
+            .expect("some");
+            assert_eq!(parsed.outcome, StructuredOutcome::Handoff);
+            assert_eq!(parsed.request_credential, expected);
         }
 
         // Missing structured output / results => Ok(None) (host maps to failed).
@@ -10047,6 +10078,10 @@ mod tests {
             json!({"results": [{"structuredOutput": {"outcome": "done"}}]}),
             json!({"results": [{"structuredOutput": {"outcome": "done", "summary": 7}}]}),
             json!({"results": [{"structuredOutput": {"outcome": "done", "summary": "x", "reason": 1}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "handoff", "summary": "x", "requestCredential": "true"}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "handoff", "summary": "x", "requestCredential": 1}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "handoff", "summary": "x", "requestCredential": {}}}]}),
+            json!({"results": [{"structuredOutput": {"outcome": "handoff", "summary": "x", "requestCredential": null}}]}),
             json!({"results": [{"structuredOutput": {"outcome": "done", "summary": "a\u{0}b"}}]}),
             json!({"results": [{"structuredOutput": {
                 "outcome": "done",

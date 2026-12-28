@@ -178,7 +178,14 @@ fn native_gate_state(dir: &Path) -> (SessionState, PathBuf) {
 struct FakeOperatorState {
     tab_id: String,
     forced: Option<String>,
+    /// Sanitized credential metadata exposed as a host handoff card
+    /// (`credential_request()`, suppressed by the real operator when saved).
     credential: Option<Value>,
+    /// Latest sanitized credential metadata for a model-requested update
+    /// handoff (`credential_update_request()`).
+    credential_update: Option<Value>,
+    /// Whether an exact-origin saved credential already exists.
+    saved_credential_present: bool,
     progress: Option<OperatorProgress>,
     cleanup_calls: Vec<bool>,
 }
@@ -207,6 +214,18 @@ impl OperatorSessionHandle for FakeOperator {
 
     fn credential_request(&self) -> Option<Value> {
         self.state.lock().unwrap().credential.clone()
+    }
+
+    fn credential_update_request(&self) -> Option<Value> {
+        let state = self.state.lock().unwrap();
+        state
+            .credential_update
+            .clone()
+            .or_else(|| state.credential.clone())
+    }
+
+    fn saved_credential_present(&self) -> bool {
+        self.state.lock().unwrap().saved_credential_present
     }
 
     fn last_progress(&self) -> Option<OperatorProgress> {
@@ -581,17 +600,28 @@ fn done_data(summary: &str) -> NativeResultData {
             outcome: StructuredOutcome::Done,
             summary: summary.to_string(),
             reason: None,
+            request_credential: None,
         }),
     }
 }
 
 fn structured_data(outcome: StructuredOutcome, summary: &str, reason: Option<&str>) -> NativeResultData {
+    structured_data_with_request(outcome, summary, reason, None)
+}
+
+fn structured_data_with_request(
+    outcome: StructuredOutcome,
+    summary: &str,
+    reason: Option<&str>,
+    request_credential: Option<bool>,
+) -> NativeResultData {
     NativeResultData {
         success: Some(true),
         structured: Some(NativeStructuredOutput {
             outcome,
             summary: summary.to_string(),
             reason: reason.map(str::to_string),
+            request_credential,
         }),
     }
 }
@@ -950,6 +980,7 @@ fn terminal_observation(
     TerminalObservation {
         forced_handoff: None,
         credential_request: None,
+        saved_credential_present: false,
         state,
         state_reason: Some("fixture reason".to_string()),
         result,
@@ -1012,6 +1043,7 @@ fn terminal_mapping_matrix_never_trusts_upstream_complete_alone() {
                 outcome: StructuredOutcome::Done,
                 summary: "x".to_string(),
                 reason: None,
+                request_credential: None,
             }),
         })),
     ] {
@@ -1072,22 +1104,125 @@ fn terminal_mapping_matrix_never_trusts_upstream_complete_alone() {
         );
     }
 
-    // Model handoff without forced flag can still pass the host credential request.
+    // First-time login (no saved credential): model handoff keeps the host
+    // supplied credential card, with or without requestCredential.
+    for request_credential in [None, Some(false), Some(true)] {
+        let mut observation = terminal_observation(
+            NativeRunState::Completed,
+            Ok(Some(structured_data_with_request(
+                StructuredOutcome::Handoff,
+                "summary",
+                None,
+                request_credential,
+            ))),
+        );
+        observation.credential_request = Some(credential_request());
+        assert_eq!(
+            map_terminal_outcome(&observation),
+            BrowserTaskOutcome::Handoff {
+                summary: "summary".to_string(),
+                credential_request: Some(credential_request()),
+            },
+            "first-time login card for {request_credential:?}"
+        );
+    }
+
+    // requestCredential is only meaningful for handoff: done/blocked ignore
+    // it and never attach a card.
+    let mut done_with_request = terminal_observation(
+        NativeRunState::Completed,
+        Ok(Some(structured_data_with_request(
+            StructuredOutcome::Done,
+            "ok",
+            None,
+            Some(true),
+        ))),
+    );
+    done_with_request.credential_request = Some(credential_request());
+    done_with_request.saved_credential_present = true;
+    assert_eq!(
+        map_terminal_outcome(&done_with_request),
+        BrowserTaskOutcome::Done { summary: "ok".to_string() }
+    );
+    let mut blocked_with_request = terminal_observation(
+        NativeRunState::Completed,
+        Ok(Some(structured_data_with_request(
+            StructuredOutcome::Blocked,
+            "blocked",
+            None,
+            Some(true),
+        ))),
+    );
+    blocked_with_request.credential_request = Some(credential_request());
+    blocked_with_request.saved_credential_present = true;
+    assert_eq!(
+        map_terminal_outcome(&blocked_with_request),
+        BrowserTaskOutcome::Blocked { reason: "blocked".to_string() }
+    );
+
+    // Saved credential already provided for the exact origin: a model handoff
+    // never auto-attaches a card; only requestCredential:true attaches the
+    // sanitized update metadata (never values).
+    for (request_credential, expected) in [
+        (None, None),
+        (Some(false), None),
+        (Some(true), Some(credential_request())),
+    ] {
+        let mut observation = terminal_observation(
+            NativeRunState::Completed,
+            Ok(Some(structured_data_with_request(
+                StructuredOutcome::Handoff,
+                "登录错误",
+                Some("保存凭证登录未完成"),
+                request_credential,
+            ))),
+        );
+        observation.credential_request = Some(credential_request());
+        observation.saved_credential_present = true;
+        assert_eq!(
+            map_terminal_outcome(&observation),
+            BrowserTaskOutcome::Handoff {
+                summary: "保存凭证登录未完成".to_string(),
+                credential_request: expected,
+            },
+            "saved credential model handoff for {request_credential:?}"
+        );
+    }
+
+    // Host forced handoff uses only the forced credential request: a
+    // suppressed (None) forced request never falls back to observation
+    // metadata (saved credential present), while a kept forced request stays.
     let mut observation = terminal_observation(
         NativeRunState::Completed,
         Ok(Some(structured_data(
             StructuredOutcome::Handoff,
-            "summary",
+            "ignored",
             None,
         ))),
     );
     observation.credential_request = Some(credential_request());
+    observation.forced_handoff = Some(HandoffSnapshot {
+        reason: "已保存凭证自动填写失败，未提交登录".to_string(),
+        credential_request: None,
+    });
     assert_eq!(
         map_terminal_outcome(&observation),
         BrowserTaskOutcome::Handoff {
-            summary: "summary".to_string(),
-            credential_request: Some(credential_request()),
+            summary: "已保存凭证自动填写失败，未提交登录".to_string(),
+            credential_request: None,
         }
+    );
+    observation.forced_handoff = Some(HandoffSnapshot {
+        reason: "页面出现密码输入框，需要用户本人登录".to_string(),
+        credential_request: Some(credential_request()),
+    });
+    assert_eq!(
+        map_terminal_outcome(&observation),
+        BrowserTaskOutcome::Handoff {
+            summary: "页面出现密码输入框，需要用户本人登录".to_string(),
+            credential_request: Some(credential_request()),
+        },
+        "first-time forced handoff keeps its card"
     );
 }
 
@@ -2852,16 +2987,22 @@ fn native_flow_saved_credential_login_success_completes_without_credential_card(
 }
 
 #[test]
-fn native_flow_failed_saved_credential_reuse_hands_off_keeps_tab_and_safe_request() {
-    let reason = "已保存凭证自动填写失败，未提交登录，不会重试，需要用户接管";
+fn native_flow_failed_saved_credential_reuse_hands_off_keeps_tab_without_card() {
+    let reason = "已保存凭证自动填写失败，未提交登录；已保存凭证仍安全保存，页面已保留供接管，无需重新输入同一账号密码";
     let runtime = FakeRuntime::new();
     runtime.push_launch(LaunchScript::Immediate(Ok("run-saved-fail".to_string())));
     runtime.push_tick(TickScript::RunningAndForceHandoff {
         reason: reason.to_string(),
-        credential: Some(credential_request()),
+        credential: None,
     });
     runtime.push_tick(TickScript::Ok(completed(None)));
     runtime.set_result_data(Ok(Some(done_data("should not be used"))));
+    {
+        let operator = runtime.operator();
+        let mut state = operator.lock().unwrap();
+        state.saved_credential_present = true;
+        state.credential_update = Some(credential_request());
+    }
 
     let (_tx, rx) = mpsc::channel::<Value>();
     let mut progress = |_value: Value| {};
@@ -2871,13 +3012,58 @@ fn native_flow_failed_saved_credential_reuse_hands_off_keeps_tab_and_safe_reques
 
     assert_eq!(result["handoff"], json!(true));
     assert_eq!(result["summary"], json!(reason));
-    assert_eq!(result["credentialRequest"], credential_request());
-    for field in result["credentialRequest"]["fields"].as_array().unwrap() {
-        assert!(field.get("value").is_none(), "{field}");
-    }
+    assert!(
+        result.get("credentialRequest").is_none(),
+        "saved credential handoff must not attach a card: {result}"
+    );
     assert_eq!(runtime.cleanup_calls(), vec![true], "keep owned tab open");
     assert_eq!(runtime.stop_calls(), vec!["run-saved-fail".to_string()]);
     assert_eq!(runtime.tick_calls(), 1, "forced handoff stops before another tick");
     let serialized = serde_json::to_string(&result).unwrap();
     assert!(!serialized.contains("SYNTHETIC"), "{serialized}");
+}
+
+#[test]
+fn native_flow_saved_credential_model_handoff_card_requires_request_credential_true() {
+    for (request_credential, expects_card) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let runtime = FakeRuntime::new();
+        runtime.push_launch(LaunchScript::Immediate(Ok("run-saved-handoff".to_string())));
+        runtime.push_tick(TickScript::Ok(completed(None)));
+        runtime.set_result_data(Ok(Some(structured_data_with_request(
+            StructuredOutcome::Handoff,
+            "登录错误",
+            Some("保存凭证登录未完成，请接管页面"),
+            request_credential,
+        ))));
+        {
+            let operator = runtime.operator();
+            let mut state = operator.lock().unwrap();
+            state.saved_credential_present = true;
+            state.credential = None;
+            state.credential_update = Some(credential_request());
+        }
+
+        let (_tx, rx) = mpsc::channel::<Value>();
+        let mut progress = |_value: Value| {};
+        let spec = test_spec("登录后读取控制台");
+        let config = test_config();
+        let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("saved login handoff");
+
+        assert_eq!(result["handoff"], json!(true));
+        assert_eq!(result["summary"], json!("保存凭证登录未完成，请接管页面"));
+        if expects_card {
+            assert_eq!(result["credentialRequest"], credential_request());
+            for field in result["credentialRequest"]["fields"].as_array().unwrap() {
+                assert!(field.get("value").is_none(), "{field}");
+            }
+        } else {
+            assert!(
+                result.get("credentialRequest").is_none(),
+                "requestCredential {request_credential:?} must not attach a card: {result}"
+            );
+        }
+        assert_eq!(runtime.cleanup_calls(), vec![true]);
+        let serialized = serde_json::to_string(&result).unwrap();
+        assert!(!serialized.contains("SYNTHETIC"), "{serialized}");
+    }
 }

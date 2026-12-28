@@ -17,9 +17,10 @@ use super::host::{Host, TabState, step_params_for_target};
 use super::observation::{Observation, PageGuard, RefEntry};
 use super::operator::{
     BROWSER_OPERATOR_AGENT, BROWSER_OPERATOR_TIMEOUT_MS, BrowserOperatorHost, FailureClass,
-    MAX_OBSERVATION_RETRIES, MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS,
-    MAX_TOOL_TEXT_CHARS, OBSERVATION_RETRY_DELAY_MS, ObservationFailureClass, OperatorCore,
-    OperatorSession, SAVED_LOGIN_PREPARED_NOTICE, SAVED_LOGIN_SUBMIT_CAP_REASON,
+    LOGIN_HANDOFF_REASON, MAX_OBSERVATION_RETRIES, MAX_SAVED_LOGIN_FILL_ATTEMPTS,
+    MAX_SAVED_LOGIN_SUBMIT_ATTEMPTS, MAX_TOOL_TEXT_CHARS, OBSERVATION_RETRY_DELAY_MS,
+    ObservationFailureClass, OperatorCore, OperatorSession, SAVED_CREDENTIAL_TAKEOVER_NOTICE,
+    SAVED_LOGIN_FILL_FAILED_REASON, SAVED_LOGIN_PREPARED_NOTICE, SAVED_LOGIN_SUBMIT_CAP_REASON,
     classify_bridge_failure, classify_observation_failure, parse_request,
 };
 use super::operator_extension::{
@@ -2072,6 +2073,11 @@ fn generated_agent_extension_and_binding_are_isolated_private_and_exact() {
     assert_eq!(schema["required"], json!(["outcome", "summary"]));
     assert_eq!(schema["additionalProperties"], json!(false));
     assert_eq!(schema["properties"]["reason"]["type"], json!("string"));
+    assert_eq!(
+        schema["properties"]["requestCredential"]["type"],
+        json!("boolean"),
+        "optional model-judged credential update request"
+    );
     for (key, expected) in [
         ("allowNestedSubagents", "false"),
         ("maxSubagentDepth", "1"),
@@ -2108,6 +2114,10 @@ fn generated_agent_extension_and_binding_are_isolated_private_and_exact() {
         "不要依赖硬编码站点模板或固定选择器",
         "重新观察并换一种做法",
         "已自动填写已保存凭证",
+        "绝不要让用户重新输入同一账号密码",
+        "不要带 requestCredential 或设为 false",
+        "requestCredential\":true",
+        "首次登录且没有已保存凭证时宿主会提供凭证卡",
         "不要选择切换登录方式的标签页",
         "提交次数有上限",
         "正常工具错误",
@@ -2607,7 +2617,14 @@ fn saved_login_prepare_fills_once_returns_observation_with_notice_and_no_click()
     assert_eq!(progress.url, "https://accounts.example.test/signin");
     assert!(!progress.url.contains("URLSECRET"));
 
-    let credential = core.credential_request().expect("login credential request");
+    assert!(
+        core.credential_request().is_none(),
+        "saved credential present: host handoff never auto-attaches a card"
+    );
+    assert!(core.saved_credential_present());
+    let credential = core
+        .credential_update_request()
+        .expect("sanitized update metadata for a model-requested update");
     assert_eq!(credential["kind"], json!("credential_request"));
     assert_eq!(credential["site"], json!(SAVED_SITE));
     assert_eq!(credential["resolvedAt"], Value::Null);
@@ -2631,12 +2648,13 @@ fn saved_login_prepare_fills_once_returns_observation_with_notice_and_no_click()
     assert_no_sentinels(
         "saved login prepare outputs",
         &format!(
-            "{} {} {:?} {:?} {:?}",
+            "{} {} {:?} {:?} {:?} {:?}",
             response.1,
             follow.1,
             progress,
             core.forced_handoff(),
-            core.credential_request()
+            core.credential_request(),
+            core.credential_update_request()
         ),
     );
 }
@@ -2966,7 +2984,7 @@ fn saved_login_plain_wrong_button_allowed_page_unchanged_then_submit_succeeds() 
 }
 
 #[test]
-fn saved_login_submit_attempt_cap_forces_handoff_with_fresh_request_no_retry() {
+fn saved_login_submit_attempt_cap_forces_handoff_without_card_no_retry() {
     let scratch = scratch_dir("saved-cap");
     let db = seed_saved_credential(
         &scratch,
@@ -3001,7 +3019,9 @@ fn saved_login_submit_attempt_cap_forces_handoff_with_fresh_request_no_retry() {
             )));
         } else {
             assert!(is_handoff(&response), "attempt {attempt}: {:?}", response.1);
-            assert_eq!(reason_of(&response), SAVED_LOGIN_SUBMIT_CAP_REASON);
+            let reason = reason_of(&response);
+            assert!(reason.contains(SAVED_LOGIN_SUBMIT_CAP_REASON), "{reason}");
+            assert!(reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "{reason}");
         }
     }
     assert_eq!(
@@ -3009,11 +3029,17 @@ fn saved_login_submit_attempt_cap_forces_handoff_with_fresh_request_no_retry() {
         vec!["fill", "fill", "click", "click", "click"],
         "fills once and executes at most the capped model submit attempts"
     );
-    let credential = core.credential_request().expect("fresh credential request");
-    assert_eq!(credential["kind"], json!("credential_request"));
-    assert_eq!(credential["site"], json!(SAVED_SITE));
-    assert_eq!(credential["resolvedAt"], Value::Null);
-    for field in credential["fields"].as_array().expect("fields") {
+    assert!(
+        core.credential_request().is_none(),
+        "saved credential present: cap handoff must not attach a card"
+    );
+    let metadata = core
+        .credential_update_request()
+        .expect("sanitized metadata kept for a model-requested update");
+    assert_eq!(metadata["kind"], json!("credential_request"));
+    assert_eq!(metadata["site"], json!(SAVED_SITE));
+    assert_eq!(metadata["resolvedAt"], Value::Null);
+    for field in metadata["fields"].as_array().expect("fields") {
         assert!(field.get("value").is_none(), "{field}");
     }
     let executed_before = fake.executed().len();
@@ -3024,12 +3050,19 @@ fn saved_login_submit_attempt_cap_forces_handoff_with_fresh_request_no_retry() {
     assert_eq!(fake.observed_tabs().len(), observed_before);
     assert_no_sentinels(
         "submit cap handoff",
-        &format!("{} {} {:?} {:?}", follow.1, follow.1, core.last_progress(), core.credential_request()),
+        &format!(
+            "{} {} {:?} {:?} {:?}",
+            follow.1,
+            follow.1,
+            core.last_progress(),
+            core.credential_request(),
+            core.credential_update_request()
+        ),
     );
 }
 
 #[test]
-fn saved_login_login_error_returns_to_model_with_card_not_handoff() {
+fn saved_login_login_error_returns_to_model_without_auto_card_not_handoff() {
     let scratch = scratch_dir("saved-login-error");
     let db = seed_saved_credential(
         &scratch,
@@ -3072,7 +3105,13 @@ fn saved_login_login_error_returns_to_model_with_card_not_handoff() {
     assert!(text.contains("密码错误"), "{text}");
     assert!(text.contains("提交后页面仍显示登录表单"), "{text}");
     assert!(text.contains("判断错误/验证"), "{text}");
-    let credential = core.credential_request().expect("model handoff attaches card");
+    assert!(
+        core.credential_request().is_none(),
+        "saved credential present: model handoff without requestCredential gets no card"
+    );
+    let credential = core
+        .credential_update_request()
+        .expect("sanitized metadata kept for a model requestCredential:true update");
     assert_eq!(credential["kind"], json!("credential_request"));
     assert_eq!(credential["site"], json!(SAVED_SITE));
     assert_eq!(credential["resolvedAt"], Value::Null);
@@ -3081,12 +3120,18 @@ fn saved_login_login_error_returns_to_model_with_card_not_handoff() {
     }
     assert_no_sentinels(
         "login error model decision",
-        &format!("{} {:?} {:?}", response.1, core.last_progress(), core.credential_request()),
+        &format!(
+            "{} {:?} {:?} {:?}",
+            response.1,
+            core.last_progress(),
+            core.credential_request(),
+            core.credential_update_request()
+        ),
     );
 }
 
 #[test]
-fn saved_login_otp_captcha_or_invalid_url_after_submit_forces_structural_handoff_with_card() {
+fn saved_login_otp_captcha_or_invalid_url_after_submit_forces_structural_handoff_without_card() {
     enum AfterPage {
         Otp,
         Captcha,
@@ -3160,7 +3205,14 @@ fn saved_login_otp_captcha_or_invalid_url_after_submit_forces_structural_handoff
         let reason = reason_of(&response);
         let expected = ["验证", "验证码", "地址"][index];
         assert!(reason.contains(expected), "case {index}: {reason}");
-        let credential = core.credential_request().expect("fresh credential request");
+        assert!(reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "case {index}: {reason}");
+        assert!(
+            core.credential_request().is_none(),
+            "case {index}: saved credential present: structural handoff must not attach a card"
+        );
+        let credential = core
+            .credential_update_request()
+            .expect("sanitized metadata kept for a model-requested update");
         assert_eq!(credential["kind"], json!("credential_request"), "case {index}");
         assert_eq!(credential["site"], json!(SAVED_SITE), "case {index}");
         assert_eq!(credential["resolvedAt"], Value::Null, "case {index}");
@@ -3177,12 +3229,13 @@ fn saved_login_otp_captcha_or_invalid_url_after_submit_forces_structural_handoff
         assert_no_sentinels(
             &format!("saved login structural post-submit case {index}"),
             &format!(
-                "{} {} {:?} {:?} {:?}",
+                "{} {} {:?} {:?} {:?} {:?}",
                 response.1,
                 follow.1,
                 core.last_progress(),
                 core.forced_handoff(),
-                core.credential_request()
+                core.credential_request(),
+                core.credential_update_request()
             ),
         );
     }
@@ -3264,7 +3317,7 @@ fn saved_login_settles_bounded_async_spa_observations_then_dashboard() {
 }
 
 #[test]
-fn saved_login_fill_failure_forces_handoff_fresh_request_no_retry_or_secret() {
+fn saved_login_fill_failure_after_retry_hands_off_without_card_no_retry_or_secret() {
     let scratch = scratch_dir("saved-fill-fail");
     let db = seed_saved_credential(
         &scratch,
@@ -3275,8 +3328,15 @@ fn saved_login_fill_failure_forces_handoff_fresh_request_no_retry_or_secret() {
         ],
     );
     let fake = FakeHost::new();
-    fake.push_observation(Ok(saved_login_base()));
-    fake.push_observation(Ok(saved_login_base()));
+    fake.push_observation(Ok(saved_login_base())); // initial snapshot
+    fake.push_observation(Ok(saved_login_base())); // email fill attempt 1 observe
+    fake.push_reply(failure_reply(
+        "stale_ref",
+        "not_delivered",
+        "safe",
+        "stale ref after bridge guard",
+    ));
+    fake.push_observation(Ok(saved_login_base())); // bounded retry observe
     fake.push_reply(failure_reply(
         "confirmation_required",
         "not_delivered",
@@ -3288,13 +3348,43 @@ fn saved_login_fill_failure_forces_handoff_fresh_request_no_retry_or_secret() {
     assert!(is_handoff(&response), "{:?}", response.1);
     assert!(core.forced_handoff().is_some());
     let reason = reason_of(&response);
-    assert!(reason.contains("失败") || reason.contains("确认"), "{reason}");
-    assert_eq!(fake.executed_methods(), vec!["fill"]);
-    let credential = core.credential_request().expect("fresh request");
-    assert_eq!(credential["kind"], json!("credential_request"));
-    assert_eq!(credential["resolvedAt"], Value::Null);
-    assert_eq!(credential["site"], json!(SAVED_SITE));
-    for field in credential["fields"].as_array().expect("fields") {
+    assert!(reason.contains(SAVED_LOGIN_FILL_FAILED_REASON), "{reason}");
+    assert!(reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "{reason}");
+    assert!(!reason.contains("凭证卡"), "{reason}");
+    let executed = fake.executed();
+    assert_eq!(
+        executed.len(),
+        MAX_SAVED_LOGIN_FILL_ATTEMPTS as usize,
+        "bounded retry: at most two fill attempts for the same field, then handoff"
+    );
+    assert_eq!(
+        executed.iter().map(|step| step.method.as_str()).collect::<Vec<_>>(),
+        vec!["fill", "fill"]
+    );
+    for step in &executed {
+        assert_eq!(step.tab_id, OWNED);
+        assert_eq!(
+            step.params,
+            json!({ "ref": "@1", "value": SAVED_EMAIL_SENTINEL }),
+            "retry re-observes/re-verifies and fills the same field"
+        );
+    }
+    assert_eq!(
+        fake.observed_tabs().len(),
+        3,
+        "initial + attempt 1 observe + retry observe"
+    );
+    assert!(
+        core.credential_request().is_none(),
+        "saved credential present: fill failure handoff must not attach a card"
+    );
+    let metadata = core
+        .credential_update_request()
+        .expect("sanitized metadata kept for a model-requested update");
+    assert_eq!(metadata["kind"], json!("credential_request"));
+    assert_eq!(metadata["resolvedAt"], Value::Null);
+    assert_eq!(metadata["site"], json!(SAVED_SITE));
+    for field in metadata["fields"].as_array().expect("fields") {
         assert!(field.get("value").is_none(), "{field}");
     }
     let executed_before = fake.executed().len();
@@ -3306,12 +3396,106 @@ fn saved_login_fill_failure_forces_handoff_fresh_request_no_retry_or_secret() {
     assert_no_sentinels(
         "saved login fill failure",
         &format!(
-            "{} {} {:?} {:?} {:?}",
+            "{} {} {:?} {:?} {:?} {:?}",
             response.1,
             follow.1,
             core.last_progress(),
             core.forced_handoff(),
-            core.credential_request()
+            core.credential_request(),
+            core.credential_update_request()
+        ),
+    );
+}
+
+#[test]
+fn saved_login_fill_retry_succeeds_then_model_submits() {
+    let scratch = scratch_dir("saved-fill-retry");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("email", SAVED_EMAIL_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(saved_login_base())); // initial snapshot
+    fake.push_observation(Ok(saved_login_base())); // email fill attempt 1 observe
+    fake.push_reply(failure_reply(
+        "guard_stale",
+        "not_delivered",
+        "safe",
+        "stale guard on first fill",
+    ));
+    fake.push_observation(Ok(saved_login_base())); // email fill retry observe
+    fake.push_observation(Ok(saved_login_base())); // password fill observe
+    fake.push_observation(Ok(login_page_with_submit(
+        "doc-1",
+        "snap-4",
+        "@31",
+        "@32",
+        "@33",
+        "登录",
+    ))); // post-fill verification
+    let mut core = saved_core(&fake, &db);
+    let prepared = call(&mut core, "snapshot", json!({}));
+    assert_eq!(prepared.0, 200);
+    assert_eq!(prepared.1["ok"], json!(true), "{:?}", prepared.1);
+    assert!(!is_handoff(&prepared), "{:?}", prepared.1);
+    assert!(core.forced_handoff().is_none());
+    let text = text_of(&prepared);
+    assert!(text.contains(SAVED_LOGIN_PREPARED_NOTICE), "{text}");
+    let executed = fake.executed();
+    assert_eq!(
+        executed.iter().map(|step| step.method.as_str()).collect::<Vec<_>>(),
+        vec!["fill", "fill", "fill"],
+        "failed fill + bounded retry + remaining password fill"
+    );
+    assert_eq!(
+        executed[0].params,
+        json!({ "ref": "@1", "value": SAVED_EMAIL_SENTINEL })
+    );
+    assert_eq!(
+        executed[1].params,
+        json!({ "ref": "@1", "value": SAVED_EMAIL_SENTINEL }),
+        "retry uses the freshly verified ref"
+    );
+    assert_eq!(
+        executed[2].params,
+        json!({ "ref": "@2", "value": SAVED_PASSWORD_SENTINEL })
+    );
+    assert_eq!(fake.observed_tabs().len(), 5, "initial + 3 fill observes + verify");
+    assert!(core.credential_request().is_none());
+    assert!(core.credential_update_request().is_some());
+
+    // The model chooses the submit control after the retried prepare.
+    fake.push_observation(Ok(login_page_with_submit(
+        "doc-1",
+        "snap-5",
+        "@31",
+        "@32",
+        "@33",
+        "登录",
+    )));
+    fake.push_observation(Ok(saved_dashboard_with_menus()));
+    let response = call(&mut core, "click", json!({ "ref": "@33" }));
+    assert_eq!(response.1["ok"], json!(true), "{:?}", response.1);
+    assert!(!is_handoff(&response), "{:?}", response.1);
+    assert_eq!(
+        fake.executed_methods(),
+        vec!["fill", "fill", "fill", "click"]
+    );
+    assert!(text_of(&response).contains("控制台"), "{}", text_of(&response));
+    assert!(core.credential_request().is_none());
+    assert_no_sentinels(
+        "saved login fill retry success",
+        &format!(
+            "{} {} {:?} {:?} {:?}",
+            prepared.1,
+            response.1,
+            core.last_progress(),
+            core.credential_request(),
+            core.credential_update_request()
         ),
     );
 }
@@ -3495,7 +3679,14 @@ fn saved_login_origin_document_or_guard_mismatch_aborts_without_wrong_origin_fil
             reason.contains("来源") || reason.contains("文档") || reason.contains("守卫"),
             "case {index}: {reason}"
         );
-        let credential = core.credential_request().expect("fresh request");
+        assert!(reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "case {index}: {reason}");
+        assert!(
+            core.credential_request().is_none(),
+            "case {index}: saved credential present: mismatch handoff must not attach a card"
+        );
+        let credential = core
+            .credential_update_request()
+            .expect("sanitized metadata kept for a model-requested update");
         assert_eq!(credential["resolvedAt"], Value::Null, "case {index}");
         for field in credential["fields"].as_array().expect("fields") {
             assert!(field.get("value").is_none());
@@ -3561,7 +3752,13 @@ fn saved_login_hidden_or_lost_target_aborts_and_hands_off_without_retry() {
             "{label}"
         );
         assert!(fake.executed_methods().iter().all(|method| method == "fill"));
-        let credential = core.credential_request().expect("fresh request");
+        assert!(
+            core.credential_request().is_none(),
+            "{label}: saved credential present: host block handoff must not attach a card"
+        );
+        let credential = core
+            .credential_update_request()
+            .expect("sanitized metadata kept for a model-requested update");
         assert_eq!(credential["resolvedAt"], Value::Null);
         let before = fake.executed().len();
         let follow = call(&mut core, "snapshot", json!({}));
@@ -3620,6 +3817,10 @@ fn saved_login_unavailable_captcha_otp_incomplete_or_wrong_origin_falls_back_unt
     assert!(is_handoff(&response), "{:?}", response.1);
     assert!(fake_captcha.executed().is_empty());
     assert_eq!(fake_captcha.observed_tabs().len(), 1, "no extra host observe");
+    assert!(
+        core_captcha.credential_request().is_none(),
+        "saved credential present: captcha handoff must not attach a card"
+    );
     assert_no_sentinels("captcha fallback", &format!("{}", response.1));
 
     // OTP field present with saved OTP: still never auto-attempted.
@@ -3643,7 +3844,13 @@ fn saved_login_unavailable_captcha_otp_incomplete_or_wrong_origin_falls_back_unt
     assert!(is_handoff(&response), "{:?}", response.1);
     assert!(fake_otp.executed().is_empty());
     assert_eq!(fake_otp.observed_tabs().len(), 1);
-    let credential = core_otp.credential_request().expect("request with otp");
+    assert!(
+        core_otp.credential_request().is_none(),
+        "saved credential present: OTP handoff must not attach a card"
+    );
+    let credential = core_otp
+        .credential_update_request()
+        .expect("sanitized metadata with otp kept for a model-requested update");
     assert!(credential["fields"]
         .as_array()
         .expect("fields")
@@ -3663,6 +3870,10 @@ fn saved_login_unavailable_captcha_otp_incomplete_or_wrong_origin_falls_back_unt
     assert!(is_handoff(&response), "{:?}", response.1);
     assert!(fake_sensitive.executed().is_empty());
     assert_eq!(fake_sensitive.observed_tabs().len(), 1);
+    assert!(
+        core_sensitive.credential_request().is_none(),
+        "saved credential present: sensitive-page handoff must not attach a card"
+    );
     assert_no_sentinels("sensitive fallback", &format!("{}", response.1));
 
     // Incomplete saved credential -> fallback handoff without host actions.
@@ -3673,7 +3884,13 @@ fn saved_login_unavailable_captcha_otp_incomplete_or_wrong_origin_falls_back_unt
     assert!(is_handoff(&response), "{:?}", response.1);
     assert!(fake_incomplete.executed().is_empty());
     assert_eq!(fake_incomplete.observed_tabs().len(), 1);
-    let credential = core_incomplete.credential_request().expect("fresh request");
+    assert!(
+        core_incomplete.credential_request().is_none(),
+        "saved credential present (incomplete): host handoff must not attach a card"
+    );
+    let credential = core_incomplete
+        .credential_update_request()
+        .expect("sanitized metadata kept for a model-requested update");
     assert_eq!(credential["resolvedAt"], Value::Null);
     assert_eq!(credential["site"], json!(SAVED_SITE));
     assert_no_sentinels("incomplete fallback", &format!("{}", response.1));
@@ -3744,7 +3961,15 @@ fn operator_session_with_credentials_success_clears_handoff_and_hides_secret_end
     assert!(!text.contains("控制台"), "{text}");
     let prepared_status = session.status_snapshot();
     assert!(prepared_status.forced_handoff.is_none());
-    assert!(prepared_status.credential_request.is_some(), "card attached for model handoff");
+    assert!(
+        prepared_status.credential_request.is_none(),
+        "saved credential present: no auto-attached card"
+    );
+    assert!(session.saved_credential_present());
+    assert!(
+        session.credential_update_request().is_some(),
+        "sanitized metadata stays available for a model-requested update"
+    );
     let progress = session.last_progress().expect("progress");
     assert_eq!(progress.notice.as_deref(), Some(SAVED_LOGIN_PREPARED_NOTICE));
     assert_eq!(progress.url, "https://accounts.example.test/signin");
@@ -3787,7 +4012,7 @@ fn operator_session_with_credentials_success_clears_handoff_and_hides_secret_end
 }
 
 #[test]
-fn operator_session_with_credentials_structural_handoff_attaches_sanitized_request() {
+fn operator_session_with_credentials_structural_handoff_suppresses_card_and_keeps_metadata() {
     let data_dir = scratch_dir("session-saved-fail");
     let db = seed_saved_credential(
         &data_dir,
@@ -3829,17 +4054,25 @@ fn operator_session_with_credentials_structural_handoff_attaches_sanitized_reque
     assert_eq!(fake.executed_methods(), vec!["fill", "fill", "click"]);
     let forced = session.forced_handoff().expect("forced handoff");
     assert!(forced.contains("二次验证"), "{forced}");
-    let request = session.credential_request().expect("fresh request");
+    assert!(forced.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "{forced}");
+    assert!(
+        session.credential_request().is_none(),
+        "saved credential present: structural handoff must not attach a card"
+    );
+    assert!(session.saved_credential_present());
+    let request = session
+        .credential_update_request()
+        .expect("sanitized metadata kept for a model-requested update");
     assert_eq!(request["kind"], json!("credential_request"));
     assert_eq!(request["site"], json!(SAVED_SITE));
     assert_eq!(request["resolvedAt"], Value::Null);
     assert!(request["requestId"].is_string());
     let handoff = session.take_handoff().expect("handoff snapshot");
     assert_eq!(handoff.reason, forced);
-    assert_eq!(handoff.credential_request.as_ref(), Some(&request));
+    assert_eq!(handoff.credential_request, None);
 
-    // The existing finish_browser_task sanitizer produces the unresolved card
-    // attachment without any value-bearing keys or synthetic secret.
+    // The sanitizer still turns model-requested update metadata into an
+    // unresolved card without any value-bearing keys or synthetic secret.
     let attachment = crate::superbot::credential::sanitize_runner_request(
         &request,
         "task-saved-fail",
@@ -3861,11 +4094,67 @@ fn operator_session_with_credentials_structural_handoff_attaches_sanitized_reque
     assert_eq!(fake.executed().len(), executed_before);
 
     let status = session.status_snapshot();
+    assert!(status.credential_request.is_none());
     let observable = format!(
         "{} {} {:?} {:?} {:?} {}",
         reply, follow, status, session.last_progress(), forced, attachment_text
     );
     assert_no_sentinels("session saved login failure outputs", &observable);
+    session.cleanup(true);
+    assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
+    drop(session);
+    assert_eq!(fake.cleanups().len(), 1);
+}
+
+#[test]
+fn operator_session_first_time_login_forced_handoff_still_attaches_sanitized_request() {
+    let data_dir = scratch_dir("session-first-time");
+    let fake = FakeHost::new();
+    fake.push_observation(Ok(saved_login_base()));
+    let session = OperatorSession::prepare_with_credentials(fake.clone(), &data_dir, None)
+        .expect("prepare session");
+
+    let (code, reply) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200, "{reply}");
+    assert_eq!(reply["handoff"], json!(true), "{reply}");
+    assert!(!session.saved_credential_present());
+    assert!(
+        fake.executed().is_empty(),
+        "no saved credential: host never fills; card lets the user supply credentials"
+    );
+    let request = session
+        .credential_request()
+        .expect("first-time login forced handoff attaches a card");
+    assert_eq!(request["kind"], json!("credential_request"));
+    assert_eq!(request["site"], json!(SAVED_SITE));
+    assert_eq!(request["resolvedAt"], Value::Null);
+    for field in request["fields"].as_array().expect("fields") {
+        assert!(field.get("value").is_none(), "{field}");
+    }
+    let handoff = session.take_handoff().expect("handoff snapshot");
+    assert_eq!(handoff.credential_request.as_ref(), Some(&request));
+    let reason = handoff.reason;
+    assert!(reason.contains(LOGIN_HANDOFF_REASON), "{reason}");
+    assert!(!reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "{reason}");
+
+    let attachment = crate::superbot::credential::sanitize_runner_request(
+        &request,
+        "task-first-time",
+        1_700_000_000_000,
+    )
+    .expect("sanitized attachment");
+    assert_eq!(attachment["requestId"], json!("cred-task-first-time"));
+    assert_eq!(attachment["site"], json!(SAVED_SITE));
+    assert_no_sentinels("first-time attachment", &attachment.to_string());
+
+    let executed_before = fake.executed().len();
+    let observed_before = fake.observed_tabs().len();
+    let (code, follow) = session_request(&session, r#"{"method":"snapshot","params":{}}"#);
+    assert_eq!(code, 200, "{follow}");
+    assert_eq!(follow["handoff"], json!(true));
+    assert_eq!(fake.executed().len(), executed_before);
+    assert_eq!(fake.observed_tabs().len(), observed_before);
+
     session.cleanup(true);
     assert_eq!(fake.cleanups(), vec![(OWNED.to_string(), true)]);
     drop(session);
@@ -4098,10 +4387,18 @@ fn saved_login_waits_for_submit_navigation_and_handoffs_when_commit_times_out() 
             .all(|event| event != "observe"),
         "no settle observation may run after a failed navigation commit wait: {events:?}"
     );
-    let credential = core.credential_request().expect("fresh request");
+    assert!(
+        core.credential_request().is_none(),
+        "saved credential present: navigation timeout handoff must not attach a card"
+    );
+    let credential = core
+        .credential_update_request()
+        .expect("sanitized metadata kept for a model-requested update");
     assert_eq!(credential["resolvedAt"], Value::Null);
     assert_eq!(credential["site"], json!(SAVED_SITE));
     assert_eq!(credential["fields"].as_array().expect("fields").len(), 2);
+    let reason = reason_of(&response);
+    assert!(reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE), "{reason}");
     assert_no_sentinels("navigation timeout handoff", &format!("{}", response.1));
 }
 

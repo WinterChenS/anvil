@@ -198,9 +198,15 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "不要循环重复派发同一任务",
         "除非用户明确要求或给出实质不同的新方案",
         "接管浏览器页面、填写凭证卡",
+        "结果带有凭证卡时（首次登录没有已保存凭证，或浏览器操作员判断已保存凭证无效并请求更新）",
+        "请用户在凭证卡填写或更新一次并保存",
         "保存成功后宿主事件会自动继续或重新派发浏览器任务",
         "不要让用户再到聊天里重复发送账号或密码",
-        "若宿主已自动填写已保存凭证但登录仍未完成",
+        "若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡",
+        "Super Bot 专属浏览器页面已保留供用户直接接管",
+        "不要让用户重新填写凭证卡",
+        "只有在页面显示账号或密码错误/过期、确需更新凭证时",
+        "下一条消息可发送更新后的站点地址与账号/密码",
         "不要声称页面字段没有被填写",
         "浏览器子代理会复用 Super Bot 自己在上一次浏览器任务中保留的专属隔离标签页",
         "用户要求在当前 Super Bot 浏览器页面继续操作",
@@ -260,9 +266,36 @@ fn task_prompt_guidance_reinforces_dynamic_planning_and_model_planned_login() {
         "不编造成功",
         "宿主自动填写已保存凭证后，由 browser-operator 根据实时页面观察选择登录提交控件并判断结果",
         "只有真实结果返回后才向用户汇报",
+        "handoff 说明用户需要接管页面，结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值）",
+        "若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡",
+        "Super Bot 专属浏览器页面已保留供用户直接接管",
+        "不要让用户重新填写凭证卡或在聊天里重新发送同一凭证",
+        "只有页面显示账号或密码错误/过期、确需更新凭证时",
+        "只有真实结果返回后才向用户汇报",
     ] {
         assert!(guidance.contains(expected), "missing guidance phrase: {expected}");
     }
+}
+
+#[test]
+fn prompts_condition_card_guidance_on_attachment_and_never_request_reentry() {
+    for (label, prompt) in [
+        ("system", pi::SYSTEM_PROMPT),
+        ("task-guidance", super::TASK_PROMPT_GUIDANCE),
+    ] {
+        assert!(prompt.contains("结果没有附带凭证卡"), "{label}");
+        assert!(prompt.contains("不要让用户重新填写凭证卡"), "{label}");
+        assert!(prompt.contains("自动登录未完成"), "{label}");
+        assert!(
+            !prompt.contains("可接管页面或在凭证卡更新后重试"),
+            "{label}: unconditional card-update retry wording must be gone"
+        );
+    }
+    // The card branch keeps the one-time fill/update and auto-continue wording.
+    assert!(pi::SYSTEM_PROMPT.contains("结果带有凭证卡时"));
+    assert!(pi::SYSTEM_PROMPT.contains("请用户在凭证卡填写或更新一次并保存"));
+    assert!(super::TASK_PROMPT_GUIDANCE.contains("结果附带凭证卡时再说明可填写或更新凭证卡"));
+    assert!(super::TASK_PROMPT_GUIDANCE.contains("凭证卡保存成功后宿主事件会自动继续或重试任务"));
 }
 
 #[test]
@@ -469,9 +502,13 @@ fn prompt_context_keeps_terminal_browser_ids_statuses_and_redacts_details() {
         "只有 queued/running 的实时任务可以 steer 或 stop",
         "handoff/completed/failed/stopped 是终态，不能 steer/stop",
         "不得声称仍在运行",
-        "handoff 说明用户需要接管页面或填写凭证卡",
+        "handoff 说明用户需要接管页面，结果附带凭证卡时再说明可填写或更新凭证卡",
         "凭证卡保存成功后宿主事件会自动继续或重试任务",
         "不要让用户再到聊天里重复发送凭证",
+        "若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡",
+        "Super Bot 专属浏览器页面已保留供用户直接接管",
+        "不要让用户重新填写凭证卡或在聊天里重新发送同一凭证",
+        "只有页面显示账号或密码错误/过期、确需更新凭证时",
         "浏览器子代理会复用 Super Bot 自己保留的专属隔离标签页",
         "用户要求在当前 Super Bot 页面或刚才的页面继续操作时照常派发 browser 任务",
         "不要让用户重新打开或重发",

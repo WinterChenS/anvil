@@ -92,9 +92,28 @@ const ALLOWED_TOP_KEYS: &[&str] = &["method", "params"];
 /// hands submit planning back to the browser-operator model (never a value).
 pub(super) const SAVED_LOGIN_PREPARED_NOTICE: &str =
     "已自动填写已保存凭证；请查看快照并选择登录提交控件（browser click 提交按钮或 browser press Enter），再观察结果决定下一步";
+/// Bounded host `fill` attempts per saved login field: one retry after a
+/// transient bridge/guard/page error (two attempts total; no secret logged).
+pub(super) const MAX_SAVED_LOGIN_FILL_ATTEMPTS: u32 = 2;
+/// Legacy host handoff phrase when a password field needs a human login. It
+/// is replaced by [`SAVED_CREDENTIAL_LOGIN_INCOMPLETE_REASON`] whenever the
+/// exact-origin saved credential already exists.
+pub(super) const LOGIN_HANDOFF_REASON: &str = "页面出现密码输入框，需要用户本人登录";
+/// Base reason when a saved credential already exists but auto-login did not
+/// complete (never asks the user to re-enter the same credentials).
+pub(super) const SAVED_CREDENTIAL_LOGIN_INCOMPLETE_REASON: &str =
+    "自动登录尚未完成，已保存凭证未能自动完成登录";
+/// Forced-handoff suffix once an exact-origin saved credential exists: state
+/// that the saved credential is safe and the page is kept for takeover, and
+/// never instruct the user to re-enter the same accounts or fill a card.
+pub(super) const SAVED_CREDENTIAL_TAKEOVER_NOTICE: &str =
+    "已保存凭证仍安全保存，页面已保留供接管，无需重新输入同一账号密码";
 /// Structural handoff reason when the bounded model submit attempts are spent.
 pub(super) const SAVED_LOGIN_SUBMIT_CAP_REASON: &str =
-    "登录提交后页面仍显示登录表单，已达到提交次数上限，需要用户接管";
+    "登录提交后页面仍显示登录表单，已达到提交次数上限";
+/// Saved-credential host failure reason once the bounded fill retry is spent.
+pub(super) const SAVED_LOGIN_FILL_FAILED_REASON: &str =
+    "已保存凭证自动填写失败，未提交登录";
 
 /// Bounded host progress for one browser task (B3 task detail source).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -616,6 +635,11 @@ pub(super) struct OperatorCore<H: Host> {
     tab_id: String,
     observation: Option<Observation>,
     forced_handoff: Option<String>,
+    /// Latest sanitized credential metadata (site + observed field metadata,
+    /// never values) from login observations. Exposed as a handoff card by
+    /// `credential_request()` only when no exact-origin saved credential
+    /// exists, and as `credential_update_request()` for a model-requested
+    /// `requestCredential:true` update handoff.
     credential_request: Option<Value>,
     steps: u64,
     last_progress: Option<OperatorProgress>,
@@ -623,6 +647,16 @@ pub(super) struct OperatorCore<H: Host> {
     /// Host catalog database used for exact-origin saved credential lookup;
     /// `None` disables reuse and preserves the existing password handoff.
     credential_database: Option<PathBuf>,
+    /// Whether the exact-origin saved credential presence was already checked
+    /// once for this task (never re-read/decrypt every snapshot).
+    saved_credential_checked: bool,
+    /// True once the user already supplied/saved a credential for the exact
+    /// origin of this task's login page. Then no host handoff attaches an
+    /// automatic credential card; only the model may request an update.
+    saved_credential_present: bool,
+    /// The single loaded saved credential kept between the presence check and
+    /// `prepare_saved_login` (host memory only, never serialized/logged).
+    saved_credential: Option<SavedCredential>,
     /// At most one saved-credential host fill attempt per browser task/page.
     saved_login_attempted: bool,
     /// Model-driven saved-login phase (Prepared/Submitted/Done) when a saved
@@ -660,6 +694,9 @@ impl<H: Host> OperatorCore<H> {
             last_progress: None,
             cleaned: false,
             credential_database,
+            saved_credential_checked: false,
+            saved_credential_present: false,
+            saved_credential: None,
             saved_login_attempted: false,
             saved_login_phase: None,
             saved_login_submit_attempts: 0,
@@ -680,8 +717,26 @@ impl<H: Host> OperatorCore<H> {
         self.forced_handoff.clone()
     }
 
+    /// Sanitized credential metadata a host handoff may attach as a card.
+    /// Suppressed once an exact-origin saved credential exists: the user
+    /// already supplied credentials, so host handoffs never ask again.
     pub(super) fn credential_request(&self) -> Option<Value> {
+        if self.saved_credential_present {
+            None
+        } else {
+            self.credential_request.clone()
+        }
+    }
+
+    /// Latest sanitized credential metadata (site + observed field metadata,
+    /// never values) kept for a model-requested credential update handoff.
+    pub(super) fn credential_update_request(&self) -> Option<Value> {
         self.credential_request.clone()
+    }
+
+    /// Whether an exact-origin saved credential exists for this task.
+    pub(super) fn saved_credential_present(&self) -> bool {
+        self.saved_credential_present
     }
 
     pub(super) fn last_progress(&self) -> Option<OperatorProgress> {
@@ -748,6 +803,42 @@ impl<H: Host> OperatorCore<H> {
         }
     }
 
+    /// Check the exact-origin saved credential presence at most once per task
+    /// on the first password-bearing observation. The loaded value stays in
+    /// host memory only (`self.saved_credential`) so `prepare_saved_login` does
+    /// not decrypt again on every snapshot; later observations only read the
+    /// cached boolean.
+    fn note_saved_credential_presence(&mut self, observation: &Observation) {
+        if self.saved_credential_checked || !observation.has_password {
+            return;
+        }
+        self.saved_credential_checked = true;
+        let loaded =
+            SavedCredential::for_observation(self.credential_database.as_deref(), observation);
+        self.saved_credential_present = loaded.is_some();
+        self.saved_credential = loaded;
+    }
+
+    /// Handoff reason for this core. With an exact-origin saved credential
+    /// present, the legacy re-login phrase becomes an "auto-login incomplete"
+    /// message and every forced handoff states that the saved credential is
+    /// safe and the kept page is for takeover; the user is never asked to
+    /// re-enter the same account/password or fill a card.
+    fn saved_credential_handoff_reason(&self, reason: &str) -> String {
+        if !self.saved_credential_present {
+            return reason.to_string();
+        }
+        if reason.contains(SAVED_CREDENTIAL_TAKEOVER_NOTICE) {
+            return reason.to_string();
+        }
+        let base = if reason == LOGIN_HANDOFF_REASON {
+            SAVED_CREDENTIAL_LOGIN_INCOMPLETE_REASON
+        } else {
+            reason
+        };
+        format!("{base}；{SAVED_CREDENTIAL_TAKEOVER_NOTICE}")
+    }
+
     fn record_progress(
         &mut self,
         method: &str,
@@ -799,9 +890,12 @@ impl<H: Host> OperatorCore<H> {
         )
     }
 
-    /// Force a handoff: keep the first reason, record the observation and a
-    /// host-derived credential request when the page shows a password field,
-    /// and answer with a bounded handoff-required response.
+    /// Force a handoff: keep the first reason, record the observation and the
+    /// latest sanitized credential metadata when the page shows a password
+    /// field, and answer with a bounded handoff-required response. A card is
+    /// attached by [`Self::credential_request`] only when no exact-origin
+    /// saved credential exists, so a user who already supplied credentials is
+    /// never asked again.
     pub(super) fn force_handoff(
         &mut self,
         method: &str,
@@ -900,6 +994,7 @@ impl<H: Host> OperatorCore<H> {
         observation: Observation,
     ) -> Option<(u16, Value)> {
         if observation.has_password {
+            self.note_saved_credential_presence(&observation);
             if let Some(request) = observation.credential_request("", unix_millis()) {
                 self.credential_request = Some(request);
             }
@@ -938,22 +1033,28 @@ impl<H: Host> OperatorCore<H> {
                     // password-field/keyword handoff here.
                     None
                 }
-                Some(SavedLoginPhase::Done) => Some(self.force_structured_login_handoff(
-                    method,
-                    &password_handoff
-                        .unwrap_or_else(|| "页面出现密码输入框，需要用户本人登录".to_owned()),
-                    &observation,
-                )),
+                Some(SavedLoginPhase::Done) => {
+                    let base = if self.saved_credential_present {
+                        String::from("页面再次要求登录，需要用户接管")
+                    } else {
+                        password_handoff
+                            .unwrap_or_else(|| String::from(LOGIN_HANDOFF_REASON))
+                    };
+                    Some(self.force_structured_login_handoff(method, &base, &observation))
+                }
                 None => {
                     if !self.saved_login_attempted {
                         match self.prepare_saved_login(&observation) {
-                            SavedLoginPrepOutcome::Unavailable => Some(self.force_handoff(
-                                method,
-                                &password_handoff.unwrap_or_else(|| {
-                                    "页面出现密码输入框，需要用户本人登录".to_owned()
-                                }),
-                                None,
-                            )),
+                            SavedLoginPrepOutcome::Unavailable => {
+                                let base = if self.saved_credential_present {
+                                    String::from(SAVED_CREDENTIAL_LOGIN_INCOMPLETE_REASON)
+                                } else {
+                                    password_handoff
+                                        .unwrap_or_else(|| String::from(LOGIN_HANDOFF_REASON))
+                                };
+                                let reason = self.saved_credential_handoff_reason(&base);
+                                Some(self.force_handoff(method, &reason, None))
+                            }
                             SavedLoginPrepOutcome::Prepared(filled) => {
                                 if let Some(request) =
                                     filled.credential_request("", unix_millis())
@@ -977,13 +1078,14 @@ impl<H: Host> OperatorCore<H> {
                             )),
                         }
                     } else {
-                        Some(self.force_handoff(
-                            method,
-                            &password_handoff.unwrap_or_else(|| {
-                                "页面出现密码输入框，需要用户本人登录".to_owned()
-                            }),
-                            None,
-                        ))
+                        let base = if self.saved_credential_present {
+                            String::from(SAVED_CREDENTIAL_LOGIN_INCOMPLETE_REASON)
+                        } else {
+                            password_handoff
+                                .unwrap_or_else(|| String::from(LOGIN_HANDOFF_REASON))
+                        };
+                        let reason = self.saved_credential_handoff_reason(&base);
+                        Some(self.force_handoff(method, &reason, None))
                     }
                 }
             }
@@ -1011,14 +1113,17 @@ impl<H: Host> OperatorCore<H> {
         }
     }
 
-    /// Force a structural login handoff with a fresh host-derived unresolved
-    /// credential request from the latest login observation (never values).
+    /// Force a structural login handoff with fresh host-derived sanitized
+    /// credential metadata from the latest login observation (never values),
+    /// a saved-credential-aware reason, and no auto-attached card once an
+    /// exact-origin saved credential exists.
     fn force_structured_login_handoff(
         &mut self,
         method: &str,
         reason: &str,
         latest: &Observation,
     ) -> (u16, Value) {
+        let reason = self.saved_credential_handoff_reason(reason);
         let fresh = if latest.has_password {
             latest.credential_request("", unix_millis())
         } else {
@@ -1030,7 +1135,7 @@ impl<H: Host> OperatorCore<H> {
         if let Some(request) = fresh {
             self.credential_request = Some(request);
         }
-        self.force_handoff(method, reason, Some(latest.clone()))
+        self.force_handoff(method, &reason, Some(latest.clone()))
     }
 
     /// Host-only saved-credential fill preparation. Returns `Unavailable`
@@ -1041,10 +1146,20 @@ impl<H: Host> OperatorCore<H> {
     /// the page. The filled (pre-submit verified) observation is returned to
     /// the model for submit planning.
     fn prepare_saved_login(&mut self, base: &Observation) -> SavedLoginPrepOutcome {
-        let Some(saved) =
-            SavedCredential::for_observation(self.credential_database.as_deref(), base)
-        else {
-            return SavedLoginPrepOutcome::Unavailable;
+        // The presence check loaded the credential once for this task; reuse
+        // it here (no second decrypt). The reload fallback only covers a
+        // direct call that bypassed the observation-time check.
+        let saved = match self.saved_credential.take() {
+            Some(saved) => saved,
+            None => {
+                let Some(saved) =
+                    SavedCredential::for_observation(self.credential_database.as_deref(), base)
+                else {
+                    return SavedLoginPrepOutcome::Unavailable;
+                };
+                self.saved_credential_present = true;
+                saved
+            }
         };
         let fills = match saved.fill_refs_for_observation(base) {
             Ok(fills) => fills,
@@ -1053,7 +1168,7 @@ impl<H: Host> OperatorCore<H> {
         if base.page_guard().is_none() || base.document_id.is_empty() {
             self.saved_login_attempted = true;
             return SavedLoginPrepOutcome::Failed {
-                reason: "登录页缺少文档/快照守卫，未自动填写，交还用户".to_string(),
+                reason: String::from("登录页缺少文档/快照守卫，未自动填写"),
                 observation: base.clone(),
             };
         }
@@ -1062,65 +1177,74 @@ impl<H: Host> OperatorCore<H> {
         self.saved_login_submit_attempts = 0;
 
         for fill in &fills {
-            if let Some(reason) = self.host_block_reason() {
-                return SavedLoginPrepOutcome::Failed {
-                    reason,
-                    observation: base.clone(),
-                };
-            }
-            let fresh = match self.observe_with_pointer() {
-                Ok(observation) => observation,
-                Err(error) => {
+            let mut attempt = 1u32;
+            loop {
+                if let Some(reason) = self.host_block_reason() {
                     return SavedLoginPrepOutcome::Failed {
-                        reason: format!(
-                            "自动填写前无法重新观察登录页（{}），已安全中止，需要用户接管",
-                            bounded_text(&error, 120)
-                        ),
+                        reason,
                         observation: base.clone(),
                     };
                 }
-            };
-            if let Some(reason) = self.host_block_reason() {
-                return SavedLoginPrepOutcome::Failed {
-                    reason,
-                    observation: fresh,
-                };
-            }
-            let fresh_fills =
-                match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
-                    Ok(fresh_fills) => fresh_fills,
-                    Err(reason) => {
+                let fresh = match self.observe_with_pointer() {
+                    Ok(observation) => observation,
+                    Err(error) => {
                         return SavedLoginPrepOutcome::Failed {
-                            reason,
-                            observation: fresh,
+                            reason: format!(
+                                "自动填写前无法重新观察登录页（{}），已安全中止",
+                                bounded_text(&error, 120)
+                            ),
+                            observation: base.clone(),
                         };
                     }
                 };
-            let Some(fresh_fill) = fresh_fills.iter().find(|candidate| candidate.key == fill.key)
-            else {
-                return SavedLoginPrepOutcome::Failed {
-                    reason: "登录页字段已变化，已中止自动填写，交还用户".to_string(),
-                    observation: fresh,
+                if let Some(reason) = self.host_block_reason() {
+                    return SavedLoginPrepOutcome::Failed {
+                        reason,
+                        observation: fresh,
+                    };
+                }
+                let fresh_fills =
+                    match verified_login_fills(&fresh, &base_document_id, &saved, &fills) {
+                        Ok(fresh_fills) => fresh_fills,
+                        Err(reason) => {
+                            return SavedLoginPrepOutcome::Failed {
+                                reason,
+                                observation: fresh,
+                            };
+                        }
+                    };
+                let Some(fresh_fill) =
+                    fresh_fills.iter().find(|candidate| candidate.key == fill.key)
+                else {
+                    return SavedLoginPrepOutcome::Failed {
+                        reason: String::from("登录页字段已变化，已中止自动填写"),
+                        observation: fresh,
+                    };
                 };
-            };
-            let step = Step {
-                method: "fill".to_string(),
-                params: json!({ "ref": fresh_fill.ref_id, "value": fresh_fill.value }),
-                tab_id: self.tab_id.clone(),
-            };
-            let reply = self.host.execute(&step);
-            if let Some(reason) = self.host_block_reason() {
-                return SavedLoginPrepOutcome::Failed {
-                    reason,
-                    observation: fresh,
+                let step = Step {
+                    method: String::from("fill"),
+                    params: json!({ "ref": fresh_fill.ref_id, "value": fresh_fill.value }),
+                    tab_id: self.tab_id.clone(),
                 };
-            }
-            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-                return SavedLoginPrepOutcome::Failed {
-                    reason: "已保存凭证自动填写失败，未提交登录，不会重试，需要用户接管"
-                        .to_string(),
-                    observation: fresh,
-                };
+                let reply = self.host.execute(&step);
+                if let Some(reason) = self.host_block_reason() {
+                    return SavedLoginPrepOutcome::Failed {
+                        reason,
+                        observation: fresh,
+                    };
+                }
+                if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                    break;
+                }
+                if attempt >= MAX_SAVED_LOGIN_FILL_ATTEMPTS {
+                    return SavedLoginPrepOutcome::Failed {
+                        reason: String::from(SAVED_LOGIN_FILL_FAILED_REASON),
+                        observation: fresh,
+                    };
+                }
+                // Bounded retry: the next loop re-observes and re-validates
+                // the same document/origin/fields before retrying this fill.
+                attempt = attempt.saturating_add(1);
             }
         }
 
@@ -1626,6 +1750,17 @@ impl<H: Host + Send + 'static> OperatorSession<H> {
         self.lock_core().credential_request()
     }
 
+    /// Latest sanitized credential metadata for a model-requested update
+    /// handoff (`requestCredential:true`); never carries values.
+    pub(super) fn credential_update_request(&self) -> Option<Value> {
+        self.lock_core().credential_update_request()
+    }
+
+    /// Whether an exact-origin saved credential exists for this task.
+    pub(super) fn saved_credential_present(&self) -> bool {
+        self.lock_core().saved_credential_present()
+    }
+
     /// Snapshot of the forced handoff + credential request. Idempotent: the
     /// host-side record is not cleared, so repeated observer polls see the
     /// same handoff until the session is cleaned up.
@@ -1717,6 +1852,17 @@ impl BrowserOperatorHost {
 
     pub(crate) fn credential_request(&self) -> Option<Value> {
         self.inner.credential_request()
+    }
+
+    /// Latest sanitized credential metadata for a model-requested update
+    /// handoff (`requestCredential:true`); never carries values.
+    pub(crate) fn credential_update_request(&self) -> Option<Value> {
+        self.inner.credential_update_request()
+    }
+
+    /// Whether an exact-origin saved credential exists for this task.
+    pub(crate) fn saved_credential_present(&self) -> bool {
+        self.inner.saved_credential_present()
     }
 
     /// Forced handoff snapshot (reason + host-derived credential request if

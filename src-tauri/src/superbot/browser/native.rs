@@ -145,6 +145,11 @@ pub(super) trait OperatorSessionHandle {
     fn forced_handoff(&self) -> Option<String>;
     fn take_handoff(&self) -> Option<OperatorHandoff>;
     fn credential_request(&self) -> Option<Value>;
+    /// Latest sanitized credential metadata (site + observed fields, never
+    /// values) for a model-requested credential update handoff.
+    fn credential_update_request(&self) -> Option<Value>;
+    /// Whether an exact-origin saved credential already exists for this task.
+    fn saved_credential_present(&self) -> bool;
     fn last_progress(&self) -> Option<OperatorProgress>;
     /// Idempotent terminal cleanup; `keep_open` is true only for a handoff.
     fn cleanup(&self, keep_open: bool);
@@ -165,6 +170,14 @@ impl OperatorSessionHandle for BrowserOperatorHost {
 
     fn credential_request(&self) -> Option<Value> {
         BrowserOperatorHost::credential_request(self)
+    }
+
+    fn credential_update_request(&self) -> Option<Value> {
+        BrowserOperatorHost::credential_update_request(self)
+    }
+
+    fn saved_credential_present(&self) -> bool {
+        BrowserOperatorHost::saved_credential_present(self)
     }
 
     fn last_progress(&self) -> Option<OperatorProgress> {
@@ -249,11 +262,14 @@ pub(super) struct HandoffSnapshot {
 }
 
 /// Terminal observation fed to the pure outcome mapper. `credential_request`
-/// is the host observation snapshot at terminal time (for model `handoff`).
+/// is the latest sanitized credential metadata (site + observed fields, never
+/// values) from login observations; `saved_credential_present` records whether
+/// the user already supplied an exact-origin saved credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TerminalObservation {
     pub forced_handoff: Option<HandoffSnapshot>,
     pub credential_request: Option<Value>,
+    pub saved_credential_present: bool,
     pub state: NativeRunState,
     pub state_reason: Option<String>,
     pub result: Result<Option<NativeResultData>, String>,
@@ -322,13 +338,11 @@ pub(super) fn map_terminal_outcome(observation: &TerminalObservation) -> Browser
         } else {
             summary
         };
-        let credential_request = forced
-            .credential_request
-            .clone()
-            .or_else(|| observation.credential_request.clone());
+        // Host forced handoff attaches only the forced request: the operator
+        // already suppresses it when an exact-origin saved credential exists.
         return BrowserTaskOutcome::Handoff {
             summary,
-            credential_request,
+            credential_request: forced.credential_request.clone(),
         };
     }
     if observation.state != NativeRunState::Completed {
@@ -388,9 +402,23 @@ pub(super) fn map_terminal_outcome(observation: &TerminalObservation) -> Browser
         StructuredOutcome::Handoff => {
             let summary = reason_text.or_else(|| (!summary.is_empty()).then_some(summary))
                 .unwrap_or_else(|| "需要用户接管浏览器任务".to_string());
+            // First-time login (no saved credential): keep the host-supplied
+            // card so the user can enter credentials. Once the user already
+            // supplied an exact-origin saved credential, never auto-attach a
+            // card: only the model's explicit `requestCredential:true`
+            // judgement attaches the sanitized update metadata.
+            let credential_request = if observation.saved_credential_present {
+                if structured.request_credential == Some(true) {
+                    observation.credential_request.clone()
+                } else {
+                    None
+                }
+            } else {
+                observation.credential_request.clone()
+            };
             BrowserTaskOutcome::Handoff {
                 summary,
-                credential_request: observation.credential_request.clone(),
+                credential_request,
             }
         }
         StructuredOutcome::Blocked => {
@@ -760,7 +788,8 @@ fn terminal_from_tick<R: NativeBrowserRuntime>(
     progress: &mut dyn FnMut(Value),
 ) -> Result<Value, String> {
     let forced = forced_handoff_snapshot(handle);
-    let credential_request = handle.credential_request();
+    let credential_request = handle.credential_update_request();
+    let saved_credential_present = handle.saved_credential_present();
     let result = runtime.result_data(run_id);
     if tick.state != NativeRunState::Completed {
         let _ = runtime.stop(run_id);
@@ -768,6 +797,7 @@ fn terminal_from_tick<R: NativeBrowserRuntime>(
     let observation = TerminalObservation {
         forced_handoff: forced,
         credential_request,
+        saved_credential_present,
         state: tick.state,
         state_reason: tick.state_reason,
         result,
