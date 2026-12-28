@@ -1,0 +1,539 @@
+//! Host handlers for the Anvi main agent's workspace, plan, task, memory and
+//! user-question tools.
+//!
+//! Every handler receives arguments already validated against the
+//! `anvil_agent` builtin tool schema and returns bounded, redacted output or a
+//! structured error. Nothing here invents results: workspace/plan writes go
+//! through `anvil_agent::WorkspaceStore`, tasks come from the live coordinator
+//! state, memory goes through the existing host memory recall, and unsupported
+//! Phase 3 tools report an explicit unavailable error.
+
+use std::sync::Arc;
+
+use anvil_agent::events::EventKind;
+use anvil_agent::plan::{PlanStatus, PlanStep, StepStatus};
+use anvil_agent::redact;
+use anvil_agent::workspace::WorkspaceStore;
+use anvil_agent::{AgentId, EventDraft};
+use serde_json::{Value, json};
+
+use super::store;
+use super::{Backend, Superbot, goal_snapshot_value, pending_values};
+
+/// Result of one host work-tool handler before it is wrapped into an
+/// `anvil_agent::ToolResult`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HandlerOutput {
+    pub summary: String,
+    pub output: Option<String>,
+    /// True for external/webpage content that must be fenced as untrusted.
+    pub untrusted: bool,
+}
+
+impl HandlerOutput {
+    pub(crate) fn trusted(summary: impl Into<String>, output: Option<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            output,
+            untrusted: false,
+        }
+    }
+
+    pub(crate) fn untrusted(summary: impl Into<String>, output: Option<String>) -> Self {
+        Self {
+            summary: summary.into(),
+            output,
+            untrusted: true,
+        }
+    }
+}
+
+/// Redact sensitive keys and serialize one JSON value under a byte bound. When
+/// the value is too large the output stays valid JSON with a bounded preview.
+pub(crate) fn bounded_json(value: &Value, max_bytes: usize) -> String {
+    let redacted = redact::redact_value(value);
+    let serialized = serde_json::to_string(&redacted).unwrap_or_else(|_| "null".to_string());
+    if serialized.len() <= max_bytes {
+        return serialized;
+    }
+    let preview_budget = max_bytes.saturating_sub(64);
+    let preview = redact::truncate_utf8(&serialized, preview_budget).to_string();
+    serde_json::to_string(&json!({
+        "truncated": true,
+        "preview": preview,
+    }))
+    .unwrap_or_else(|_| "{\"truncated\":true}".to_string())
+}
+
+/// Short bounded summary for one structured backend/handler value.
+pub(crate) fn summarize_value(value: &Value, fallback: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["summary", "status", "title", "reason", "detail"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            let cleaned = store::clean_text(text, 120);
+            if !cleaned.is_empty() {
+                parts.push(format!("{key}={cleaned}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return store::clean_text(fallback, 200);
+    }
+    store::clean_text(&parts.join("；"), 300)
+}
+
+fn required_text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("缺少字符串参数 {key}"))
+}
+
+fn optional_text<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text)),
+        Some(_) => Err(format!("参数 {key} 必须是字符串")),
+    }
+}
+
+/// `workspace.read`: bounded UTF-8 read through the confined workspace store.
+pub(crate) fn workspace_read(
+    workspace: &WorkspaceStore,
+    args: &Value,
+) -> Result<HandlerOutput, String> {
+    let path = required_text(args, "path")?.trim();
+    if path.is_empty() {
+        return Err("workspace.read 的 path 不能为空".to_string());
+    }
+    let content = workspace
+        .read_file(path)
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    let chars = content.chars().count();
+    let bounded = redact::truncate_with_ellipsis(&content, 8_000);
+    let summary = if bounded.len() < content.len() {
+        format!("读取文件 {path}（{chars} 字符，输出已截断）")
+    } else {
+        format!("读取文件 {path}（{chars} 字符）")
+    };
+    Ok(HandlerOutput::trusted(summary, Some(bounded)))
+}
+
+/// `workspace.write`: atomic confined write plus one `workspace_change` event.
+pub(crate) fn workspace_write(
+    workspace: &mut WorkspaceStore,
+    args: &Value,
+) -> Result<HandlerOutput, String> {
+    let path = required_text(args, "path")?.trim();
+    if path.is_empty() {
+        return Err("workspace.write 的 path 不能为空".to_string());
+    }
+    let content = required_text(args, "content")?;
+    workspace
+        .write_file(path, content)
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    let bytes = content.len();
+    let draft = EventDraft::new(
+        EventKind::WorkspaceChange,
+        AgentId::anvi(),
+        json!({
+            "action": "write",
+            "path": path,
+            "bytes": bytes,
+            "chars": content.chars().count(),
+        }),
+    )
+    .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    workspace
+        .append_event(draft)
+        .map_err(|error| format!("文件已写入但事件记录失败：{}", error.code()))?;
+    Ok(HandlerOutput::trusted(
+        format!("已写入工作区文件 {path}（{bytes} 字节）"),
+        None,
+    ))
+}
+
+/// `workspace.list`: bounded sorted relative file listing.
+pub(crate) fn workspace_list(
+    workspace: &WorkspaceStore,
+    _args: &Value,
+) -> Result<HandlerOutput, String> {
+    let files = workspace
+        .list_files()
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    let output = bounded_json(&json!({ "files": files }), 8_000);
+    Ok(HandlerOutput::trusted(
+        format!("工作区文件 {} 个", files.len()),
+        Some(output),
+    ))
+}
+
+/// `plan.get`: persistent plan plus progress summary.
+pub(crate) fn plan_get(workspace: &WorkspaceStore, _args: &Value) -> Result<HandlerOutput, String> {
+    let plan = workspace
+        .load_plan()
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    let progress = plan.progress();
+    let output = bounded_json(&serde_json::to_value(&plan).unwrap_or(Value::Null), 8_000);
+    Ok(HandlerOutput::trusted(
+        format!(
+            "计划状态 {}，进度 {}/{}（{}%）",
+            plan.status.as_str(),
+            progress.done,
+            progress.total,
+            progress.percent
+        ),
+        Some(output),
+    ))
+}
+
+fn parse_plan_status(raw: &str) -> Result<PlanStatus, String> {
+    match raw.trim() {
+        "active" => Ok(PlanStatus::Active),
+        "done" => Ok(PlanStatus::Done),
+        "blocked" => Ok(PlanStatus::Blocked),
+        "paused" => Ok(PlanStatus::Paused),
+        other => Err(format!(
+            "计划状态无效：{other}；只允许 active/done/blocked/paused"
+        )),
+    }
+}
+
+fn parse_step_status(raw: &str) -> Result<StepStatus, String> {
+    match raw.trim() {
+        "todo" => Ok(StepStatus::Todo),
+        "doing" => Ok(StepStatus::Doing),
+        "done" => Ok(StepStatus::Done),
+        "blocked" => Ok(StepStatus::Blocked),
+        "skipped" => Ok(StepStatus::Skipped),
+        other => Err(format!(
+            "步骤状态无效：{other}；只允许 todo/doing/done/blocked/skipped"
+        )),
+    }
+}
+
+fn parse_steps(args: &Value, now_ms: u64) -> Result<Option<Vec<PlanStep>>, String> {
+    let Some(raw_steps) = args.get("steps") else {
+        return Ok(None);
+    };
+    if raw_steps.is_null() {
+        return Ok(None);
+    }
+    let items = raw_steps
+        .as_array()
+        .ok_or_else(|| "plan.update 的 steps 必须是数组".to_string())?;
+    let mut steps = Vec::with_capacity(items.len());
+    for item in items {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| "plan.update 的步骤必须是对象".to_string())?;
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "计划步骤缺少字符串字段 id".to_string())?;
+        let title = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "计划步骤缺少字符串字段 title".to_string())?;
+        let status = match entry.get("status") {
+            None | Some(Value::Null) => StepStatus::Todo,
+            Some(Value::String(raw)) => parse_step_status(raw)?,
+            Some(_) => return Err("计划步骤的 status 必须是字符串".to_string()),
+        };
+        let note = match entry.get("note") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(raw)) => store::clean_text(raw, 2_048),
+            Some(_) => return Err("计划步骤的 note 必须是字符串".to_string()),
+        };
+        steps.push(PlanStep {
+            id: store::clean_text(id, 128),
+            title: store::clean_text(title, 512),
+            status,
+            note,
+            updated_at: now_ms,
+        });
+    }
+    Ok(Some(steps))
+}
+
+/// `plan.update`: validate, persist and event the updated persistent plan. At
+/// least one of `goal`, `status` or `steps` must be present; omitted fields
+/// keep their current value (and omitted `steps` keeps existing steps).
+pub(crate) fn plan_update(
+    workspace: &mut WorkspaceStore,
+    args: &Value,
+    now_ms: u64,
+) -> Result<HandlerOutput, String> {
+    let goal = optional_text(args, "goal")?;
+    let status_raw = optional_text(args, "status")?;
+    let steps = parse_steps(args, now_ms)?;
+    if goal.is_none() && status_raw.is_none() && steps.is_none() {
+        return Err("plan.update 至少需要 goal/status/steps 之一".to_string());
+    }
+    let mut plan = workspace
+        .load_plan()
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    if let Some(goal) = goal {
+        plan.goal = store::clean_text(goal, 4_096);
+    }
+    if let Some(raw) = status_raw {
+        plan.status = parse_plan_status(raw)?;
+    }
+    if let Some(steps) = steps {
+        plan.steps = steps;
+    }
+    plan.updated_at = plan
+        .updated_at
+        .max(plan.created_at)
+        .max(now_ms)
+        .max(plan.steps.iter().map(|step| step.updated_at).max().unwrap_or(0));
+    let saved = workspace
+        .update_plan(&plan)
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    let draft = saved
+        .event_draft(&AgentId::anvi())
+        .map_err(|error| format!("{}: {}", error.code(), error.detail()))?;
+    workspace
+        .append_event(draft)
+        .map_err(|error| format!("计划已保存但事件记录失败：{}", error.code()))?;
+    let progress = saved.progress();
+    let output = bounded_json(&serde_json::to_value(&saved).unwrap_or(Value::Null), 8_000);
+    Ok(HandlerOutput::trusted(
+        format!(
+            "计划已更新：状态 {}，步骤 {}，进度 {}/{}",
+            saved.status.as_str(),
+            saved.steps.len(),
+            progress.done,
+            progress.total
+        ),
+        Some(output),
+    ))
+}
+
+fn safe_approval_value(approval: &super::ApprovalRecord) -> Value {
+    json!({
+        "id": approval.id,
+        "title": approval.title,
+        "preview": store::clean_text(&approval.preview, 240),
+        "expiresAt": approval.expires_at,
+        "createdAt": approval.created_at,
+    })
+}
+
+/// `task.list`: bounded public snapshot of coordinator tasks, approvals, goals
+/// and pending decisions. No prepared tokens, credentials or hidden state.
+pub(crate) fn task_list(superbot: &Arc<Superbot>, args: &Value) -> Result<HandlerOutput, String> {
+    let filter = optional_text(args, "status")?
+        .map(str::trim)
+        .filter(|status| !status.is_empty());
+    let inner = superbot.lock();
+    let mut tasks: Vec<Value> = inner
+        .tasks
+        .iter()
+        .filter(|task| filter.is_none_or(|status| task.status == status))
+        .rev()
+        .take(20)
+        .map(|task| serde_json::to_value(task).unwrap_or(Value::Null))
+        .collect();
+    tasks.reverse();
+    let approvals: Vec<Value> = inner
+        .approvals
+        .iter()
+        .rev()
+        .take(10)
+        .map(safe_approval_value)
+        .collect();
+    let goals: Vec<Value> = inner
+        .goals
+        .iter()
+        .rev()
+        .take(10)
+        .map(goal_snapshot_value)
+        .collect();
+    let mut pending = pending_values(&inner);
+    if pending.len() > 10 {
+        let skip = pending.len() - 10;
+        pending = pending.into_iter().skip(skip).collect();
+    }
+    let value = json!({
+        "tasks": tasks,
+        "approvals": approvals,
+        "goals": goals,
+        "pending": pending,
+    });
+    let output = bounded_json(&value, 8_000);
+    Ok(HandlerOutput::trusted(
+        format!(
+            "任务 {} 个、待审批 {} 个、长期目标 {} 个、未决事项 {} 个",
+            tasks.len(),
+            approvals.len(),
+            goals.len(),
+            pending.len()
+        ),
+        Some(output),
+    ))
+}
+
+/// `task.get`: fetch one public task/approval/pending/goal record by id.
+pub(crate) fn task_get(superbot: &Arc<Superbot>, args: &Value) -> Result<HandlerOutput, String> {
+    let id = required_text(args, "taskId")?.trim();
+    if id.is_empty() {
+        return Err("task.get 的 taskId 不能为空".to_string());
+    }
+    let inner = superbot.lock();
+    if let Some(task) = inner.tasks.iter().find(|task| task.id == id) {
+        let value = json!({
+            "kind": "task",
+            "task": serde_json::to_value(task).unwrap_or(Value::Null),
+        });
+        return Ok(HandlerOutput::trusted(
+            format!("找到任务 {id}（{}）", task.status),
+            Some(bounded_json(&value, 8_000)),
+        ));
+    }
+    if let Some(approval) = inner.approvals.iter().find(|item| item.id == id) {
+        let value = json!({
+            "kind": "approval",
+            "approval": safe_approval_value(approval),
+        });
+        return Ok(HandlerOutput::trusted(
+            format!("找到待审批 {id}"),
+            Some(bounded_json(&value, 8_000)),
+        ));
+    }
+    if let Some(goal) = inner.goals.iter().find(|goal| goal.id == id) {
+        let value = json!({
+            "kind": "goal",
+            "goal": goal_snapshot_value(goal),
+        });
+        return Ok(HandlerOutput::trusted(
+            format!("找到长期目标 {id}"),
+            Some(bounded_json(&value, 8_000)),
+        ));
+    }
+    if let Some(pending) = inner.pending.iter().find(|item| item.id == id) {
+        let value = json!({
+            "kind": "pending",
+            "pending": {
+                "id": pending.id,
+                "title": pending.title,
+                "background": store::clean_text(&pending.background, 300),
+                "options": pending.options,
+                "next": pending.next,
+                "at": pending.at,
+            },
+        });
+        return Ok(HandlerOutput::trusted(
+            format!("找到未决事项 {id}"),
+            Some(bounded_json(&value, 8_000)),
+        ));
+    }
+    Err(format!("未找到任务/审批/目标/未决事项 {id}"))
+}
+
+/// `ask_user`: create a real pending decision card in the trusted UI state and
+/// report its host id back to the model. Choices default to a safe single
+/// continuation option; the user can always answer in natural language.
+pub(crate) fn ask_user(
+    superbot: &Arc<Superbot>,
+    args: &Value,
+    at: i64,
+) -> Result<HandlerOutput, String> {
+    let question = store::clean_text(required_text(args, "question")?, 2_048);
+    if question.is_empty() {
+        return Err("ask_user 的 question 不能为空".to_string());
+    }
+    let mut options: Vec<String> = match args.get("choices") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|text| store::clean_text(text, 256))
+            .filter(|text| !text.is_empty())
+            .take(12)
+            .collect(),
+        Some(_) => return Err("ask_user 的 choices 必须是数组".to_string()),
+    };
+    if options.is_empty() {
+        options.push("继续".to_string());
+    }
+    let title = store::truncate_chars(&question, 120);
+    let next = "等待用户回复".to_string();
+    let key = store::pending_key(&title, &question);
+    superbot.add_pending(title.clone(), question.clone(), options.clone(), next, at, None);
+    let pending_id = {
+        let inner = superbot.lock();
+        inner
+            .pending
+            .iter()
+            .rev()
+            .find(|item| item.key == key)
+            .map(|item| item.id.clone())
+    };
+    let output = bounded_json(
+        &json!({
+            "status": "pending_question",
+            "pendingId": pending_id,
+            "question": question,
+            "options": options,
+        }),
+        4_000,
+    );
+    Ok(HandlerOutput::trusted(
+        format!(
+            "已记录待用户回答的问题 {}",
+            pending_id.as_deref().unwrap_or("pending")
+        ),
+        Some(output),
+    ))
+}
+
+/// `memory.search`: read-only recall through the existing bounded host memory
+/// context; redacted and bounded, never writing memory.
+pub(crate) fn memory_search(
+    backend: &Arc<dyn Backend>,
+    args: &Value,
+) -> Result<HandlerOutput, String> {
+    let query = required_text(args, "query")?.trim();
+    if query.is_empty() {
+        return Err("memory.search 的 query 不能为空".to_string());
+    }
+    let limit = match args.get("limit") {
+        Some(Value::Number(number)) => number.as_u64().map(|value| value.min(50) as usize),
+        None | Some(Value::Null) => None,
+        Some(_) => return Err("memory.search 的 limit 必须是整数".to_string()),
+    };
+    let context = backend.context(query);
+    let mut value = redact::redact_value(&context);
+    if let Some(limit) = limit
+        && let Some(memories) = value.get_mut("memories").and_then(Value::as_array_mut)
+    {
+        memories.truncate(limit);
+    }
+    let count = value
+        .get("memories")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let output = bounded_json(&value, 4_000);
+    Ok(HandlerOutput::trusted(
+        format!("检索到 {count} 条相关记忆"),
+        Some(output),
+    ))
+}
+
+/// `approval.request`: models cannot self-approve or mint tickets; the host
+/// policy layer issues tickets automatically when a target tool requires them.
+pub(crate) fn approval_request_guidance(_args: &Value) -> Result<HandlerOutput, String> {
+    Err(
+        "approval.request 由宿主策略层自动管理：模型不能自批或伪造审批；请直接调用目标工具，由宿主生成审批请求并返回真实结果"
+            .to_string(),
+    )
+}
+
+/// Tools reserved for Phase 3/5 adapters return an explicit structured error
+/// instead of pretending to succeed.
+pub(crate) fn unsupported_phase_tool(name: &str) -> Result<HandlerOutput, String> {
+    Err(format!(
+        "工具 {name} 尚未接入（多 Agent / Skills / Schedules 属于后续阶段），宿主没有执行任何副作用"
+    ))
+}

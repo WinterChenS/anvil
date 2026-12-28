@@ -250,6 +250,14 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "由 browser-operator 根据实时页面观察自主选择控件、提交方式和下一步",
         "不要在 goal 里硬编码站点选择器或固定点击序列",
         "由 browser-operator 根据页面内容选择登录提交控件并判断结果",
+        "tool_calls",
+        "【Anvi 工具】",
+        "工具循环",
+        "不要编造工具名、参数或执行结果",
+        "approval.request",
+        "agent.* 与 schedule.* 尚未接入",
+        "每回合最多 16 次模型调用、32 次工具调用",
+        "同一回合不要同时给 tool_calls 和 operations",
     ] {
         assert!(prompt.contains(expected), "missing prompt phrase: {expected}");
     }
@@ -272,6 +280,11 @@ fn task_prompt_guidance_reinforces_dynamic_planning_and_model_planned_login() {
         "不要让用户重新填写凭证卡或在聊天里重新发送同一凭证",
         "只有页面显示账号或密码错误/过期、确需更新凭证时",
         "只有真实结果返回后才向用户汇报",
+        "工具循环",
+        "tool_calls",
+        "tool_result",
+        "不得编造工具名、参数或结果",
+        "动态重规划",
     ] {
         assert!(guidance.contains(expected), "missing guidance phrase: {expected}");
     }
@@ -552,6 +565,13 @@ fn empty_state_prompt_stays_clear_and_small() {
     }
     assert!(prompt.contains("【可用能力】"), "{prompt}");
     assert!(prompt.contains("【相关记忆】"), "{prompt}");
+    assert!(prompt.contains("【工作区与计划】"), "{prompt}");
+    assert!(prompt.contains("尚未初始化"), "{prompt}");
+    assert!(prompt.contains("【Anvi 工具】"), "{prompt}");
+    for tool in ["workspace.read", "workspace.write", "plan.update", "browser.observe", "browser.act", "memory.search", "ask_user"] {
+        assert!(prompt.contains(tool), "missing tool catalog entry {tool}: {prompt}");
+    }
+    assert!(prompt.contains("browser.act"), "{prompt}");
     assert!(
         prompt.chars().count() < 4_000,
         "empty prompt should stay small: {}",

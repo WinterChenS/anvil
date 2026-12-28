@@ -11,6 +11,7 @@
 pub mod host;
 
 pub(crate) mod actions;
+mod agent_loop;
 mod attachments;
 pub(crate) mod browser;
 mod credential;
@@ -18,7 +19,11 @@ mod inline_credentials;
 mod pi;
 mod store;
 pub(super) mod subagent;
+mod tool_backend;
+mod work_tools;
 
+#[cfg(test)]
+mod agent_loop_tests;
 #[cfg(test)]
 mod approval_history_tests;
 #[cfg(test)]
@@ -58,7 +63,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -117,7 +122,7 @@ const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 /// Short prompt guidance for terminal vs live task control and reporting.
-const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面，结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动继续或重试任务，不要让用户再到聊天里重复发送凭证；浏览器子代理会复用 Super Bot 自己保留的专属隔离标签页：用户要求在当前 Super Bot 页面或刚才的页面继续操作时照常派发 browser 任务，不要让用户重新打开或重发；不要声称会检查用户自己手动登录的普通/共享标签页，也绝不把用户普通标签页当作回退；只有在没有可复用专属标签页（例如用户已关闭它）时才会新开隔离标签页；若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡，说明自动登录未完成、Super Bot 专属浏览器页面已保留供用户直接接管，不要让用户重新填写凭证卡或在聊天里重新发送同一凭证；只有页面显示账号或密码错误/过期、确需更新凭证时，才提示用户下一条消息可发送更新后的站点地址与账号/密码或等待凭证卡出现后更新；不要声称页面字段没有被填写；failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户在聊天里自己输入的消息保持原样显示；宿主只把发给模型的上下文里的凭证值替换为安全占位符并以加密存储保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写。不要向用户声称其消息被替换或改写，不复述凭证，也不要编造未出现的脱敏占位说法或向用户索要已在消息中给出的凭证。规划要动态：根据当前输入、目标、活动任务、真实工具或子任务结果、记忆和可用能力清单决定下一步，不要照搬硬编码站点流程或固定步骤模板；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不编造成功。浏览器登录中宿主自动填写已保存凭证后，由 browser-operator 根据实时页面观察选择登录提交控件并判断结果；只有真实结果返回后才向用户汇报。\n";
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面，结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动继续或重试任务，不要让用户再到聊天里重复发送凭证；浏览器子代理会复用 Super Bot 自己保留的专属隔离标签页：用户要求在当前 Super Bot 页面或刚才的页面继续操作时照常派发 browser 任务，不要让用户重新打开或重发；不要声称会检查用户自己手动登录的普通/共享标签页，也绝不把用户普通标签页当作回退；只有在没有可复用专属标签页（例如用户已关闭它）时才会新开隔离标签页；若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡，说明自动登录未完成、Super Bot 专属浏览器页面已保留供用户直接接管，不要让用户重新填写凭证卡或在聊天里重新发送同一凭证；只有页面显示账号或密码错误/过期、确需更新凭证时，才提示用户下一条消息可发送更新后的站点地址与账号/密码或等待凭证卡出现后更新；不要声称页面字段没有被填写；failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户在聊天里自己输入的消息保持原样显示；宿主只把发给模型的上下文里的凭证值替换为安全占位符并以加密存储保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写。不要向用户声称其消息被替换或改写，不复述凭证，也不要编造未出现的脱敏占位说法或向用户索要已在消息中给出的凭证。规划要动态：根据当前输入、目标、活动任务、真实工具或子任务结果、记忆和可用能力清单决定下一步，不要照搬硬编码站点流程或固定步骤模板；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不编造成功。浏览器登录中宿主自动填写已保存凭证后，由 browser-operator 根据实时页面观察选择登录提交控件并判断结果；只有真实结果返回后才向用户汇报。工具循环：需要工作区文件、持久计划、任务/审批/目标查询、记忆检索、询问用户、页面观察或浏览器操作员协作时，先输出 tool_calls 请求宿主执行；收到真实 tool_result 后再决定下一步或最终 reply，不得编造工具名、参数或结果；工具错误与失败是真实结果，要读取错误并动态重规划，不要重复同一失败调用；工具调用与模型回合有上限，达到上限会被宿主停止；旧 operations 在迁移期继续可用。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -446,6 +451,10 @@ pub struct Superbot {
     backend: Arc<dyn Backend>,
     reasoner: Arc<dyn Reasoner>,
     inner: Mutex<Inner>,
+    agent: Mutex<Option<agent_loop::AgentRuntime>>,
+    browser_tools: RwLock<Arc<dyn tool_backend::BrowserToolBackend>>,
+    approval_gate: RwLock<Arc<dyn tool_backend::HostApprovalGate>>,
+    agent_cancel: AtomicBool,
     wake_worker: Condvar,
     shutdown: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -482,11 +491,16 @@ impl Superbot {
             }
         }
         let inner = Inner::from_persisted(persisted, now);
+        let initial_agent = agent_loop::initial_runtime(&data_dir, &backend);
         let superbot = Arc::new(Self {
             data_dir,
             backend,
             reasoner,
             inner: Mutex::new(inner),
+            agent: Mutex::new(initial_agent),
+            browser_tools: RwLock::new(Arc::new(tool_backend::UnavailableBrowserToolBackend)),
+            approval_gate: RwLock::new(Arc::new(tool_backend::PendingHostApprovalGate)),
+            agent_cancel: AtomicBool::new(false),
             wake_worker: Condvar::new(),
             shutdown: AtomicBool::new(false),
             worker: Mutex::new(None),
@@ -545,6 +559,47 @@ impl Superbot {
 
     fn emit(&self) {
         self.backend.emit_changed();
+    }
+
+    /// Register the host browser-tool backend (ARCH-03/07 adapter seam). The
+    /// default is fail-closed unavailable; tests inject a fake backend.
+    #[allow(dead_code)]
+    pub(crate) fn set_browser_tool_backend(
+        &self,
+        backend: Arc<dyn tool_backend::BrowserToolBackend>,
+    ) {
+        *self
+            .browser_tools
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = backend;
+    }
+
+    pub(crate) fn browser_tool_backend(&self) -> Arc<dyn tool_backend::BrowserToolBackend> {
+        Arc::clone(
+            &self
+                .browser_tools
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Register the trusted host approval gate (ARCH-07 adapter seam). The
+    /// default never approves on its own and leaves tickets pending.
+    #[allow(dead_code)]
+    pub(crate) fn set_host_approval_gate(&self, gate: Arc<dyn tool_backend::HostApprovalGate>) {
+        *self
+            .approval_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = gate;
+    }
+
+    pub(crate) fn host_approval_gate(&self) -> Arc<dyn tool_backend::HostApprovalGate> {
+        Arc::clone(
+            &self
+                .approval_gate
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -635,6 +690,8 @@ impl Superbot {
         };
         let estimated_tokens = estimate_tokens_for_chars(context_chars);
         let window_tokens = self.backend.context_window_tokens();
+        // Additive workspace/plan summary: existing UI ignores unknown fields.
+        let workspace = agent_loop::workspace_summary(self);
         Ok(json!({
             "enabled": enabled,
             "proactive": proactive,
@@ -660,6 +717,7 @@ impl Superbot {
                 "windowTokens": window_tokens,
                 "compacting": compacting,
             },
+            "workspace": workspace,
             "capabilities": self.backend.catalog(),
         }))
     }
@@ -1363,6 +1421,11 @@ impl Superbot {
             Some(_) => return Err("superbot: stop 的 taskId 必须是字符串".to_string()),
         };
         self.stop_task(task_id.as_deref())?;
+        if task_id.is_none() {
+            // A global user stop also cancels an in-flight main-agent tool loop
+            // at its next step boundary (never interrupts a live host process).
+            self.agent_cancel.store(true, Ordering::SeqCst);
+        }
         self.snapshot(now)
     }
 
@@ -2050,50 +2113,7 @@ impl Superbot {
     fn run_turn(self: &Arc<Self>, input: &QueuedInput) {
         self.maybe_auto_compact(input.at);
         let (prompt, images) = self.build_prompt_and_images(input);
-        let request = ReasonRequest {
-            system: pi::SYSTEM_PROMPT.to_string(),
-            prompt,
-            attachments: images,
-        };
-        let text = match self.reasoner.reason(&request) {
-            Ok(text) => text,
-            Err(error) => {
-                self.append_message(
-                    "system",
-                    format!("superbot: 模型推理失败：{error}"),
-                    input.at,
-                );
-                return;
-            }
-        };
-        if pi::plan_envelope_valid(&text) {
-            self.apply_plan_text(&text, input.at);
-            return;
-        }
-        // One bounded retry of the same turn: the first non-envelope output
-        // leaves no timeline trace or side effect. Stop quietly if the host
-        // was disabled or shut down while the first call was in flight.
-        {
-            let inner = self.lock();
-            if self.shutdown.load(Ordering::SeqCst) || !inner.config.enabled {
-                return;
-            }
-        }
-        let retry_request = ReasonRequest {
-            system: request.system,
-            prompt: format!("{}{}", request.prompt, pi::PLAN_RETRY_REMINDER),
-            attachments: request.attachments,
-        };
-        match self.reasoner.reason(&retry_request) {
-            Ok(text) => self.apply_plan_text(&text, input.at),
-            Err(error) => {
-                self.append_message(
-                    "system",
-                    format!("superbot: 模型推理失败：{error}"),
-                    input.at,
-                );
-            }
-        }
+        agent_loop::run_turn(self, prompt, images, input.at);
     }
 
     fn build_prompt(&self, input: &QueuedInput) -> String {
@@ -2200,6 +2220,13 @@ impl Superbot {
             ));
             prompt.push('\n');
         }
+
+        prompt.push_str("\n【工作区与计划】\n");
+        prompt.push_str(&agent_loop::prompt_workspace_section(self));
+
+        prompt.push_str("\n【Anvi 工具】\n");
+        prompt.push_str(&agent_loop::tool_catalog_prompt(self));
+        prompt.push_str("\n以上工具用 tool_calls 调用（arguments 为对应参数对象）：带 * 的参数必填；browser.act 敏感动作必须显式审批，不能自批。\n");
 
         prompt.push_str("\n【早期上下文摘要】\n");
         match summary

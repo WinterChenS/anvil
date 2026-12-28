@@ -43,6 +43,7 @@ windows = { version = "0.62", features = [
 silero_rs = { git = "https://github.com/emotechlab/silero-rs", rev = "26a6460", package = "silero" }
 ort = { version = "2.0.0-rc.10", features = ["load-dynamic"] }
 anvil-catalog = { path = "../crates/anvil-catalog" }
+anvil-agent = { path = "../crates/anvil-agent" }
 anvil-paths = { path = "../crates/anvil-paths" }
 anvil-session = { path = "../crates/anvil-session" }
 # The workbench view reads ledger rows through `Store::raw()`. Same version as
