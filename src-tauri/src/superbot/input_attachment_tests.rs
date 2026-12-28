@@ -653,6 +653,7 @@ fn attachments_persist_snapshot_restart_and_load_from_legacy_state() {
         text: "x".into(),
         at: 1,
         attachments,
+        model_text: None,
     });
     state.bound();
     let bounded = &state.messages[0].attachments;

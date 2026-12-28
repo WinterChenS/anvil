@@ -113,7 +113,7 @@ const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 /// Short prompt guidance for terminal vs live task control and reporting.
-const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动继续或重试任务，不要让用户再到聊天里重复发送凭证，也不要声称会检查用户手动登录的保留标签页（浏览器子代理使用新的隔离标签页）；failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户消息中的凭证值已由宿主替换为安全占位符时，不复述凭证或编造未出现的脱敏占位说法。\n";
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到子任务结果时，向用户简述实际结果和下一步：handoff 说明用户需要接管页面或填写凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动继续或重试任务，不要让用户再到聊天里重复发送凭证，也不要声称会检查用户手动登录的保留标签页（浏览器子代理使用新的隔离标签页）；failed 说明简短原因与可行下一步；除非用户明确要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户在聊天里自己输入的消息保持原样显示；宿主只把发给模型的上下文里的凭证值替换为安全占位符并以加密存储保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写。不要向用户声称其消息被替换或改写，不复述凭证，也不要编造未出现的脱敏占位说法或向用户索要已在消息中给出的凭证。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -370,8 +370,7 @@ impl Inner {
             summary.text = store::truncate_chars(&summary.text, store::CONTEXT_SUMMARY_MAX_CHARS);
         }
         for message in &mut self.messages {
-            message.text = store::truncate_chars(&message.text, store::MAX_TEXT_CHARS);
-            store::bound_input_attachments(&mut message.attachments);
+            store::bound_message(message);
         }
         for task in &mut self.tasks {
             store::bound_task_session_id(&mut task.session_id);
@@ -600,7 +599,7 @@ impl Superbot {
                 .map(|summary| summary.text.chars().count())
                 .unwrap_or(0);
             let message_chars = uncompacted.iter().fold(0usize, |total, message| {
-                total.saturating_add(message.text.chars().count())
+                total.saturating_add(store::message_model_text(message).chars().count())
             });
             let context_chars = summary_chars.saturating_add(message_chars);
             let total_messages = inner.messages.len();
@@ -609,13 +608,14 @@ impl Superbot {
             let compactions = inner.compactions.clone();
             let goals: Vec<Value> = inner.goals.iter().map(goal_snapshot_value).collect();
             let compacting = inner.compacting;
+            let messages = message_snapshot_values(&inner.messages);
             (
                 inner.config.enabled,
                 inner.config.proactive,
                 inner.config.proactive_auto_reply,
                 inner.config.idle_minutes,
                 inner.busy(),
-                inner.messages.clone(),
+                messages,
                 inner.tasks.clone(),
                 approvals,
                 approval_history,
@@ -864,6 +864,7 @@ impl Superbot {
                 text: store::truncate_chars(&followup_text(&candidate), store::MAX_TEXT_CHARS),
                 at: now,
                 attachments: Vec::new(),
+                model_text: None,
             };
             inner.messages.push(message.clone());
             inner.followed.push(Followed {
@@ -981,6 +982,7 @@ impl Superbot {
                 text,
                 at: now,
                 attachments: Vec::new(),
+                model_text: None,
             };
             inner.messages.push(message.clone());
             inner.bound();
@@ -1173,10 +1175,11 @@ impl Superbot {
             Some(_) => return Err("superbot: send 的 text 必须是字符串".to_string()),
         };
         let attachments = attachments::parse_input_attachments(object)?;
-        // Extract inline login credentials BEFORE cleaning/queueing/prompting:
-        // the raw message must never enter the timeline, queue, prompt, state
-        // file, snapshot, logs or error strings. A missing pattern leaves the
-        // text and behavior unchanged.
+        // Extract inline login credentials BEFORE cleaning/queueing/prompting.
+        // The user's own bubble and persisted display text keep the typed
+        // message unchanged, while the model queue, prompts and logs only ever
+        // see the sanitized copy. A missing pattern leaves the text and
+        // behavior unchanged.
         let inline = inline_credentials::extract_inline_credential(&raw_text);
         if inline.is_some() {
             let inner = self.lock();
@@ -1187,7 +1190,7 @@ impl Superbot {
                 return Err("superbot: 待处理消息队列已满".to_string());
             }
         }
-        let text = match inline {
+        let (display_text, model_input_text) = match inline {
             Some(credential) => {
                 self.backend
                     .store_inline_credential(
@@ -1200,13 +1203,20 @@ impl Superbot {
                         "superbot: 无法安全保存消息中的登录凭证，消息未发送；请稍后重试或改用凭证卡"
                             .to_string()
                     })?;
-                store::clean_text(&credential.sanitized_text, store::MAX_TEXT_CHARS)
+                (
+                    store::clean_text(&raw_text, store::MAX_TEXT_CHARS),
+                    store::clean_text(&credential.sanitized_text, store::MAX_TEXT_CHARS),
+                )
             }
-            None => store::clean_text(&raw_text, store::MAX_TEXT_CHARS),
+            None => {
+                let text = store::clean_text(&raw_text, store::MAX_TEXT_CHARS);
+                (text.clone(), text)
+            }
         };
-        if text.is_empty() && attachments.is_empty() {
+        if display_text.is_empty() && attachments.is_empty() {
             return Err("superbot: send 的 text 和附件不能同时为空".to_string());
         }
+        let model_text = (model_input_text != display_text).then(|| model_input_text.clone());
         {
             let mut inner = self.lock();
             if !inner.config.enabled {
@@ -1219,15 +1229,16 @@ impl Superbot {
             inner.messages.push(Message {
                 id,
                 role: "user".to_string(),
-                text: text.clone(),
+                text: display_text,
                 at: now,
                 attachments: attachments.clone(),
+                model_text,
             });
             inner.bound();
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
             inner.queue_user.push_back(QueuedInput {
-                text,
+                text: model_input_text,
                 at: now,
                 attachments,
             });
@@ -1298,6 +1309,7 @@ impl Superbot {
                 text: selected_text.clone(),
                 at: now,
                 attachments: Vec::new(),
+                model_text: None,
             });
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
@@ -1981,7 +1993,7 @@ impl Superbot {
         let before_chars = candidates
             .iter()
             .fold(0usize, |total, message| {
-                total.saturating_add(message.text.chars().count())
+                total.saturating_add(store::message_model_text(message).chars().count())
             })
             .min(u32::MAX as usize) as u32;
         let after_chars = summary_text.chars().count().min(u32::MAX as usize) as u32;
@@ -2197,7 +2209,7 @@ impl Superbot {
             };
             prompt.push_str(label);
             prompt.push('：');
-            prompt.push_str(&bounded_prompt_text(&message.text, 800));
+            prompt.push_str(&bounded_prompt_text(store::message_model_text(message), 800));
             prompt.push('\n');
         }
         prompt.push_str("\n【可用能力】\n");
@@ -3350,6 +3362,7 @@ impl Superbot {
                 text: store::truncate_chars(&text, store::MAX_TEXT_CHARS),
                 at,
                 attachments: Vec::new(),
+                model_text: None,
             });
             inner.bound();
             self.persist(&inner);
@@ -3368,6 +3381,27 @@ pub(crate) fn estimate_tokens(text: &str) -> usize {
 
 fn estimate_tokens_for_chars(chars: usize) -> usize {
     chars.div_ceil(2)
+}
+
+/// Trusted-UI snapshot view of the timeline: only the user-visible fields the
+/// existing IPC contract lists (`id`/`role`/`text`/`at`/`attachments`).
+/// `modelText` is model context only and never leaves the host this way.
+fn message_snapshot_values(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut value = json!({
+                "id": message.id,
+                "role": message.role,
+                "text": message.text,
+                "at": message.at,
+            });
+            if !message.attachments.is_empty() {
+                value["attachments"] = json!(message.attachments);
+            }
+            value
+        })
+        .collect()
 }
 
 /// Messages that have not yet been folded into the rolling summary. When the
@@ -3409,7 +3443,7 @@ fn active_context_chars(inner: &Inner) -> usize {
     let message_chars = uncompacted_messages(&inner.messages, inner.context_summary.as_ref())
         .iter()
         .fold(0usize, |total, message| {
-            total.saturating_add(message.text.chars().count())
+            total.saturating_add(store::message_model_text(message).chars().count())
         });
     summary_chars.saturating_add(message_chars)
 }
@@ -3444,7 +3478,7 @@ fn compaction_prompt(previous: Option<&ContextSummary>, candidates: &[Message]) 
         prompt.push_str(label);
         prompt.push('：');
         prompt.push_str(&bounded_prompt_text(
-            &message.text,
+            store::message_model_text(message),
             MAX_COMPACTION_MESSAGE_CHARS,
         ));
         prompt.push('\n');
@@ -3990,7 +4024,7 @@ fn has_meaningful_content(inner: &Inner) -> bool {
 fn proactive_memory_query(inner: &Inner) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(last_user) = inner.messages.iter().rev().find(|message| message.role == "user") {
-        let text = bounded_prompt_text(&last_user.text, 300);
+        let text = bounded_prompt_text(store::message_model_text(last_user), 300);
         if !text.trim().is_empty() {
             parts.push(text);
         }
@@ -4031,7 +4065,7 @@ fn proactive_history_lines(history: &[Message]) -> Vec<String> {
         };
         let line = format!(
             "{label}：{}\n",
-            bounded_prompt_text(&message.text, MAX_PROACTIVE_MESSAGE_CHARS)
+            bounded_prompt_text(store::message_model_text(message), MAX_PROACTIVE_MESSAGE_CHARS)
         );
         let chars = line.chars().count();
         if used.saturating_add(chars) > MAX_PROACTIVE_HISTORY_CHARS && !lines.is_empty() {

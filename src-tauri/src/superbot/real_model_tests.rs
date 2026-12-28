@@ -1525,6 +1525,7 @@ fn seed_context_timeline(scratch: &Scratch, start: i64) {
             text: format!("【合成消息 {index}】{}", filler.repeat(repeats)),
             at: start - 8_000 + index as i64 * 1_000,
             attachments: Vec::new(),
+            model_text: None,
         });
     }
     let total_chars: usize = state
@@ -1547,6 +1548,7 @@ fn seed_proactive_state(scratch: &Scratch, start: i64) {
         text: "【合成消息】我接下来要推进季度报告的三个步骤：收集季度数据、撰写报告初稿、复核并提交。请在合适的时候提醒我下一步该做什么。".into(),
         at: start - 10_000,
         attachments: Vec::new(),
+        model_text: None,
     });
     state.goals.push(store::Goal {
         id: "goal-seed-1".into(),

@@ -25,6 +25,7 @@ struct ScriptedBackend {
     inline_result: Mutex<Option<Result<(), String>>>,
     inline_calls: Mutex<Vec<InlineStoreCall>>,
     logs: Mutex<Vec<String>>,
+    queries: Mutex<Vec<String>>,
 }
 
 impl ScriptedBackend {
@@ -36,6 +37,7 @@ impl ScriptedBackend {
             inline_result: Mutex::new(None),
             inline_calls: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
         })
     }
 
@@ -54,6 +56,10 @@ impl ScriptedBackend {
     fn logs(&self) -> Vec<String> {
         self.logs.lock().unwrap().clone()
     }
+
+    fn context_queries(&self) -> Vec<String> {
+        self.queries.lock().unwrap().clone()
+    }
 }
 
 impl Backend for ScriptedBackend {
@@ -61,7 +67,8 @@ impl Backend for ScriptedBackend {
         json!({ "actions": [], "capabilities": [] })
     }
 
-    fn context(&self, _query: &str) -> Value {
+    fn context(&self, query: &str) -> Value {
+        self.queries.lock().unwrap().push(query.to_string());
         json!({ "inject": false, "memories": [] })
     }
 
@@ -240,6 +247,16 @@ fn wait_for_requests(
 
 fn snap(sb: &Superbot, now: i64) -> Value {
     sb.snapshot(now).expect("snapshot")
+}
+
+/// Snapshot messages with one role, in timeline order.
+fn role_messages<'a>(snapshot: &'a Value, role: &str) -> Vec<&'a Value> {
+    snapshot["messages"]
+        .as_array()
+        .expect("snapshot messages")
+        .iter()
+        .filter(|message| message["role"].as_str() == Some(role))
+        .collect()
 }
 
 fn credential_request_value() -> Value {
@@ -791,7 +808,7 @@ fn optional_fields_can_be_empty_and_store_errors_never_echo_values() {
 }
 
 #[test]
-fn command_send_stores_inline_credential_and_only_sanitized_text_enters_state_prompt_and_logs() {
+fn command_send_keeps_user_typed_text_visible_and_redacts_only_model_context() {
     let dir = scratch("inline-send");
     let now = 1_767_578_400_000;
     let backend = ScriptedBackend::new(Err("unused".to_string()));
@@ -802,12 +819,17 @@ fn command_send_stores_inline_credential_and_only_sanitized_text_enters_state_pr
     let password = "SYNTHETIC-INLINE-SECRET-GHPC6MOX";
     let url = "https://Example.COM:8443/#/logManagement";
     let raw = format!("打开{url} 账号：{account} 密码：{password}");
+    let marker = super::inline_credentials::INLINE_CREDENTIAL_MARKER;
+    let sanitized = super::inline_credentials::extract_inline_credential(&raw)
+        .expect("inline credential")
+        .sanitized_text;
+    let clean_sanitized = super::store::clean_text(&sanitized, super::store::MAX_TEXT_CHARS);
     reasoner.push_reply(json!({ "reply": "已收到登录请求", "operations": [] }));
-    let snapshot = sb
-        .command(json!({ "type": "send", "text": raw }), now)
+    sb.command(json!({ "type": "send", "text": raw.clone() }), now)
         .expect("send");
     wait_for_requests(&sb, &reasoner, 1, now);
 
+    // The encrypted store receives the canonical site and real values once.
     let calls = backend.inline_calls();
     assert_eq!(calls.len(), 1, "inline credential must be stored exactly once");
     assert_eq!(calls[0].site, "https://example.com:8443");
@@ -815,45 +837,130 @@ fn command_send_stores_inline_credential_and_only_sanitized_text_enters_state_pr
     assert_eq!(calls[0].password, password);
     assert_eq!(calls[0].now_ms, now);
 
-    let marker = super::inline_credentials::INLINE_CREDENTIAL_MARKER;
-    let snapshot_text = snapshot.to_string();
-    assert!(snapshot_text.contains(marker), "{snapshot_text}");
-    assert!(snapshot_text.contains(url), "url must stay intact: {snapshot_text}");
-    assert!(!snapshot_text.contains(account), "account leaked in snapshot");
-    assert!(!snapshot_text.contains(password), "password leaked in snapshot");
+    // The trusted UI snapshot keeps the user's own typed message unchanged,
+    // never carries the marker and never carries the model-only field.
+    let settled = snap(&sb, now);
+    let users = role_messages(&settled, "user");
+    assert_eq!(users.len(), 1, "{settled}");
+    let user_message = users[0];
+    assert_eq!(user_message["text"].as_str(), Some(raw.as_str()), "{settled}");
+    assert!(
+        user_message.get("modelText").is_none(),
+        "modelText must never enter the UI snapshot: {user_message}"
+    );
+    let mut keys: Vec<&str> = user_message
+        .as_object()
+        .expect("message object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["at", "id", "role", "text"],
+        "snapshot message shape must stay unchanged: {user_message}"
+    );
+    let snapshot_text = settled.to_string();
+    assert!(
+        !snapshot_text.contains(marker),
+        "no marker may appear in the snapshot: {snapshot_text}"
+    );
+    assert!(
+        snapshot_text.contains(account),
+        "typed account stays visible: {snapshot_text}"
+    );
+    assert!(
+        snapshot_text.contains(password),
+        "typed password stays visible: {snapshot_text}"
+    );
 
+    // Model context is the sanitized copy: marker present, typed values absent.
     let prompt = reasoner.last_prompt();
     assert!(prompt.contains(marker), "{prompt}");
     assert!(prompt.contains(url), "{prompt}");
     assert!(!prompt.contains(account), "account leaked in prompt");
     assert!(!prompt.contains(password), "password leaked in prompt");
 
+    // state.json persists both the visible text and the model-only copy; the
+    // model-only copy never holds the typed values.
     let state_path = dir.join("data").join("superbot").join("state.json");
-    let state_text = std::fs::read_to_string(&state_path).expect("state.json");
-    assert!(state_text.contains(marker), "sanitized marker must be persisted");
-    assert!(state_text.contains(url), "url must stay persisted");
-    assert!(!state_text.contains(account), "account leaked in state");
-    assert!(!state_text.contains(password), "password leaked in state");
+    let state_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state.json"))
+            .expect("state json");
+    let stored = &state_json["messages"][0];
+    assert_eq!(
+        stored["text"].as_str(),
+        Some(raw.as_str()),
+        "display text must stay as typed"
+    );
+    let model_text = stored["modelText"].as_str().expect("persisted modelText");
+    assert_eq!(model_text, clean_sanitized.as_str());
+    assert!(model_text.contains(marker));
+    assert!(!model_text.contains(account), "modelText leaked account");
+    assert!(!model_text.contains(password), "modelText leaked password");
 
     let logs = backend.logs().join("\n");
-    assert!(!logs.contains(account) && !logs.contains(password), "logs leaked credential");
-    let snapshot_json = snap(&sb, now);
-    let stored_text = snapshot_json["messages"][0]["text"]
-        .as_str()
-        .expect("stored user message")
-        .to_string();
-    assert!(stored_text.contains(marker) && !stored_text.contains(account));
-    assert!(!stored_text.contains(password));
+    assert!(
+        !logs.contains(account) && !logs.contains(password),
+        "logs leaked credential"
+    );
 
-    // Sending the host-sanitized text again must not store the marker as a
-    // credential or call the store a second time.
+    // Sending the host-sanitized marker text again must not re-process it as a
+    // new credential or call the store again.
     reasoner.push_reply(json!({ "reply": "继续处理", "operations": [] }));
-    sb.command(json!({ "type": "send", "text": stored_text }), now + 1000)
+    sb.command(json!({ "type": "send", "text": model_text }), now + 1000)
         .expect("resend sanitized text");
     wait_for_requests(&sb, &reasoner, 2, now + 1000);
-    assert_eq!(backend.inline_calls().len(), 1, "sanitized text must not be re-processed");
+    assert_eq!(
+        backend.inline_calls().len(),
+        1,
+        "sanitized text must not be re-processed"
+    );
     assert!(!reasoner.last_prompt().contains(account));
     assert!(!reasoner.last_prompt().contains(password));
+    let after_marker_send = snap(&sb, now + 1000);
+    let users = role_messages(&after_marker_send, "user");
+    assert_eq!(users.len(), 2, "{after_marker_send}");
+    assert_eq!(users[1]["text"].as_str(), Some(model_text));
+    assert!(users[1].get("modelText").is_none());
+
+    // Sending the typed original text again stores the same credential once
+    // more and still keeps the visible bubble and model context separated.
+    reasoner.push_reply(json!({ "reply": "再次处理", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": raw.clone() }), now + 2000)
+        .expect("resend original typed text");
+    wait_for_requests(&sb, &reasoner, 3, now + 2000);
+    let calls = backend.inline_calls();
+    assert_eq!(calls.len(), 2, "typed text re-extracts the same credential");
+    assert_eq!(calls[1].site, "https://example.com:8443");
+    assert_eq!(calls[1].account, account);
+    assert_eq!(calls[1].password, password);
+    let prompt = reasoner.last_prompt();
+    assert!(prompt.contains(marker), "{prompt}");
+    assert!(!prompt.contains(account), "account leaked in prompt");
+    assert!(!prompt.contains(password), "password leaked in prompt");
+    let final_snapshot = snap(&sb, now + 2000);
+    let users = role_messages(&final_snapshot, "user");
+    assert_eq!(users.len(), 3, "{final_snapshot}");
+    assert_eq!(users[2]["text"].as_str(), Some(raw.as_str()));
+    assert!(users[2].get("modelText").is_none());
+    let state_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state.json"))
+            .expect("state json");
+    let stored: Vec<&Value> = state_json["messages"]
+        .as_array()
+        .expect("state messages")
+        .iter()
+        .filter(|message| message["role"] == json!("user"))
+        .collect();
+    assert_eq!(stored.len(), 3, "{state_json}");
+    assert_eq!(stored[2]["text"].as_str(), Some(raw.as_str()));
+    assert_eq!(stored[2]["modelText"].as_str(), Some(clean_sanitized.as_str()));
+    let logs = backend.logs().join("\n");
+    assert!(
+        !logs.contains(account) && !logs.contains(password),
+        "logs leaked credential"
+    );
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -885,10 +992,21 @@ fn command_send_inline_credential_store_failure_rejects_without_queueing_or_leak
     let after_text = after.to_string();
     assert!(!after_text.contains(account) && !after_text.contains(password));
     let state_path = dir.join("data").join("superbot").join("state.json");
-    if let Ok(state_text) = std::fs::read_to_string(&state_path) {
-        assert!(!state_text.contains(account), "state leaked account");
-        assert!(!state_text.contains(password), "state leaked password");
-    }
+    let state_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state.json"))
+            .expect("state json");
+    assert_eq!(
+        state_json["messages"].as_array().map(Vec::len),
+        Some(0),
+        "failed send must not persist a message: {state_json}"
+    );
+    let state_text = std::fs::read_to_string(&state_path).expect("state.json");
+    assert!(!state_text.contains(account), "state leaked account");
+    assert!(!state_text.contains(password), "state leaked password");
+    assert!(
+        !state_text.contains(super::inline_credentials::INLINE_CREDENTIAL_MARKER),
+        "failed send must not persist a marker either"
+    );
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(reasoner.request_count(), 0, "failed send must not wake the model");
     let logs = backend.logs().join("\n");
@@ -914,7 +1032,18 @@ fn command_send_without_inline_pattern_is_unchanged_and_does_not_call_store() {
     assert!(backend.inline_calls().is_empty(), "no inline pattern must not call the store");
     assert_eq!(snapshot["messages"][0]["text"], json!(text));
     assert!(!snapshot.to_string().contains(super::inline_credentials::INLINE_CREDENTIAL_MARKER));
+    assert!(snapshot["messages"][0].get("modelText").is_none());
     assert!(reasoner.last_prompt().contains(text));
+    let state_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("data").join("superbot").join("state.json"))
+            .expect("state.json"),
+    )
+    .expect("state json");
+    assert_eq!(state_json["messages"][0]["text"], json!(text));
+    assert!(
+        state_json["messages"][0].get("modelText").is_none(),
+        "a message without inline credential carries no modelText: {state_json}"
+    );
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1025,6 +1154,355 @@ fn submit_credential_event_lets_model_generate_ack_and_redispatch_browser_task()
     assert!(!state_text.contains(email) && !state_text.contains(password));
     let logs = backend.logs().join("\n");
     assert!(!logs.contains(email) && !logs.contains(password));
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_credential_model_context_stays_sanitized_in_history_context_chars_and_after_restart() {
+    let dir = scratch("inline-history");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+    let account = "synthetic-history-account";
+    let password = "SYNTHETIC-HISTORY-INLINE-SECRET-A1C4X9";
+    let raw = format!(
+        "打开 https://history.example.test/#/login 账号：{account} 密码：{password}"
+    );
+    let marker = super::inline_credentials::INLINE_CREDENTIAL_MARKER;
+    let clean_sanitized = super::store::clean_text(
+        &super::inline_credentials::extract_inline_credential(&raw)
+            .expect("inline credential")
+            .sanitized_text,
+        super::store::MAX_TEXT_CHARS,
+    );
+    let first_reply = "已收到登录请求";
+    reasoner.push_reply(json!({ "reply": first_reply, "operations": [] }));
+    sb.command(json!({ "type": "send", "text": raw.clone() }), now)
+        .expect("send inline credential");
+    wait_for_requests(&sb, &reasoner, 1, now);
+
+    // A later ordinary turn carries the earlier user message into the model
+    // timeline through its model-only sanitized copy, never the typed values.
+    let second_text = "继续处理登录";
+    let second_reply = "已按原目标继续";
+    reasoner.push_reply(json!({ "reply": second_reply, "operations": [] }));
+    sb.command(json!({ "type": "send", "text": second_text }), now + 1000)
+        .expect("second turn");
+    wait_for_requests(&sb, &reasoner, 2, now + 1000);
+    let second_prompt = reasoner.last_prompt();
+    assert!(second_prompt.contains("【最近时间线】"), "{second_prompt}");
+    assert!(
+        second_prompt.contains(&format!("用户：{clean_sanitized}")),
+        "{second_prompt}"
+    );
+    assert!(second_prompt.contains(second_text), "{second_prompt}");
+    assert!(second_prompt.contains(marker), "{second_prompt}");
+    assert!(!second_prompt.contains(account), "account leaked into timeline");
+    assert!(
+        !second_prompt.contains(password),
+        "password leaked into timeline"
+    );
+
+    // Snapshot context accounting counts the model-visible (sanitized) chars,
+    // while the visible user message stays the typed original.
+    let settled = snap(&sb, now + 1000);
+    let expected_chars = clean_sanitized.chars().count()
+        + first_reply.chars().count()
+        + second_text.chars().count()
+        + second_reply.chars().count();
+    assert_eq!(
+        settled["context"]["contextChars"],
+        json!(expected_chars),
+        "{settled}"
+    );
+    assert_eq!(settled["context"]["uncompactedMessages"], json!(4));
+    let users = role_messages(&settled, "user");
+    assert_eq!(users.len(), 2, "{settled}");
+    assert_eq!(users[0]["text"].as_str(), Some(raw.as_str()));
+    assert!(users[0].get("modelText").is_none());
+    assert_eq!(users[1]["text"].as_str(), Some(second_text));
+
+    // A restart restores the visible text and the sanitized model copy.
+    sb.shutdown();
+    let (restarted, restarted_reasoner) = make(&dir, Arc::clone(&backend), now + 5000);
+    let restarted_snapshot = snap(&restarted, now + 5000);
+    let restored_users = role_messages(&restarted_snapshot, "user");
+    assert_eq!(restored_users.len(), 2, "{restarted_snapshot}");
+    assert_eq!(restored_users[0]["text"].as_str(), Some(raw.as_str()));
+    assert!(restored_users[0].get("modelText").is_none());
+    restarted_reasoner.push_reply(json!({ "reply": "重启后的回复", "operations": [] }));
+    restarted
+        .command(json!({ "type": "send", "text": "重启后继续" }), now + 5000)
+        .expect("send after restart");
+    wait_for_requests(&restarted, &restarted_reasoner, 1, now + 5000);
+    let restarted_prompt = restarted_reasoner.last_prompt();
+    assert!(
+        restarted_prompt.contains(&format!("用户：{clean_sanitized}")),
+        "{restarted_prompt}"
+    );
+    assert!(restarted_prompt.contains(marker), "{restarted_prompt}");
+    assert!(!restarted_prompt.contains(account), "account leaked after restart");
+    assert!(
+        !restarted_prompt.contains(password),
+        "password leaked after restart"
+    );
+    let restarted_logs = backend.logs().join("\n");
+    assert!(
+        !restarted_logs.contains(account) && !restarted_logs.contains(password),
+        "logs leaked credential"
+    );
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_credential_model_context_drives_compaction_prompt_and_before_chars() {
+    let dir = scratch("inline-compact");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(json!({ "type": "configure", "enabled": true }), now)
+        .expect("enable");
+    let account = "synthetic-compact-account";
+    let password = "SYNTHETIC-COMPACT-INLINE-SECRET-B2D7K3";
+    let raw = format!(
+        "打开 https://compact.example.test/login 账号：{account} 密码：{password}"
+    );
+    let marker = super::inline_credentials::INLINE_CREDENTIAL_MARKER;
+    let clean_sanitized = super::store::clean_text(
+        &super::inline_credentials::extract_inline_credential(&raw)
+            .expect("inline credential")
+            .sanitized_text,
+        super::store::MAX_TEXT_CHARS,
+    );
+    let first_reply = "已收到登录请求";
+    reasoner.push_reply(json!({ "reply": first_reply, "operations": [] }));
+    sb.command(json!({ "type": "send", "text": raw.clone() }), now)
+        .expect("send inline credential");
+    wait_for_requests(&sb, &reasoner, 1, now);
+
+    let seeded: Vec<String> = (0..8)
+        .map(|index| format!("填充消息 {index} {}", "文".repeat(1_500)))
+        .collect();
+    {
+        let mut inner = sb.lock();
+        for (index, text) in seeded.iter().enumerate() {
+            let id = inner.next_id("msg");
+            inner.messages.push(super::store::Message {
+                id,
+                role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
+                text: text.clone(),
+                at: now + 10 + index as i64,
+                attachments: Vec::new(),
+                model_text: None,
+            });
+        }
+    }
+    reasoner.push_reply(json!({ "summary": "压缩后的摘要" }));
+    reasoner.push_reply(json!({ "reply": "主轮完成", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "触发压缩" }), now + 100)
+        .expect("send that triggers compaction");
+    wait_for_requests(&sb, &reasoner, 3, now + 100);
+
+    let requests = reasoner.requests.lock().unwrap().clone();
+    let compaction = requests
+        .iter()
+        .find(|request| request.system == super::pi::COMPACTION_SYSTEM_PROMPT)
+        .expect("auto compaction model request");
+    assert!(compaction.prompt.contains("【待压缩消息】"));
+    assert!(
+        compaction.prompt.contains(&format!("用户：{clean_sanitized}")),
+        "{}",
+        compaction.prompt
+    );
+    assert!(compaction.prompt.contains(marker), "{}", compaction.prompt);
+    assert!(
+        !compaction.prompt.contains(account),
+        "account leaked into compaction prompt"
+    );
+    assert!(
+        !compaction.prompt.contains(password),
+        "password leaked into compaction prompt"
+    );
+    assert!(compaction.prompt.contains("填充消息 0"), "{}", compaction.prompt);
+    assert!(
+        !compaction.prompt.contains("填充消息 5"),
+        "kept recent messages stay out: {}",
+        compaction.prompt
+    );
+    assert!(
+        !compaction.prompt.contains("触发压缩"),
+        "{}",
+        compaction.prompt
+    );
+
+    let expected_before = clean_sanitized.chars().count()
+        + first_reply.chars().count()
+        + seeded[..5]
+            .iter()
+            .map(|text| text.chars().count())
+            .sum::<usize>();
+    let finished = snap(&sb, now + 100);
+    let compactions = finished["context"]["compactions"]
+        .as_array()
+        .expect("compactions");
+    assert_eq!(compactions.len(), 1, "{finished}");
+    assert_eq!(compactions[0]["coveredMessages"], json!(7), "{finished}");
+    assert_eq!(
+        compactions[0]["beforeChars"],
+        json!(expected_before),
+        "{finished}"
+    );
+    assert_eq!(
+        finished["context"]["summary"]["text"],
+        json!("压缩后的摘要")
+    );
+    let users = role_messages(&finished, "user");
+    assert_eq!(users[0]["text"].as_str(), Some(raw.as_str()));
+    assert!(users[0].get("modelText").is_none());
+    let logs = backend.logs().join("\n");
+    assert!(
+        !logs.contains(account) && !logs.contains(password),
+        "logs leaked credential"
+    );
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn inline_credential_model_context_drives_proactive_prompt_and_memory_query() {
+    let dir = scratch("inline-proactive");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    sb.command(
+        json!({
+            "type": "configure",
+            "enabled": true,
+            "proactive": true,
+            "proactiveAutoReply": true,
+            "idleMinutes": 60
+        }),
+        now,
+    )
+    .expect("enable proactive");
+    let account = "synthetic-proactive-account";
+    let password = "SYNTHETIC-PROACTIVE-INLINE-SECRET-C8M5R1";
+    let raw = format!(
+        "打开 https://proactive.example.test/#/x 账号：{account} 密码：{password}"
+    );
+    let marker = super::inline_credentials::INLINE_CREDENTIAL_MARKER;
+    let clean_sanitized = super::store::clean_text(
+        &super::inline_credentials::extract_inline_credential(&raw)
+            .expect("inline credential")
+            .sanitized_text,
+        super::store::MAX_TEXT_CHARS,
+    );
+    reasoner.push_reply(json!({ "reply": "已收到登录请求", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": raw.clone() }), now)
+        .expect("send inline credential");
+    wait_for_requests(&sb, &reasoner, 1, now);
+    assert_eq!(
+        backend.context_queries().last().map(String::as_str),
+        Some(clean_sanitized.as_str()),
+        "current input memory query must use the sanitized copy"
+    );
+
+    reasoner.push_reply(json!({ "reply": "主动跟进：继续处理登录" }));
+    let follow = sb
+        .tick(now + 60 * 60_000, 480)
+        .expect("tick")
+        .expect("content proactive follow-up");
+    assert_eq!(follow["role"], json!("followup"));
+    assert_eq!(follow["text"], json!("主动跟进：继续处理登录"));
+
+    let requests = reasoner.requests.lock().unwrap().clone();
+    let proactive = requests
+        .iter()
+        .find(|request| request.system == super::pi::PROACTIVE_SYSTEM_PROMPT)
+        .expect("proactive model request");
+    assert!(proactive.prompt.contains("【最近时间线】"), "{}", proactive.prompt);
+    assert!(
+        proactive.prompt.contains(&format!("用户：{clean_sanitized}")),
+        "{}",
+        proactive.prompt
+    );
+    assert!(proactive.prompt.contains(marker), "{}", proactive.prompt);
+    assert!(
+        !proactive.prompt.contains(account),
+        "account leaked into proactive prompt"
+    );
+    assert!(
+        !proactive.prompt.contains(password),
+        "password leaked into proactive prompt"
+    );
+    let query = backend
+        .context_queries()
+        .last()
+        .cloned()
+        .expect("proactive memory query");
+    assert_eq!(query, clean_sanitized, "proactive memory query must use the sanitized copy");
+    assert!(!query.contains(account) && !query.contains(password));
+
+    let settled = snap(&sb, now + 60 * 60_000);
+    let users = role_messages(&settled, "user");
+    assert_eq!(users.len(), 1, "{settled}");
+    assert_eq!(users[0]["text"].as_str(), Some(raw.as_str()));
+    assert!(users[0].get("modelText").is_none());
+    let logs = backend.logs().join("\n");
+    assert!(
+        !logs.contains(account) && !logs.contains(password),
+        "logs leaked credential"
+    );
+    sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_state_without_model_text_loads_unchanged_and_stays_without_it() {
+    let dir = scratch("inline-legacy");
+    let now = 1_767_578_400_000;
+    let backend = ScriptedBackend::new(Err("unused".to_string()));
+    let legacy_text = "旧版本消息：打开 https://legacy.example.test 账号：旧账号 密码：旧密码";
+    let mut state = super::store::Persisted::default();
+    state.config.enabled = true;
+    state.seq = 1;
+    state.messages.push(super::store::Message {
+        id: "msg-1".into(),
+        role: "user".into(),
+        text: legacy_text.into(),
+        at: now - 1000,
+        attachments: Vec::new(),
+        model_text: None,
+    });
+    super::store::save(&dir.join("data"), &state).expect("seed legacy state");
+    let (sb, reasoner) = make(&dir, Arc::clone(&backend), now);
+    let loaded = snap(&sb, now);
+    let users = role_messages(&loaded, "user");
+    assert_eq!(users.len(), 1, "{loaded}");
+    assert_eq!(users[0]["text"].as_str(), Some(legacy_text));
+    assert!(users[0].get("modelText").is_none());
+
+    reasoner.push_reply(json!({ "reply": "继续处理", "operations": [] }));
+    sb.command(json!({ "type": "send", "text": "旧状态后继续" }), now)
+        .expect("send after legacy load");
+    wait_for_requests(&sb, &reasoner, 1, now);
+    let prompt = reasoner.last_prompt();
+    assert!(prompt.contains(legacy_text), "{prompt}");
+    assert!(!prompt.contains(super::inline_credentials::INLINE_CREDENTIAL_MARKER));
+
+    let state_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("data").join("superbot").join("state.json"))
+            .expect("state.json"),
+    )
+    .expect("state json");
+    assert!(
+        state_json["messages"][0].get("modelText").is_none(),
+        "a legacy message without separation stays without modelText: {state_json}"
+    );
     sb.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

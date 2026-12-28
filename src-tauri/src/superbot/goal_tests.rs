@@ -1587,6 +1587,7 @@ fn proactive_prompt_includes_open_goals_redacted_and_uses_goal_title_query() {
             text: "请帮我跟进发布".to_string(),
             at: now,
             attachments: Vec::new(),
+            model_text: None,
         });
         inner.goals.push(Goal {
             id: "goal-active".to_string(),
@@ -1715,6 +1716,7 @@ fn proactive_prompt_with_max_content_and_many_goals_stays_within_budget() {
             text: "被摘要覆盖".to_string(),
             at: 0,
             attachments: Vec::new(),
+            model_text: None,
         });
         for index in 1..=20 {
             inner.messages.push(Message {
@@ -1723,6 +1725,7 @@ fn proactive_prompt_with_max_content_and_many_goals_stays_within_budget() {
                 text: format!("消息 {index} {}", "内容".repeat(400)),
                 at: index as i64,
                 attachments: Vec::new(),
+                model_text: None,
             });
         }
         inner.pending.push(Pending {

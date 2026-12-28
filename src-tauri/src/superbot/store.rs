@@ -85,6 +85,12 @@ pub(crate) struct Message {
     /// non-user messages; serialized only when present.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<InputAttachment>,
+    /// Model-facing text when it must differ from the visible `text` (for
+    /// example an inline login credential the host replaced by the safe
+    /// marker). Serialized as `modelText`; absent when identical to `text`
+    /// and never exposed in the UI snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_text: Option<String>,
 }
 
 /// Enforce the stored attachment bounds on load and before every write.
@@ -97,6 +103,29 @@ pub(crate) fn bound_input_attachments(attachments: &mut Vec<InputAttachment>) {
             attachment.label = Some(truncate_chars(label, MAX_ATTACHMENT_LABEL_CHARS));
         }
     }
+}
+
+/// Text the model sees for one timeline message: the host-sanitized
+/// `model_text` when it differs from the visible text, otherwise the visible
+/// text itself (older saved states and every non-credential message).
+pub(crate) fn message_model_text(message: &Message) -> &str {
+    match message.model_text.as_deref() {
+        Some(text) if !text.is_empty() => text,
+        _ => &message.text,
+    }
+}
+
+/// Enforce the stored message bounds on load and before every write. The
+/// visible text and the model-only text are each capped at [`MAX_TEXT_CHARS`];
+/// a `model_text` equal to the visible text carries no separation and is
+/// dropped.
+pub(crate) fn bound_message(message: &mut Message) {
+    message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
+    if let Some(model_text) = message.model_text.as_deref() {
+        let bounded = truncate_chars(model_text, MAX_TEXT_CHARS);
+        message.model_text = (!bounded.is_empty() && bounded != message.text).then_some(bounded);
+    }
+    bound_input_attachments(&mut message.attachments);
 }
 
 /// One browser/action task as shown in the timeline.
@@ -336,8 +365,7 @@ impl Persisted {
             summary.text = truncate_chars(&summary.text, CONTEXT_SUMMARY_MAX_CHARS);
         }
         for message in &mut self.messages {
-            message.text = truncate_chars(&message.text, MAX_TEXT_CHARS);
-            bound_input_attachments(&mut message.attachments);
+            bound_message(message);
         }
         for task in &mut self.tasks {
             bound_task_session_id(&mut task.session_id);
@@ -536,6 +564,7 @@ mod tests {
                 text: "x".into(),
                 at: i as i64,
                 attachments: Vec::new(),
+                model_text: None,
             });
         }
         for i in 0..(MAX_TASKS + 5) {
@@ -615,5 +644,64 @@ mod tests {
             pending_key("A", "背景"),
             pending_key("B", "背景")
         );
+    }
+
+    #[test]
+    fn model_text_round_trips_only_when_it_differs_and_legacy_messages_load_without_it() {
+        let legacy: Message = serde_json::from_str(
+            r#"{"id":"m-1","role":"user","text":"账号：admin 密码：raw","at":7}"#,
+        )
+        .expect("legacy message without modelText");
+        assert_eq!(legacy.model_text, None);
+        assert_eq!(message_model_text(&legacy), "账号：admin 密码：raw");
+        let legacy_json = serde_json::to_value(&legacy).expect("serialize");
+        assert!(legacy_json.get("modelText").is_none());
+
+        let sanitized = "账号：[凭证已通过安全存储提供] 密码：[凭证已通过安全存储提供]";
+        let mut split = legacy;
+        split.model_text = Some(sanitized.into());
+        assert_eq!(message_model_text(&split), sanitized);
+        let value = serde_json::to_value(&split).expect("serialize");
+        assert_eq!(value["modelText"], serde_json::json!(sanitized));
+        assert_eq!(value["text"], serde_json::json!("账号：admin 密码：raw"));
+        let restored: Message = serde_json::from_value(value).expect("round trip");
+        assert_eq!(restored, split);
+    }
+
+    #[test]
+    fn bound_message_bounds_both_fields_and_drops_redundant_model_text() {
+        let mut message = Message {
+            id: "m-1".into(),
+            role: "user".into(),
+            text: format!("RAW{}", "长".repeat(MAX_TEXT_CHARS + 50)),
+            at: 1,
+            attachments: Vec::new(),
+            model_text: Some(format!("SAFE{}", "短".repeat(MAX_TEXT_CHARS + 50))),
+        };
+        bound_message(&mut message);
+        assert_eq!(message.text.chars().count(), MAX_TEXT_CHARS);
+        let model = message_model_text(&message);
+        assert!(model.starts_with("SAFE"), "{model}");
+        assert_eq!(model.chars().count(), MAX_TEXT_CHARS);
+
+        let mut same = Message {
+            id: "m-2".into(),
+            role: "user".into(),
+            text: "同一段文字".into(),
+            at: 2,
+            attachments: Vec::new(),
+            model_text: Some("同一段文字".into()),
+        };
+        bound_message(&mut same);
+        assert_eq!(same.model_text, None);
+        assert_eq!(message_model_text(&same), "同一段文字");
+
+        let mut empty = Message {
+            model_text: Some(String::new()),
+            ..same
+        };
+        bound_message(&mut empty);
+        assert_eq!(empty.model_text, None);
+        assert_eq!(message_model_text(&empty), "同一段文字");
     }
 }

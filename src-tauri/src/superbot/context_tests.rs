@@ -271,6 +271,7 @@ fn push_message(inner: &mut Inner, role: &str, text: String, at: i64) -> String 
         text,
         at,
         attachments: Vec::new(),
+        model_text: None,
     });
     id
 }
@@ -373,6 +374,7 @@ fn estimate_tokens_and_context_snapshot_defaults_are_honest() {
                 text: "aa".into(),
                 at: now,
                 attachments: Vec::new(),
+                model_text: None,
             },
             Message {
                 id: "m-2".into(),
@@ -380,6 +382,7 @@ fn estimate_tokens_and_context_snapshot_defaults_are_honest() {
                 text: "bbb".into(),
                 at: now + 1,
                 attachments: Vec::new(),
+                model_text: None,
             },
             Message {
                 id: "m-3".into(),
@@ -387,6 +390,7 @@ fn estimate_tokens_and_context_snapshot_defaults_are_honest() {
                 text: "cccc".into(),
                 at: now + 2,
                 attachments: Vec::new(),
+                model_text: None,
             },
             Message {
                 id: "m-4".into(),
@@ -394,6 +398,7 @@ fn estimate_tokens_and_context_snapshot_defaults_are_honest() {
                 text: "ddddd".into(),
                 at: now + 3,
                 attachments: Vec::new(),
+                model_text: None,
             },
         ];
         inner.context_summary = Some(ContextSummary {
@@ -997,6 +1002,7 @@ fn prompt_uses_summary_and_uncompacted_messages_with_fallbacks_and_bounds() {
                 text,
                 at: now + index as i64,
                 attachments: Vec::new(),
+                model_text: None,
             });
         }
         inner.context_summary = Some(ContextSummary {
