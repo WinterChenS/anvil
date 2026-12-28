@@ -18,7 +18,8 @@ use anvil_browser_session::{
 };
 
 use super::{
-    AnviBrowserRuntime, AnviRuntimeConfig, SystemRuntimeClock, fill_outcome_from_machine_outcome,
+    AnviBrowserRuntime, AnviRuntimeConfig, CollaborativeCredentialCardRequest,
+    CollaborativeCredentialCardSink, SystemRuntimeClock, fill_outcome_from_machine_outcome,
     mirror_payload_for_delivery, mirror_payload_for_event,
 };
 
@@ -1700,5 +1701,161 @@ fn tool_backend_operator_send_maps_auth_decision_and_missing_auth_is_visible() {
     }
     assert!(runtime.activation_status(&session()).unwrap().is_none());
     assert!(broker.credential_requests().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct RecordingCardSink {
+    requests: Mutex<Vec<CollaborativeCredentialCardRequest>>,
+}
+
+impl CollaborativeCredentialCardSink for RecordingCardSink {
+    fn ensure_credential_card(&self, request: &CollaborativeCredentialCardRequest) -> bool {
+        self.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request.clone());
+        true
+    }
+}
+
+#[test]
+fn runtime_card_sink_fires_only_for_missing_credentials_and_stays_value_free() {
+    let dir = scratch("card-sink");
+    let clock = TestClock::new(14_000);
+    let catalog = dir.join("catalog.sqlite");
+    let _ = anvil_catalog::Store::open(&catalog).expect("catalog");
+    let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, Some(catalog.clone()));
+    let sink = Arc::new(RecordingCardSink {
+        requests: Mutex::new(Vec::new()),
+    });
+    runtime.set_collaborative_credential_card_sink(sink.clone());
+    let session = session();
+    runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    runtime.start_operator(&session, "sign in").expect("start");
+
+    let sentinel = "synthetic-card-sink-hint-91";
+    let mut fields = login_fields();
+    fields[1].hint = Some(sentinel.into());
+    let missing_event = OperatorEvent::AuthRequired {
+        request_id: RequestId::new("auth-sink-1"),
+        origin: ORIGIN.into(),
+        display_site: "accounts.example.test".into(),
+        reason: AuthRequiredReason::CredentialsMissing,
+        fields,
+        message: None,
+    };
+    let outcome = runtime
+        .apply_operator_event(&session, missing_event.clone())
+        .expect("missing auth");
+    assert!(outcome.actions.iter().any(|action| matches!(
+        action,
+        anvil_browser_session::SupervisorAction::AskUserForCredentials { .. }
+    )));
+    let recorded = sink
+        .requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].request_id.as_str(), "auth-sink-1");
+    assert_eq!(recorded[0].origin, ORIGIN);
+    assert_eq!(recorded[0].session_id, session);
+    assert_eq!(recorded[0].fields.len(), 2);
+    let secret_field = recorded[0]
+        .fields
+        .iter()
+        .find(|field| field.secret)
+        .expect("secret field");
+    assert_eq!(
+        secret_field.hint.as_deref(),
+        Some(anvil_browser_session::SECRET_MASK)
+    );
+    assert!(
+        recorded[0]
+            .fields
+            .iter()
+            .all(|field| field.hint.as_deref() != Some(sentinel))
+    );
+    let recorded_debug = format!("{recorded:?}");
+    assert!(!recorded_debug.contains(sentinel));
+
+    // A duplicate request id is rejected before any state/action/sink change.
+    let duplicate = runtime.apply_operator_event(&session, missing_event);
+    assert!(duplicate.is_err(), "{duplicate:?}");
+    assert_eq!(
+        sink.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
+
+    // Already-saved/user-supplied credentials choose auto-injection, never the
+    // credential card sink; rejected credentials require a supervisor decision
+    // and likewise never create a card automatically.
+    runtime
+        .store_account_credentials(ORIGIN, "synthetic-sink@example.test", sentinel)
+        .expect("store");
+    let available = runtime
+        .apply_operator_event(
+            &session,
+            OperatorEvent::AuthRequired {
+                request_id: RequestId::new("auth-sink-available"),
+                origin: ORIGIN.into(),
+                display_site: "accounts.example.test".into(),
+                reason: AuthRequiredReason::CredentialsMissing,
+                fields: login_fields(),
+                message: None,
+            },
+        )
+        .expect("available auth");
+    assert!(available.actions.iter().any(|action| matches!(
+        action,
+        anvil_browser_session::SupervisorAction::InjectSavedCredential { .. }
+    )));
+    assert_eq!(
+        sink.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
+    runtime.mark_credentials_rejected(ORIGIN);
+    let rejected = runtime
+        .apply_operator_event(
+            &session,
+            OperatorEvent::AuthRequired {
+                request_id: RequestId::new("auth-sink-rejected"),
+                origin: ORIGIN.into(),
+                display_site: "accounts.example.test".into(),
+                reason: AuthRequiredReason::CredentialsMissing,
+                fields: login_fields(),
+                message: None,
+            },
+        )
+        .expect("rejected auth");
+    assert!(rejected.actions.iter().any(|action| matches!(
+        action,
+        anvil_browser_session::SupervisorAction::RequestCredentialUpdate { .. }
+    )));
+    assert!(!rejected.actions.iter().any(|action| matches!(
+        action,
+        anvil_browser_session::SupervisorAction::AskUserForCredentials { .. }
+    )));
+    assert_eq!(
+        sink.requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1
+    );
+    let events_text = serde_json::to_string(
+        &runtime.workspace_events_since(0, 200).expect("workspace events"),
+    )
+    .expect("serialize");
+    assert!(!events_text.contains(sentinel));
     let _ = std::fs::remove_dir_all(&dir);
 }

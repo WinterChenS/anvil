@@ -471,6 +471,7 @@ pub struct Superbot {
     inner: Mutex<Inner>,
     agent: Mutex<Option<agent_loop::AgentRuntime>>,
     browser_tools: RwLock<Arc<dyn tool_backend::BrowserToolBackend>>,
+    credential_continuation: RwLock<Arc<dyn tool_backend::CollaborativeCredentialContinuation>>,
     approval_gate: RwLock<Arc<dyn tool_backend::HostApprovalGate>>,
     agent_service: RwLock<Arc<dyn agent_service::AgentService>>,
     schedule_service: RwLock<Arc<dyn schedule_service::ScheduleService>>,
@@ -483,6 +484,32 @@ pub struct Superbot {
     execute_tx: Mutex<Option<Sender<ExecuteJob>>>,
     browser_threads: Mutex<Vec<JoinHandle<()>>>,
     subagent_threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Runtime-to-coordinator sink for collaborative credential cards. Holds a
+/// `Weak<Superbot>` so the runtime never keeps the coordinator alive (the
+/// coordinator owns the runtime backend); legacy/pre-runtime setups keep no
+/// sink and keep the fail-closed default behavior.
+pub(crate) struct SuperbotCredentialCardSink {
+    superbot: std::sync::Weak<Superbot>,
+}
+
+impl SuperbotCredentialCardSink {
+    pub(crate) fn new(superbot: std::sync::Weak<Superbot>) -> Self {
+        Self { superbot }
+    }
+}
+
+impl crate::anvi::CollaborativeCredentialCardSink for SuperbotCredentialCardSink {
+    fn ensure_credential_card(
+        &self,
+        request: &crate::anvi::CollaborativeCredentialCardRequest,
+    ) -> bool {
+        let Some(superbot) = self.superbot.upgrade() else {
+            return false;
+        };
+        superbot.ensure_collaborative_credential_card(request)
+    }
 }
 
 impl Superbot {
@@ -520,6 +547,9 @@ impl Superbot {
             inner: Mutex::new(inner),
             agent: Mutex::new(initial_agent),
             browser_tools: RwLock::new(Arc::new(tool_backend::UnavailableBrowserToolBackend)),
+            credential_continuation: RwLock::new(Arc::new(
+                tool_backend::UnavailableCollaborativeCredentialContinuation,
+            )),
             approval_gate: RwLock::new(Arc::new(tool_backend::PendingHostApprovalGate)),
             agent_service: RwLock::new(Arc::new(agent_service::UnavailableAgentService)),
             schedule_service: RwLock::new(Arc::new(schedule_service::UnavailableScheduleService)),
@@ -611,6 +641,123 @@ impl Superbot {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
+    }
+
+    /// Register the collaborative credential resume seam (ARCH-07B). Wired by
+    /// `host::start` to the same runtime browser tool backend so a saved
+    /// credential card resumes the waiting operator on the same owned page;
+    /// absent/legacy setups keep the fail-closed default.
+    pub(crate) fn set_collaborative_credential_continuation(
+        &self,
+        continuation: Arc<dyn tool_backend::CollaborativeCredentialContinuation>,
+    ) {
+        *self
+            .credential_continuation
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = continuation;
+    }
+
+    fn collaborative_credential_continuation(
+        &self,
+    ) -> Arc<dyn tool_backend::CollaborativeCredentialContinuation> {
+        Arc::clone(
+            &self
+                .credential_continuation
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Project one collaborative `AskUserForCredentials` action into a real
+    /// trusted-UI credential card task attachment. The card reuses the
+    /// existing `cred-<taskId>` sanitized contract and the task id encodes the
+    /// machine auth request id (`card-<requestId>`) so submit can resume the
+    /// pending auth on the same session even after a restart. Idempotent per
+    /// auth request; malformed metadata fails closed without a card.
+    pub(crate) fn ensure_collaborative_credential_card(
+        &self,
+        request: &crate::anvi::CollaborativeCredentialCardRequest,
+    ) -> bool {
+        let Some(task_id) = credential::collaborative_task_id(request.request_id.as_str()) else {
+            self.backend
+                .log("superbot: collaborative credential card skipped: invalid request id");
+            return false;
+        };
+        if !request.session_id.is_valid() {
+            self.backend
+                .log("superbot: collaborative credential card skipped: invalid session id");
+            return false;
+        }
+        let fields: Vec<Value> = request
+            .fields
+            .iter()
+            .map(|field| {
+                json!({
+                    "key": field.key,
+                    "type": field.field_type,
+                    "label": field.label,
+                    "placeholder": if field.secret {
+                        String::new()
+                    } else {
+                        field.hint.clone().unwrap_or_default()
+                    },
+                    "required": field.required,
+                    "secret": field.secret,
+                })
+            })
+            .collect();
+        let now = anvil_session::clock::unix_millis();
+        let Some(attachment) =
+            credential::sanitize_collaborative_request(&request.origin, &fields, &task_id, now)
+        else {
+            self.backend.log(
+                "superbot: collaborative credential card skipped: invalid credential metadata",
+            );
+            return false;
+        };
+        let display_site = attachment
+            .get("displaySite")
+            .and_then(Value::as_str)
+            .unwrap_or("该站点")
+            .to_string();
+        let title = store::truncate_chars(&format!("登录凭证：{display_site}"), 120);
+        let detail = store::truncate_chars(
+            &format!(
+                "站点 {display_site} 的协作浏览器登录需要用户提供凭证；请在凭证卡中填写并保存。"
+            ),
+            MAX_TASK_DETAIL_CHARS,
+        );
+        let expected_request_id = format!("cred-{task_id}");
+        let mut inner = self.lock();
+        if let Some(existing) = inner.tasks.iter().find(|task| task.id == task_id) {
+            return existing.attachments.iter().any(|attachment| {
+                attachment.get("kind").and_then(Value::as_str) == Some("credential_request")
+                    && attachment.get("requestId").and_then(Value::as_str)
+                        == Some(expected_request_id.as_str())
+            });
+        }
+        let mut session_id = Some(request.session_id.as_str().to_string());
+        store::bound_task_session_id(&mut session_id);
+        inner.tasks.push(Task {
+            id: task_id,
+            kind: "browser".into(),
+            title,
+            status: "handoff".into(),
+            detail,
+            plan: None,
+            step: None,
+            tab_id: None,
+            run_id: None,
+            session_id,
+            attachments: vec![attachment],
+            anchor_message_id: None,
+            created_at: now,
+        });
+        inner.bound();
+        self.persist(&inner);
+        drop(inner);
+        self.emit();
+        true
     }
 
     /// Register the trusted host approval gate. Production installs the
@@ -1088,6 +1235,10 @@ impl Superbot {
             };
         };
         let attachment = inner.tasks[task_index].attachments[attachment_index].clone();
+        let task_id = inner.tasks[task_index].id.clone();
+        let collaborative_request_id =
+            credential::collaborative_request_id(&task_id).map(str::to_string);
+        let collaborative_session_id = inner.tasks[task_index].session_id.clone();
         let validated = credential::validate_for_request(&attachment, &parsed, at)?;
         let display_site = credential::canonical_origin(&validated.site)
             .map(|(_site, display)| display)
@@ -1103,12 +1254,35 @@ impl Superbot {
         self.persist(&inner);
         drop(inner);
         self.emit();
-        let event = store::truncate_chars(
-            &format!(
-                "【宿主事件】用户已通过凭证卡保存了站点 {display_site} 的登录凭证（已加密存储）。如果最近有浏览器任务因该站点登录而交还用户，请根据最近对话中的原目标直接重新派发浏览器任务继续完成；宿主会在同源登录页自动使用已保存凭证，无需再向用户索要或复述密码。不要编造登录成功，等待真实任务结果；无法确定原目标时再简短询问。"
-            ),
-            MAX_HOST_EVENT_CHARS,
-        );
+        // The encrypted row is stored and the card is marked resolved before
+        // notifying the collaborative runtime (no coordinator lock held while
+        // the runtime injects or waits). Only a still-pending request on the
+        // same owned session/page reports resumed; timeout/handoff/absent
+        // runtime is ignored safely and the host event still wakes the model.
+        let collaborative = collaborative_request_id.is_some();
+        let resumed = collaborative_request_id.as_deref().is_some_and(|request_id| {
+            self.collaborative_credential_continuation()
+                .resume_pending_auth(collaborative_session_id.as_deref(), request_id)
+        });
+        let event = if collaborative {
+            let text = if resumed {
+                format!(
+                    "【宿主事件】用户已通过凭证卡保存了站点 {display_site} 的登录凭证（已加密存储）；宿主已通知当前持久浏览器页面上的协作操作员使用该凭证继续原任务。请等待或调用 browser.operator.wait 获取真实进展后再向用户汇报；不要重新打开页面、重新派发浏览器任务或再次向用户索要或复述凭证。不要编造登录成功。"
+                )
+            } else {
+                format!(
+                    "【宿主事件】用户已通过凭证卡保存了站点 {display_site} 的登录凭证（已加密存储）；当前没有可立即续跑的等待中认证（可能已超时或已交还）。如需继续，请在原会话的持久页面上继续原任务，宿主会在同源登录页自动使用已保存凭证；不要重新打开页面或再次向用户索要或复述凭证。不要编造登录成功，等待真实结果。"
+                )
+            };
+            store::truncate_chars(&text, MAX_HOST_EVENT_CHARS)
+        } else {
+            store::truncate_chars(
+                &format!(
+                    "【宿主事件】用户已通过凭证卡保存了站点 {display_site} 的登录凭证（已加密存储）。如果最近有浏览器任务因该站点登录而交还用户，请根据最近对话中的原目标直接重新派发浏览器任务继续完成；宿主会在同源登录页自动使用已保存凭证，无需再向用户索要或复述密码。不要编造登录成功，等待真实任务结果；无法确定原目标时再简短询问。"
+                ),
+                MAX_HOST_EVENT_CHARS,
+            )
+        };
         self.queue_host_event(&event, at);
         Ok(json!({
             "ok": true,

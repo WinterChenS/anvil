@@ -113,6 +113,14 @@ pub(crate) trait AnviSupervisorRuntime: Send + Sync + 'static {
         session: &BrowserSessionId,
         event: OperatorEvent,
     ) -> Result<MachineOutcome, SessionError>;
+    /// Host callback: trusted UI stored credentials for a pending auth
+    /// request; verifies policy state and injects through the broker on the
+    /// same owned page (no reopen/reload).
+    fn user_supplied_credentials(
+        &self,
+        session: &BrowserSessionId,
+        request_id: &RequestId,
+    ) -> Result<MachineOutcome, SessionError>;
     /// Collaboration sink factory for a browser operator mounted on this
     /// session tab.
     fn collaboration_for(
@@ -223,6 +231,14 @@ impl<B: BrowserBroker + Send + 'static> AnviSupervisorRuntime
         super::AnviBrowserRuntime::apply_operator_event(self, session, event)
     }
 
+    fn user_supplied_credentials(
+        &self,
+        session: &BrowserSessionId,
+        request_id: &RequestId,
+    ) -> Result<MachineOutcome, SessionError> {
+        super::AnviBrowserRuntime::user_supplied_credentials(self, session, request_id)
+    }
+
     fn collaboration_for(
         runtime: &Arc<Self>,
         session: &BrowserSessionId,
@@ -303,6 +319,34 @@ impl CollaborativeOperatorLauncher for NativeCollaborativeLauncher {
             tab_id,
             collaboration,
         )
+    }
+}
+
+/// Value-free resume hook for collaborative credential cards: after the
+/// trusted `superbot_submit_credential` command encrypted and stored the
+/// values, the coordinator calls this to finish the pending auth on the same
+/// owned session/page. Only a delivered `CredentialFilled` counts as resumed;
+/// unknown/expired/cancelled requests fail closed to `false`.
+impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
+    crate::superbot::tool_backend::CollaborativeCredentialContinuation
+    for AnviRuntimeBrowserToolBackend<R, L>
+{
+    fn resume_pending_auth(&self, session_id: Option<&str>, request_id: &str) -> bool {
+        let request_id = RequestId::new(request_id);
+        if !request_id.is_valid() {
+            return false;
+        }
+        let session = session_id
+            .map(BrowserSessionId::from)
+            .filter(BrowserSessionId::is_valid)
+            .unwrap_or_else(|| self.runtime.default_session());
+        match self.runtime.user_supplied_credentials(&session, &request_id) {
+            Ok(outcome) => matches!(
+                super::fill_outcome_from_machine_outcome(&outcome),
+                anvil_browser_session::FillOutcome::Filled { .. }
+            ),
+            Err(_) => false,
+        }
     }
 }
 

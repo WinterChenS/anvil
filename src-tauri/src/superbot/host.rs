@@ -400,11 +400,22 @@ pub fn start(app: AppHandle) -> SuperbotState {
             anvi_data_dir,
             anvi_catalog,
         );
-        let backend = crate::anvi::tool_backend::AnviRuntimeBrowserToolBackend::new(
-            anvi.runtime().clone(),
-            Arc::new(launcher),
+        let backend = Arc::new(
+            crate::anvi::tool_backend::AnviRuntimeBrowserToolBackend::new(
+                anvi.runtime().clone(),
+                Arc::new(launcher),
+            ),
         );
-        superbot.set_browser_tool_backend(Arc::new(backend));
+        superbot.set_browser_tool_backend(backend.clone());
+        // ARCH-07B: a saved collaborative credential card resumes the waiting
+        // operator on the same owned session/page, and missing-credential
+        // supervisor actions surface as real trusted credential cards (the
+        // sink holds a weak coordinator handle to avoid a reference cycle).
+        superbot.set_collaborative_credential_continuation(backend);
+        anvi.runtime()
+            .set_collaborative_credential_card_sink(Arc::new(
+                crate::superbot::SuperbotCredentialCardSink::new(Arc::downgrade(&superbot)),
+            ));
     }
 
     // ANVI-ARCH-05: inject the host-native multi-agent service, the schedule

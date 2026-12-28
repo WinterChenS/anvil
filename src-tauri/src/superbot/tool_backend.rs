@@ -79,6 +79,28 @@ fn unavailable_error(tool: &str) -> String {
     )
 }
 
+/// Host seam that resumes one pending collaborative auth request after the
+/// trusted credential card stored user-supplied credentials. Implemented by
+/// the runtime browser tool backend; failures and non-pending/expired requests
+/// return `false` without leaking internal errors.
+pub(crate) trait CollaborativeCredentialContinuation: Send + Sync {
+    /// Notify the collaborative runtime that credentials were saved for the
+    /// card's auth request on the recorded (or default) browser session.
+    /// Returns `true` only when the host delivered `CredentialFilled` for the
+    /// still-pending request on the same owned page.
+    fn resume_pending_auth(&self, session_id: Option<&str>, request_id: &str) -> bool;
+}
+
+/// Fail-closed default when no collaborative runtime is wired.
+#[derive(Debug, Default)]
+pub(crate) struct UnavailableCollaborativeCredentialContinuation;
+
+impl CollaborativeCredentialContinuation for UnavailableCollaborativeCredentialContinuation {
+    fn resume_pending_auth(&self, _session_id: Option<&str>, _request_id: &str) -> bool {
+        false
+    }
+}
+
 /// Result of asking the trusted host approval seam about a pending capability
 /// ticket. `Pending` leaves the tool result as `approval_required`; `AllowOnce`
 /// approves exactly one execution; `Deny` rejects it; `Expired` fails closed

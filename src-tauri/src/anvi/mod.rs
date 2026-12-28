@@ -170,6 +170,29 @@ impl AnviRuntimeConfig {
     }
 }
 
+/// Value-free metadata for one collaborative missing-credential request that
+/// the trusted UI must surface as a real credential card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CollaborativeCredentialCardRequest {
+    pub(crate) session_id: BrowserSessionId,
+    pub(crate) request_id: RequestId,
+    pub(crate) origin: String,
+    pub(crate) display_site: String,
+    pub(crate) fields: Vec<CredentialFieldMeta>,
+    pub(crate) message: Option<String>,
+}
+
+/// Host sink projecting one collaborative `AskUserForCredentials` supervisor
+/// action into the trusted credential card UI. Production implements this over
+/// a `Weak<Superbot>` so the runtime never owns the coordinator and no
+/// reference cycle exists.
+pub(crate) trait CollaborativeCredentialCardSink: Send + Sync {
+    /// Idempotently ensures one pending credential card exists for the auth
+    /// request. Returns `true` only when a usable card is present; failures
+    /// fail closed while the collaborative event/action stays visible.
+    fn ensure_credential_card(&self, request: &CollaborativeCredentialCardRequest) -> bool;
+}
+
 type RuntimeMachine<B> = BrowserSessionMachine<
     WorkspaceBrowserSessionStore,
     B,
@@ -183,6 +206,7 @@ struct RuntimeCore<B: BrowserBroker + Send + 'static> {
     gate: SharedActionGate,
     workspace: WorkspaceStore,
     app: Option<AppHandle>,
+    credential_card_sink: Option<Arc<dyn CollaborativeCredentialCardSink>>,
     mirror_errors: u64,
 }
 
@@ -260,6 +284,7 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
                 gate,
                 workspace,
                 app: config.app.clone(),
+                credential_card_sink: None,
                 mirror_errors: 0,
             }),
             session_id: config.session_id.clone(),
@@ -275,6 +300,16 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
     /// Default persistent session id configured for this runtime.
     pub fn default_session(&self) -> BrowserSessionId {
         self.session_id.clone()
+    }
+
+    /// Registers the host sink that turns collaborative `AskUserForCredentials`
+    /// actions into trusted credential cards. Wired once by the desktop host
+    /// startup (weak coordinator handle); absent in pure runtime tests.
+    pub(crate) fn set_collaborative_credential_card_sink(
+        &self,
+        sink: Arc<dyn CollaborativeCredentialCardSink>,
+    ) {
+        self.lock().credential_card_sink = Some(sink);
     }
 
     /// Native machine wait timeout configuration (seconds/ms pass-through).
@@ -1165,6 +1200,17 @@ impl<B: BrowserBroker + Send + 'static> RuntimeCore<B> {
                         false,
                         payload,
                     );
+                    if let Some(sink) = self.credential_card_sink.as_ref() {
+                        let request = CollaborativeCredentialCardRequest {
+                            session_id: session.clone(),
+                            request_id: request_id.clone(),
+                            origin: origin.clone(),
+                            display_site: display_site.clone(),
+                            fields: fields.clone(),
+                            message: message.clone(),
+                        };
+                        let _ = sink.ensure_credential_card(&request);
+                    }
                 }
                 SupervisorAction::RequestCredentialUpdate {
                     request_id,

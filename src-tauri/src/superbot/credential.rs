@@ -241,6 +241,66 @@ pub(crate) fn sanitize_runner_request(value: &Value, task_id: &str, now: i64) ->
     build_attachment(obj, &request_id, now, false)
 }
 
+/// Task id prefix for collaborative missing-credential cards. Embedding the
+/// machine auth request id in the task id keeps the requestId/session mapping
+/// deterministic and recoverable after a restart without a new state file.
+pub(crate) const COLLAB_CREDENTIAL_TASK_PREFIX: &str = "card-";
+
+/// Builds the deterministic task id for one collaborative auth request id.
+/// Fails closed when the request id is not a valid protocol identifier or the
+/// persisted `cred-<taskId>` attachment id would exceed the stored bound.
+pub(crate) fn collaborative_task_id(request_id: &str) -> Option<String> {
+    if !anvil_browser_session::is_valid_id(request_id) {
+        return None;
+    }
+    let task_id = format!("{COLLAB_CREDENTIAL_TASK_PREFIX}{request_id}");
+    if format!("cred-{task_id}").chars().count() > MAX_REQUEST_ID_CHARS {
+        return None;
+    }
+    Some(task_id)
+}
+
+/// Recovers the machine auth request id from a collaborative card task id.
+pub(crate) fn collaborative_request_id(task_id: &str) -> Option<&str> {
+    let request_id = task_id.strip_prefix(COLLAB_CREDENTIAL_TASK_PREFIX)?;
+    anvil_browser_session::is_valid_id(request_id).then_some(request_id)
+}
+
+/// Sanitize value-free collaborative missing-credential metadata into a fresh
+/// credential request attachment using the existing `cred-<taskId>` contract.
+/// `fields` carries only field metadata objects (no values); malformed, empty,
+/// oversized or value-bearing fields are dropped/fail closed by the shared
+/// sanitizer.
+pub(crate) fn sanitize_collaborative_request(
+    origin: &str,
+    fields: &[Value],
+    task_id: &str,
+    now: i64,
+) -> Option<Value> {
+    let (site, _display_site) = canonical_origin(origin)?;
+    let mut prepared = Vec::with_capacity(fields.len());
+    for field in fields {
+        let obj = field.as_object()?;
+        let mut copy = obj.clone();
+        let secret = obj.get("secret").and_then(Value::as_bool).unwrap_or(false)
+            || obj.get("type").and_then(Value::as_str) == Some("password");
+        if secret {
+            // Secret fields never carry a hint/value from the operator metadata.
+            copy.insert("placeholder".into(), Value::String(String::new()));
+        } else if let Some(Value::String(hint)) = copy.get("placeholder") {
+            let bounded = anvil_browser_session::redact_and_bound(hint, MAX_FIELD_PLACEHOLDER_CHARS);
+            copy.insert("placeholder".into(), Value::String(bounded));
+        }
+        prepared.push(Value::Object(copy));
+    }
+    let raw = json!({
+        "kind": "credential_request",
+        "site": site,
+        "fields": prepared,
+    });
+    sanitize_runner_request(&raw, task_id, now)
+}
+
 /// Re-validate a persisted credential attachment on load; the request id must
 /// still belong to its owning task, and no value-bearing field is accepted.
 pub(crate) fn sanitize_persisted_attachment(value: &Value, task_id: &str) -> Option<Value> {

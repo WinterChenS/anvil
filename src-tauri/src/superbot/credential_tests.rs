@@ -2,13 +2,26 @@
 //! credential storage tests. Every value here is synthetic; the only storage
 //! touched is an isolated catalog under `.tmp/test`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anvil_browser_session::protocol::{
+    AuthRequiredReason, CredentialFieldMeta, OperatorEvent, RequestId,
+};
+use anvil_browser_session::{
+    BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation, BrowserSessionId,
+    BrowserTabBinding, CredentialFillRequest, FillOutcome, OpenOutcome, PageAuthState,
+};
 use serde_json::{Value, json};
+
+use crate::anvi::tool_backend::AnviRuntimeBrowserToolBackend;
+use crate::anvi::{
+    AnviBrowserRuntime, AnviRuntimeConfig, CollaborativeCredentialCardRequest, SystemRuntimeClock,
+};
+use crate::superbot::tool_backend::BrowserToolBackend;
 
 use super::*;
 
@@ -1641,5 +1654,1046 @@ fn browser_completion_after_host_event_uses_real_finish_time_and_keeps_host_orde
     assert_eq!(tasks[1]["status"], json!("completed"));
     assert_eq!(tasks[1]["anchorMessageId"], messages[3]["id"]);
     sb.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// ANVI-ARCH-07B: collaborative missing-credential -> trusted credential card
+// bridge + auto-resume on the same owned page (all values synthetic, isolated
+// temp data/catalog directories, no GUI/network/real credentials).
+// ---------------------------------------------------------------------------
+
+const BRIDGE_ORIGIN: &str = "https://accounts.example.test";
+const BRIDGE_DISPLAY: &str = "accounts.example.test";
+const BRIDGE_SECRET_SENTINEL: &str = "bridge-card-sentinel-7f19";
+
+#[derive(Default)]
+struct BridgeBrokerState {
+    pages: HashMap<String, BrowserTabBinding>,
+    next_tab: u64,
+    fresh_tabs: u64,
+    open_calls: u64,
+    credential_requests: Vec<CredentialFillRequest>,
+}
+
+#[derive(Clone)]
+struct BridgeBroker {
+    state: Arc<Mutex<BridgeBrokerState>>,
+}
+
+impl BridgeBroker {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(BridgeBrokerState::default())),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, BridgeBrokerState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn fresh_tabs(&self) -> u64 {
+        self.lock().fresh_tabs
+    }
+
+    fn open_calls(&self) -> u64 {
+        self.lock().open_calls
+    }
+
+    fn credential_requests(&self) -> Vec<CredentialFillRequest> {
+        self.lock().credential_requests.clone()
+    }
+}
+
+fn bridge_observation(url: &str) -> BrowserObservation {
+    BrowserObservation {
+        url: url.into(),
+        title: "Sign in".into(),
+        text_summary: "synthetic login page".into(),
+        refs_summary: Some("@1 textbox \"邮箱或账号\"".into()),
+        auth_state: PageAuthState::LoginDetected,
+        document_id: Some("bridge-doc-1".into()),
+        snapshot_id: Some("bridge-snap-1".into()),
+        untrusted: true,
+    }
+}
+
+impl BrowserBroker for BridgeBroker {
+    fn open(&mut self, session: &BrowserSessionId, url: &str) -> Result<OpenOutcome, BrokerError> {
+        let mut state = self.lock();
+        state.open_calls += 1;
+        let binding = if let Some(existing) = state.pages.get(session.as_str()).cloned() {
+            existing
+        } else {
+            state.next_tab += 1;
+            state.fresh_tabs += 1;
+            let binding = BrowserTabBinding {
+                tab_id: format!("t{}", state.next_tab),
+                profile: "isolated".into(),
+                generation: Some(state.fresh_tabs),
+            };
+            state
+                .pages
+                .insert(session.as_str().to_string(), binding.clone());
+            binding
+        };
+        Ok(OpenOutcome {
+            tab: binding,
+            observation: bridge_observation(url),
+        })
+    }
+
+    fn observe(&mut self, session: &BrowserSessionId) -> Result<BrowserObservation, BrokerError> {
+        let state = self.lock();
+        if state.pages.contains_key(session.as_str()) {
+            Ok(bridge_observation("https://accounts.example.test/signin"))
+        } else {
+            Err(BrokerError::TabClosed)
+        }
+    }
+
+    fn act(
+        &mut self,
+        session: &BrowserSessionId,
+        _act: BrowserAct,
+    ) -> Result<BrowserObservation, BrokerError> {
+        let state = self.lock();
+        if state.pages.contains_key(session.as_str()) {
+            Ok(bridge_observation("https://accounts.example.test/signin"))
+        } else {
+            Err(BrokerError::TabClosed)
+        }
+    }
+
+    fn inject_credential_fill(
+        &mut self,
+        session: &BrowserSessionId,
+        request: CredentialFillRequest,
+    ) -> Result<FillOutcome, BrokerError> {
+        let mut state = self.lock();
+        if !state.pages.contains_key(session.as_str()) {
+            return Err(BrokerError::TabClosed);
+        }
+        let fields = request
+            .fields
+            .iter()
+            .map(|field| field.key.clone())
+            .collect::<Vec<_>>();
+        state.credential_requests.push(request);
+        Ok(FillOutcome::Filled { fields })
+    }
+
+    fn close(&mut self, session: &BrowserSessionId) -> Result<(), BrokerError> {
+        self.lock().pages.remove(session.as_str());
+        Ok(())
+    }
+
+    fn status(&mut self, session: &BrowserSessionId) -> Result<Option<BrokerStatus>, BrokerError> {
+        let state = self.lock();
+        Ok(state
+            .pages
+            .get(session.as_str())
+            .map(|binding| BrokerStatus {
+                attached: true,
+                tab: Some(binding.clone()),
+                url: "https://accounts.example.test/signin".into(),
+                title: "Sign in".into(),
+            }))
+    }
+}
+
+struct UnusedBridgeLauncher;
+
+impl crate::anvi::tool_backend::CollaborativeOperatorLauncher for UnusedBridgeLauncher {
+    fn launch(
+        &self,
+        _goal: &str,
+        _control: &std::sync::mpsc::Receiver<Value>,
+        _progress: &mut dyn FnMut(Value),
+        _gate_open: bool,
+        _tab_id: &str,
+        _collaboration: Arc<dyn crate::superbot::browser::collab::OperatorCollaboration>,
+    ) -> Result<Value, String> {
+        Err("test: collaborative launcher is not used in bridge tests".to_string())
+    }
+}
+
+fn bridge_fields() -> Vec<CredentialFieldMeta> {
+    vec![
+        CredentialFieldMeta {
+            key: "account".into(),
+            field_type: "email".into(),
+            label: "邮箱或账号".into(),
+            hint: Some("请输入邮箱".into()),
+            required: true,
+            secret: false,
+        },
+        CredentialFieldMeta {
+            key: "password".into(),
+            field_type: "password".into(),
+            label: "密码".into(),
+            hint: Some("输入密码".into()),
+            required: true,
+            secret: true,
+        },
+    ]
+}
+
+fn bridge_auth_event(request_id: &str, reason: AuthRequiredReason) -> OperatorEvent {
+    OperatorEvent::AuthRequired {
+        request_id: RequestId::new(request_id),
+        origin: BRIDGE_ORIGIN.into(),
+        display_site: BRIDGE_DISPLAY.into(),
+        reason,
+        fields: bridge_fields(),
+        message: None,
+    }
+}
+
+struct BridgeEnv {
+    dir: PathBuf,
+    catalog: PathBuf,
+    runtime: Arc<AnviBrowserRuntime<BridgeBroker>>,
+    broker: BridgeBroker,
+    backend: Arc<AnviRuntimeBrowserToolBackend<AnviBrowserRuntime<BridgeBroker>, UnusedBridgeLauncher>>,
+    sb: Arc<Superbot>,
+    reasoner: Arc<FakeReasoner>,
+}
+
+impl BridgeEnv {
+    fn new(label: &str, now: i64) -> Self {
+        let dir = scratch(label);
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        let catalog = data_dir.join("catalog.sqlite");
+        let _ = anvil_catalog::Store::open(&catalog).expect("catalog");
+        let broker = BridgeBroker::new();
+        let runtime = AnviBrowserRuntime::assemble(
+            AnviRuntimeConfig::new(&data_dir).with_catalog_database(Some(catalog.clone())),
+            broker.clone(),
+            Box::new(SystemRuntimeClock),
+            Arc::new(SystemRuntimeClock),
+        )
+        .expect("runtime");
+        let backend = Arc::new(AnviRuntimeBrowserToolBackend::new(
+            runtime.clone(),
+            Arc::new(UnusedBridgeLauncher),
+        ));
+        let (sb, reasoner) = make(&dir, ScriptedBackend::new(Err("unused".into())), now);
+        sb.set_browser_tool_backend(backend.clone());
+        sb.set_collaborative_credential_continuation(backend.clone());
+        runtime.set_collaborative_credential_card_sink(Arc::new(
+            super::SuperbotCredentialCardSink::new(Arc::downgrade(&sb)),
+        ));
+        Self {
+            dir,
+            catalog,
+            runtime,
+            broker,
+            backend,
+            sb,
+            reasoner,
+        }
+    }
+}
+
+fn bridge_card_request(session: &BrowserSessionId, request_id: &str) -> CollaborativeCredentialCardRequest {
+    CollaborativeCredentialCardRequest {
+        session_id: session.clone(),
+        request_id: RequestId::new(request_id),
+        origin: BRIDGE_ORIGIN.into(),
+        display_site: BRIDGE_DISPLAY.into(),
+        fields: bridge_fields(),
+        message: None,
+    }
+}
+
+#[test]
+fn collaborative_missing_credentials_creates_one_trusted_card_via_runtime_and_tool_wait() {
+    let now = anvil_session::clock::unix_millis();
+    let env = BridgeEnv::new("bridge-card", now);
+    let session = env.runtime.default_session();
+    env.runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    env.runtime.start_operator(&session, "sign in").expect("start");
+    let collab = env.runtime.collaboration_for(&session);
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-card-1",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert!(env.broker.credential_requests().is_empty());
+    assert_eq!(
+        env.runtime.activation_status(&session).unwrap().unwrap().status,
+        anvil_browser_session::ActivationStatus::WaitingUser
+    );
+
+    // The main agent's operator wait observes the real supervisor action while
+    // the runtime sink has already materialized the trusted card task.
+    let wait = env
+        .backend
+        .operator_wait(&json!({ "afterSeq": 0, "timeoutMs": 0 }))
+        .expect("operator wait");
+    assert!(
+        wait["workspaceEvents"].as_array().expect("workspace events").iter().any(|event| {
+            event["payload"]["action"] == json!("ask_user_for_credentials")
+                && event["payload"]["requestId"] == json!("auth-card-1")
+        }),
+        "{wait}"
+    );
+    assert!(
+        wait["events"].as_array().expect("events").iter().any(|event| {
+            event["kind"] == json!("auth_required")
+                && event["payload"]["requestId"] == json!("auth-card-1")
+        }),
+        "{wait}"
+    );
+
+    let snapshot = snap(&env.sb, now);
+    let tasks = snapshot["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks.len(), 1, "{snapshot}");
+    let task = &tasks[0];
+    assert_eq!(task["id"], json!("card-auth-card-1"));
+    assert_eq!(task["kind"], json!("browser"));
+    assert_eq!(task["status"], json!("handoff"));
+    assert_eq!(task["anchorMessageId"], Value::Null);
+    assert_eq!(task["sessionId"], json!("default"));
+    assert!(task["title"].as_str().unwrap_or_default().contains(BRIDGE_DISPLAY));
+    assert!(task["detail"].as_str().unwrap_or_default().contains(BRIDGE_DISPLAY));
+    let attachments = task["attachments"].as_array().expect("attachments");
+    assert_eq!(attachments.len(), 1, "{task}");
+    let attachment = &attachments[0];
+    assert_eq!(attachment["kind"], json!("credential_request"));
+    assert_eq!(attachment["requestId"], json!("cred-card-auth-card-1"));
+    assert_eq!(attachment["site"], json!(BRIDGE_ORIGIN));
+    assert_eq!(attachment["displaySite"], json!(BRIDGE_DISPLAY));
+    assert_eq!(attachment["resolvedAt"], Value::Null);
+    assert!(attachment.get("savedAt").is_none());
+    assert!(attachment.get("savedFields").is_none());
+    assert!(attachment["createdAt"].as_i64().unwrap_or(0) > 0);
+    let fields = attachment["fields"].as_array().expect("fields");
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0]["key"], json!("account"));
+    assert_eq!(fields[0]["type"], json!("email"));
+    assert_eq!(fields[0]["label"], json!("邮箱或账号"));
+    assert_eq!(fields[0]["placeholder"], json!("请输入邮箱"));
+    assert_eq!(fields[0]["required"], json!(true));
+    assert_eq!(fields[0]["secret"], json!(false));
+    assert!(fields[0].get("value").is_none());
+    assert_eq!(fields[1]["key"], json!("password"));
+    assert_eq!(fields[1]["type"], json!("password"));
+    assert_eq!(fields[1]["label"], json!("密码"));
+    assert_eq!(fields[1]["placeholder"], json!(""));
+    assert_eq!(fields[1]["required"], json!(true));
+    assert_eq!(fields[1]["secret"], json!(true));
+    assert!(fields[1].get("value").is_none());
+    let snapshot_text = snapshot.to_string();
+    assert!(!snapshot_text.contains(BRIDGE_SECRET_SENTINEL));
+    let state_path = env.dir.join("data").join("superbot").join("state.json");
+    let state_text = std::fs::read_to_string(&state_path).expect("state.json");
+    assert!(!state_text.contains(BRIDGE_SECRET_SENTINEL));
+    assert!(state_text.contains("cred-card-auth-card-1"));
+
+    // A repeated identical event (machine rejects duplicate request ids) and a
+    // second wait must never create a second task or attachment.
+    let _ = env.runtime.apply_operator_event(
+        &session,
+        bridge_auth_event("auth-card-1", AuthRequiredReason::CredentialsMissing),
+    );
+    let _ = env
+        .backend
+        .operator_wait(&json!({
+            "afterSeq": wait["cursor"].as_u64().unwrap_or(0),
+            "timeoutMs": 0
+        }))
+        .expect("second wait");
+    let repeated = snap(&env.sb, now);
+    assert_eq!(repeated["tasks"].as_array().map(Vec::len), Some(1), "{repeated}");
+    assert_eq!(
+        repeated["tasks"][0]["attachments"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    // Direct re-delivery through the host sink is idempotent as well.
+    assert!(
+        env.sb
+            .ensure_collaborative_credential_card(&bridge_card_request(&session, "auth-card-1"))
+    );
+    assert_eq!(
+        snap(&env.sb, now)["tasks"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    drop(collab);
+    env.sb.shutdown();
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn collaborative_saved_and_rejected_credentials_never_create_cards() {
+    let now = anvil_session::clock::unix_millis();
+    let env = BridgeEnv::new("bridge-no-reprompt", now);
+    let session = env.runtime.default_session();
+    host::store_inline_credential_payload(
+        &env.catalog,
+        BRIDGE_ORIGIN,
+        "synthetic-bridge-saved@example.test",
+        "bridge-available-sentinel-44",
+        now,
+    )
+    .expect("store saved credential row");
+    assert_eq!(
+        env.runtime.credential_status(BRIDGE_ORIGIN).state,
+        anvil_browser_session::CredentialState::Available
+    );
+    env.runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    env.runtime.start_operator(&session, "sign in").expect("start");
+    let collab = env.runtime.collaboration_for(&session);
+
+    // Already-saved/user-supplied credentials auto-inject on the same page; no
+    // credential card is created or re-prompted.
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-available-1",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    let requests = env.broker.credential_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].request_id.as_str(), "auth-available-1");
+    let snapshot = snap(&env.sb, now);
+    assert!(
+        snapshot["tasks"].as_array().is_none_or(Vec::is_empty),
+        "saved credentials must not create a credential card: {snapshot}"
+    );
+    let workspace_text = serde_json::to_string(
+        &env.runtime.workspace_events_since(0, 200).expect("workspace events"),
+    )
+    .expect("serialize workspace events");
+    assert!(!workspace_text.contains("bridge-available-sentinel-44"));
+    assert!(workspace_text.contains("inject_saved_credential"), "{workspace_text}");
+
+    // Rejected credentials must not auto-reinject and must not create a card;
+    // the request_credential_update action/event stays visible for the model.
+    env.runtime.mark_credentials_rejected(BRIDGE_ORIGIN);
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-rejected-1",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert_eq!(
+        env.broker.credential_requests().len(),
+        1,
+        "rejected credentials must not be auto-reinjected"
+    );
+    let rejected_snapshot = snap(&env.sb, now);
+    assert!(
+        rejected_snapshot["tasks"].as_array().is_none_or(Vec::is_empty),
+        "rejected credentials must not auto-create a credential card: {rejected_snapshot}"
+    );
+    let workspace = env.runtime.workspace_events_since(0, 200).expect("workspace events");
+    assert!(
+        workspace.iter().any(|event| {
+            event.payload["action"] == json!("request_credential_update")
+                && event.payload["requestId"] == json!("auth-rejected-1")
+        }),
+        "{workspace:?}"
+    );
+    assert!(!workspace.iter().any(|event| {
+        event.payload["requestId"] == json!("auth-rejected-1")
+            && event.payload["action"] == json!("ask_user_for_credentials")
+    }));
+
+    drop(collab);
+    env.sb.shutdown();
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn collaborative_card_submit_resumes_waiting_operator_on_same_page_without_reprompt() {
+    let now = anvil_session::clock::unix_millis();
+    let env = BridgeEnv::new("bridge-resume", now);
+    let session = env.runtime.default_session();
+    env.runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    env.runtime.start_operator(&session, "sign in").expect("start");
+    let collab = env.runtime.collaboration_for(&session);
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-resume-1",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    let pending = snap(&env.sb, now);
+    assert_eq!(
+        pending["tasks"][0]["attachments"][0]["resolvedAt"],
+        Value::Null
+    );
+    assert!(env.broker.credential_requests().is_empty());
+    let open_calls_before = env.broker.open_calls();
+    let fresh_tabs_before = env.broker.fresh_tabs();
+
+    // A second collaboration sink cursor starts after the already-queued
+    // CredentialUnavailable notice, simulating the waiting operator that will
+    // receive the post-submit CredentialFilled notice.
+    let waiter = env.runtime.collaboration_for(&session);
+    let wait_thread = std::thread::spawn(move || {
+        waiter.wait_for_delivery(Duration::from_millis(4_000))
+    });
+
+    let email = "synthetic-bridge-user@example.test";
+    let password = "bridge-password-sentinel-c41d";
+    let event_reply = "已保存凭证，协作操作员正在同一页面继续原任务";
+    env.reasoner
+        .push_reply(json!({ "reply": event_reply, "operations": [] }));
+    let requests_before = env.reasoner.request_count();
+    let at = now + 1_000;
+    let mut stored: Option<(String, String)> = None;
+    let submission = json!({
+        "requestId": "cred-card-auth-resume-1",
+        "site": BRIDGE_ORIGIN,
+        "values": { "account": email, "password": password },
+        "save": true,
+    });
+    let catalog = env.catalog.clone();
+    let result = env
+        .sb
+        .submit_credential(&submission, at, |name, payload| {
+            stored = Some((name.to_string(), payload.to_string()));
+            host::store_credential_payload(&catalog, name, payload, "2026-01-01T00:00:01Z")
+        })
+        .expect("valid collaborative credential submission");
+    assert_eq!(
+        result,
+        json!({
+            "ok": true,
+            "requestId": "cred-card-auth-resume-1",
+            "site": BRIDGE_ORIGIN,
+            "savedFields": ["account", "password"],
+            "savedAt": at,
+        })
+    );
+    let (stored_name, stored_payload) = stored.expect("credential store called");
+    assert_eq!(stored_name, format!("superbot-login:{BRIDGE_ORIGIN}"));
+    let payload_json: Value = serde_json::from_str(&stored_payload).expect("payload json");
+    assert_eq!(payload_json["site"], json!(BRIDGE_ORIGIN));
+    assert_eq!(payload_json["requestId"], json!("cred-card-auth-resume-1"));
+    assert_eq!(payload_json["fields"]["account"], json!(email));
+    assert_eq!(payload_json["fields"]["password"], json!(password));
+
+    // Waiting operator wakes with CredentialFilled on the same request/page.
+    let delivery = wait_thread
+        .join()
+        .expect("wait thread join")
+        .expect("CredentialFilled delivery");
+    match delivery.as_notice().expect("host notice delivery") {
+        anvil_browser_session::HostCredentialNotice::CredentialFilled {
+            request_id,
+            origin,
+            fields_filled,
+        } => {
+            assert_eq!(request_id.as_str(), "auth-resume-1");
+            assert_eq!(origin, BRIDGE_ORIGIN);
+            assert_eq!(
+                fields_filled,
+                &vec!["account".to_string(), "password".to_string()]
+            );
+        }
+        other => panic!("expected CredentialFilled notice, got {other:?}"),
+    }
+    assert_eq!(
+        env.broker.credential_requests().len(),
+        1,
+        "operator must be filled exactly once"
+    );
+    assert_eq!(
+        env.broker.credential_requests()[0].request_id.as_str(),
+        "auth-resume-1"
+    );
+    assert_eq!(env.broker.fresh_tabs(), fresh_tabs_before, "no new tab");
+    assert_eq!(env.broker.open_calls(), open_calls_before, "no reopen/reload");
+    assert_eq!(
+        env.runtime.activation_status(&session).unwrap().unwrap().status,
+        anvil_browser_session::ActivationStatus::Running,
+        "the same activation continues on the owned page"
+    );
+
+    // The model receives one safe collaborative host event, never values, and
+    // produces the user-visible acknowledgement itself.
+    wait_for_requests(&env.sb, &env.reasoner, requests_before + 1, at);
+    let prompt = env.reasoner.last_prompt();
+    assert!(
+        prompt.contains(
+            "【宿主事件】用户已通过凭证卡保存了站点 accounts.example.test 的登录凭证（已加密存储）"
+        ),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("宿主已通知当前持久浏览器页面上的协作操作员使用该凭证继续原任务"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("不要重新打开页面、重新派发浏览器任务或再次向用户索要或复述凭证"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(email), "prompt leaked synthetic account");
+    assert!(!prompt.contains(password), "prompt leaked synthetic password");
+
+    let after = snap(&env.sb, at);
+    let task = &after["tasks"][0];
+    assert_eq!(task["id"], json!("card-auth-resume-1"));
+    let attachment = &task["attachments"][0];
+    assert_eq!(attachment["resolvedAt"], json!(at));
+    assert_eq!(attachment["savedAt"], json!(at));
+    assert_eq!(
+        attachment["savedFields"],
+        json!(["account", "password"])
+    );
+    assert!(attachment.get("values").is_none());
+    assert_eq!(after["tasks"].as_array().map(Vec::len), Some(1));
+    let after_text = after.to_string();
+    assert!(after_text.contains(event_reply), "reply must be model-generated");
+    assert!(!after_text.contains(email), "{after_text}");
+    assert!(!after_text.contains(password), "{after_text}");
+    let state_text = std::fs::read_to_string(
+        env.dir.join("data").join("superbot").join("state.json"),
+    )
+    .expect("state.json");
+    assert!(!state_text.contains(email), "{state_text}");
+    assert!(!state_text.contains(password), "{state_text}");
+    assert!(state_text.contains("\"resolvedAt\""));
+    let db_bytes = std::fs::read(&env.catalog).expect("catalog bytes");
+    assert!(!db_bytes.windows(email.len()).any(|window| window == email.as_bytes()));
+    assert!(
+        !db_bytes
+            .windows(password.len())
+            .any(|window| window == password.as_bytes())
+    );
+    let catalog_store = anvil_catalog::Store::open(&env.catalog).expect("open catalog");
+    let ciphertext = catalog_store
+        .load_credential(&stored_name)
+        .expect("load credential")
+        .expect("credential row");
+    let decrypted =
+        anvil_catalog::secrets::unprotect(catalog_store.dir(), &ciphertext).expect("unprotect");
+    assert_eq!(decrypted, stored_payload);
+    assert!(!decrypted.contains(email) || decrypted == stored_payload);
+
+    // Replay is rejected with no second store, injection, notice, model wake
+    // or state mutation.
+    let before_replay = snap(&env.sb, at);
+    let requests_before_replay = env.reasoner.request_count();
+    let replay = env
+        .sb
+        .submit_credential(&submission, at + 1, |_, _| {
+            panic!("replay must not call the credential store")
+        })
+        .expect_err("replay rejected");
+    assert!(
+        replay.contains("已保存") || replay.contains("已失效"),
+        "{replay}"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(env.reasoner.request_count(), requests_before_replay);
+    assert_eq!(env.broker.credential_requests().len(), 1);
+    assert_eq!(snap(&env.sb, at), before_replay);
+
+    // After the saved credential row exists (policy now UserSupplied), a new
+    // missing-credential auth request auto-injects again and never creates a
+    // second card or re-prompts the user.
+    assert!(matches!(
+        env.runtime.credential_status(BRIDGE_ORIGIN).state,
+        anvil_browser_session::CredentialState::Available
+            | anvil_browser_session::CredentialState::UserSupplied
+    ));
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-resume-2-reuse",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    assert_eq!(
+        env.broker.credential_requests().len(),
+        2,
+        "saved row must auto-inject without re-prompting"
+    );
+    let after_reuse = snap(&env.sb, at);
+    assert_eq!(after_reuse["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        after_reuse["tasks"][0]["attachments"][0]["resolvedAt"],
+        json!(at)
+    );
+    let reuse_workspace = env.runtime.workspace_events_since(0, 200).expect("workspace events");
+    assert!(!reuse_workspace.iter().any(|event| {
+        event.payload["requestId"] == json!("auth-resume-2-reuse")
+            && event.payload["action"] == json!("ask_user_for_credentials")
+    }));
+
+    drop(collab);
+    env.sb.shutdown();
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn collaborative_card_submit_without_pending_auth_still_saves_once_and_does_not_claim_resume() {
+    let now = anvil_session::clock::unix_millis();
+    let env = BridgeEnv::new("bridge-expired", now);
+    let session = env.runtime.default_session();
+    env.runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    env.runtime.start_operator(&session, "sign in").expect("start");
+    let collab = env.runtime.collaboration_for(&session);
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-expired-1",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    let pending = snap(&env.sb, now);
+    assert_eq!(pending["tasks"][0]["id"], json!("card-auth-expired-1"));
+    // Stop/handoff ends the activation and cancels the pending auth request;
+    // the saved credential must still be stored once and never misreported.
+    env.runtime
+        .stop_operator(&session, Some("test handoff before save"))
+        .expect("stop");
+    assert!(env.runtime.activation_status(&session).unwrap().is_none());
+
+    let email = "synthetic-bridge-late@example.test";
+    let password = "bridge-late-sentinel-81aa";
+    let event_reply = "已保存凭证；当前没有等待中的协作操作员";
+    env.reasoner
+        .push_reply(json!({ "reply": event_reply, "operations": [] }));
+    let requests_before = env.reasoner.request_count();
+    let at = now + 1_000;
+    let catalog = env.catalog.clone();
+    let result = env
+        .sb
+        .submit_credential(
+            &json!({
+                "requestId": "cred-card-auth-expired-1",
+                "site": BRIDGE_ORIGIN,
+                "values": { "account": email, "password": password },
+                "save": true,
+            }),
+            at,
+            |name, payload| {
+                host::store_credential_payload(&catalog, name, payload, "2026-01-01T00:00:01Z")
+            },
+        )
+        .expect("late submission still saves");
+    assert_eq!(result["ok"], json!(true));
+    assert!(
+        env.broker.credential_requests().is_empty(),
+        "expired/handed-off auth must not inject into the page"
+    );
+    wait_for_requests(&env.sb, &env.reasoner, requests_before + 1, at);
+    let prompt = env.reasoner.last_prompt();
+    assert!(
+        prompt.contains("当前没有可立即续跑的等待中认证（可能已超时或已交还）"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("不要重新打开页面或再次向用户索要或复述凭证"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains(email) && !prompt.contains(password));
+    let after = snap(&env.sb, at);
+    assert_eq!(after["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(after["tasks"][0]["attachments"][0]["resolvedAt"], json!(at));
+    let after_text = after.to_string();
+    assert!(after_text.contains(event_reply));
+    assert!(!after_text.contains(email) && !after_text.contains(password));
+
+    // Exactly one host event/model wake; replay adds nothing.
+    let requests_after = env.reasoner.request_count();
+    let replay = env
+        .sb
+        .submit_credential(
+            &json!({
+                "requestId": "cred-card-auth-expired-1",
+                "site": BRIDGE_ORIGIN,
+                "values": { "account": email, "password": password },
+                "save": true,
+            }),
+            at + 1,
+            |_, _| panic!("replay must not store"),
+        )
+        .expect_err("replay rejected");
+    assert!(replay.contains("已保存") || replay.contains("已失效"));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(env.reasoner.request_count(), requests_after);
+
+    drop(collab);
+    env.sb.shutdown();
+    let _ = std::fs::remove_dir_all(&env.dir);
+}
+
+#[test]
+fn persisted_collaborative_card_survives_restart_and_resolved_cards_do_not_repeat() {
+    let now = anvil_session::clock::unix_millis();
+    let env = BridgeEnv::new("bridge-persist", now);
+    let session = env.runtime.default_session();
+    env.runtime
+        .open(&session, "https://accounts.example.test/signin")
+        .expect("open");
+    env.runtime.start_operator(&session, "sign in").expect("start");
+    let collab = env.runtime.collaboration_for(&session);
+    collab.emit_operator_event(bridge_auth_event(
+        "auth-persist-1",
+        AuthRequiredReason::CredentialsMissing,
+    ));
+    let pending = snap(&env.sb, now);
+    assert_eq!(pending["tasks"][0]["id"], json!("card-auth-persist-1"));
+    assert_eq!(
+        pending["tasks"][0]["attachments"][0]["requestId"],
+        json!("cred-card-auth-persist-1")
+    );
+    assert_eq!(
+        pending["tasks"][0]["attachments"][0]["resolvedAt"],
+        Value::Null
+    );
+    let dir = env.dir.clone();
+    let catalog = env.catalog.clone();
+    drop(collab);
+    env.sb.shutdown();
+    // Release the runtime/backend view; only Superbot state persists.
+    let BridgeEnv { runtime, .. } = env;
+    drop(runtime);
+
+    // Restart: the unresolved card is restored, still submittable with the
+    // same requestId/site/fields, and the sink cannot duplicate it.
+    let now2 = now + 5_000;
+    let (restarted, restarted_reasoner) = make(
+        &dir,
+        ScriptedBackend::new(Err("unused".into())),
+        now2,
+    );
+    let restored = snap(&restarted, now2);
+    let restored_task = &restored["tasks"][0];
+    assert_eq!(restored_task["id"], json!("card-auth-persist-1"));
+    assert_eq!(restored_task["status"], json!("handoff"));
+    assert_eq!(
+        restored_task["attachments"][0]["requestId"],
+        json!("cred-card-auth-persist-1")
+    );
+    assert_eq!(restored_task["attachments"][0]["resolvedAt"], Value::Null);
+    assert_eq!(
+        restored_task["attachments"][0]["fields"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert!(
+        restarted.ensure_collaborative_credential_card(&bridge_card_request(
+            &session,
+            "auth-persist-1"
+        ))
+    );
+    assert_eq!(
+        snap(&restarted, now2)["tasks"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let email = "synthetic-bridge-restart@example.test";
+    let password = "bridge-restart-sentinel-2c6e";
+    let event_reply = "已保存凭证，正在原会话持久页面继续";
+    restarted_reasoner.push_reply(json!({ "reply": event_reply, "operations": [] }));
+    let requests_before = restarted_reasoner.request_count();
+    let at = now2 + 1_000;
+    let catalog_for_store = catalog.clone();
+    let result = restarted
+        .submit_credential(
+            &json!({
+                "requestId": "cred-card-auth-persist-1",
+                "site": BRIDGE_ORIGIN,
+                "values": { "account": email, "password": password },
+                "save": true,
+            }),
+            at,
+            |name, payload| {
+                host::store_credential_payload(
+                    &catalog_for_store,
+                    name,
+                    payload,
+                    "2026-01-01T00:00:01Z",
+                )
+            },
+        )
+        .expect("restored card submittable");
+    assert_eq!(result["ok"], json!(true));
+    wait_for_requests(&restarted, &restarted_reasoner, requests_before + 1, at);
+    // No runtime continuation is wired after restart: the host event must be
+    // the safe not-resumed variant and never claim the operator continued.
+    assert!(
+        restarted_reasoner
+            .last_prompt()
+            .contains("当前没有可立即续跑的等待中认证（可能已超时或已交还）")
+    );
+    let resolved = snap(&restarted, at);
+    assert_eq!(resolved["tasks"][0]["attachments"][0]["resolvedAt"], json!(at));
+    assert_eq!(
+        resolved["tasks"][0]["attachments"][0]["savedFields"],
+        json!(["account", "password"])
+    );
+    let resolved_text = resolved.to_string();
+    assert!(resolved_text.contains(event_reply));
+    assert!(!resolved_text.contains(email) && !resolved_text.contains(password));
+    restarted.shutdown();
+
+    // Another restart keeps the resolved card and never re-creates or reopens
+    // a pending card for the same request.
+    let (again, _) = make(
+        &dir,
+        ScriptedBackend::new(Err("unused".into())),
+        now2 + 10_000,
+    );
+    let again_snapshot = snap(&again, now2 + 10_000);
+    assert_eq!(again_snapshot["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        again_snapshot["tasks"][0]["attachments"][0]["resolvedAt"],
+        json!(at)
+    );
+    assert!(again.ensure_collaborative_credential_card(&bridge_card_request(
+        &session,
+        "auth-persist-1"
+    )));
+    let after_ensure = snap(&again, now2 + 10_000);
+    assert_eq!(after_ensure["tasks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        after_ensure["tasks"][0]["attachments"][0]["resolvedAt"],
+        json!(at)
+    );
+    again.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_collaborative_metadata_fails_closed_without_card_or_secret_leak() {
+    let now = anvil_session::clock::unix_millis();
+    let dir = scratch("bridge-fail-closed");
+    let (sb, _reasoner) = make(
+        &dir,
+        ScriptedBackend::new(Err("unused".into())),
+        now,
+    );
+    let session = BrowserSessionId::from("default");
+    let valid = bridge_card_request(&session, "auth-bad");
+
+    let mut invalid_origin = valid.clone();
+    invalid_origin.origin = "file:///etc/passwd".into();
+    assert!(!sb.ensure_collaborative_credential_card(&invalid_origin));
+
+    let mut invalid_type = valid.clone();
+    invalid_type.fields = vec![CredentialFieldMeta {
+        key: "password".into(),
+        field_type: "evil".into(),
+        label: "密码".into(),
+        hint: Some("malformed-sentinel-1".into()),
+        required: true,
+        secret: true,
+    }];
+    assert!(!sb.ensure_collaborative_credential_card(&invalid_type));
+
+    let mut empty_label = valid.clone();
+    empty_label.fields = vec![CredentialFieldMeta {
+        key: "account".into(),
+        field_type: "email".into(),
+        label: String::new(),
+        hint: None,
+        required: true,
+        secret: false,
+    }];
+    assert!(!sb.ensure_collaborative_credential_card(&empty_label));
+
+    let mut too_many = valid.clone();
+    too_many.fields = (0..7)
+        .map(|index| CredentialFieldMeta {
+            key: format!("field_{index}"),
+            field_type: "text".into(),
+            label: format!("字段{index}"),
+            hint: None,
+            required: false,
+            secret: false,
+        })
+        .collect();
+    assert!(!sb.ensure_collaborative_credential_card(&too_many));
+
+    let mut duplicate = valid.clone();
+    duplicate.fields = vec![
+        CredentialFieldMeta {
+            key: "account".into(),
+            field_type: "email".into(),
+            label: "邮箱".into(),
+            hint: None,
+            required: true,
+            secret: false,
+        },
+        CredentialFieldMeta {
+            key: "account".into(),
+            field_type: "text".into(),
+            label: "账号".into(),
+            hint: None,
+            required: false,
+            secret: false,
+        },
+    ];
+    assert!(!sb.ensure_collaborative_credential_card(&duplicate));
+
+    let mut oversized_id = valid.clone();
+    oversized_id.request_id = RequestId::new(format!("auth-{}", "a".repeat(112)));
+    assert!(!sb.ensure_collaborative_credential_card(&oversized_id));
+
+    // Secret-field hint/value-bearing raw metadata is scrubbed or rejected by
+    // the shared sanitizer; no value can ever enter the attachment.
+    let sentinel = "SYNTHETIC-BRIDGE-VALUE-LEAK-77";
+    let malicious = json!([
+        {
+            "key": "account",
+            "type": "email",
+            "label": "邮箱",
+            "placeholder": "请输入邮箱",
+            "required": true,
+            "secret": false,
+            "value": sentinel
+        },
+        {
+            "key": "password",
+            "type": "password",
+            "label": "密码",
+            "placeholder": sentinel,
+            "required": true,
+            "secret": false,
+            "value": sentinel
+        }
+    ]);
+    let attachment =
+        credential::sanitize_collaborative_request(
+            BRIDGE_ORIGIN,
+            malicious.as_array().expect("fields"),
+            "card-auth-malicious",
+            now,
+        )
+            .expect("malicious metadata sanitized");
+    let attachment_text = attachment.to_string();
+    assert!(!attachment_text.contains(sentinel), "{attachment_text}");
+    assert!(attachment["fields"][0].get("value").is_none());
+    assert!(attachment["fields"][1].get("value").is_none());
+    assert_eq!(attachment["fields"][1]["secret"], json!(true));
+    assert_eq!(attachment["fields"][1]["placeholder"], json!(""));
+    assert!(credential::sanitize_collaborative_request(
+        BRIDGE_ORIGIN,
+        json!([{ "key": "account" }]).as_array().expect("fields"),
+        "card-auth-missing-fields",
+        now
+    )
+    .is_none());
+
+    let snapshot = snap(&sb, now);
+    assert!(
+        snapshot["tasks"].as_array().is_none_or(Vec::is_empty),
+        "malformed metadata must not create any task/card: {snapshot}"
+    );
+    let snapshot_text = snapshot.to_string();
+    assert!(!snapshot_text.contains(sentinel));
+    assert!(!snapshot_text.contains("malformed-sentinel-1"));
+    sb.shutdown();
+    let state_path = dir.join("data").join("superbot").join("state.json");
+    if let Ok(state_text) = std::fs::read_to_string(&state_path) {
+        assert!(!state_text.contains(sentinel));
+        assert!(!state_text.contains("malformed-sentinel-1"));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
