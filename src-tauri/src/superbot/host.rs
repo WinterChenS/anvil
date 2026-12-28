@@ -30,8 +30,40 @@ use super::{
 /// payload as a business result.
 pub const CHANGED_EVENT: &str = "anvil://superbot-changed";
 
+/// Per-supervisor runtime memory of the last Super Bot-owned isolated browser
+/// tab id. It is deliberately not persisted: an app restart or a closed tab
+/// starts empty, and every reuse revalidates the exact tab/profile/view in the
+/// browser runtime. A completed or handed-off task records its result `tabId`;
+/// a failed task clears it.
+#[derive(Default)]
+struct LastBrowserTab {
+    tab_id: Mutex<Option<String>>,
+}
+
+impl LastBrowserTab {
+    fn previous(&self) -> Option<String> {
+        self.tab_id.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn record(&self, result: &Result<Value, String>) {
+        let next = match result {
+            Ok(value) => value
+                .get("tabId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            Err(_) => None,
+        };
+        if let Ok(mut slot) = self.tab_id.lock() {
+            *slot = next;
+        }
+    }
+}
+
 struct HostBackend {
     app: AppHandle,
+    last_browser_tab: LastBrowserTab,
 }
 
 impl HostBackend {
@@ -164,7 +196,16 @@ impl Backend for HostBackend {
         control: &std::sync::mpsc::Receiver<Value>,
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, String> {
-        browser::run(&self.app, goal, control, progress)
+        let previous = self.last_browser_tab.previous();
+        let result = browser::run_with_previous(
+            &self.app,
+            goal,
+            control,
+            progress,
+            previous.as_deref(),
+        );
+        self.last_browser_tab.record(&result);
+        result
     }
 
     fn emit_changed(&self) {
@@ -326,7 +367,10 @@ fn local_offset_minutes() -> i32 {
 /// Build the coordinator and its scheduler thread. The scheduler stays dormant
 /// (no tick, no session-ledger read, no Pi) until `enabled && proactive`.
 pub fn start(app: AppHandle) -> SuperbotState {
-    let backend: Arc<dyn Backend> = Arc::new(HostBackend { app: app.clone() });
+    let backend: Arc<dyn Backend> = Arc::new(HostBackend {
+        app: app.clone(),
+        last_browser_tab: LastBrowserTab::default(),
+    });
     let cancel_reasoning = Arc::new(AtomicBool::new(false));
     let reasoner: Arc<dyn Reasoner> = Arc::new(BundledPiReasoner {
         backend: Arc::clone(&backend),
@@ -499,6 +543,33 @@ pub async fn superbot_submit_credential(app: AppHandle, request: Value) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_owned_browser_tab_tracks_done_and_handoff_and_clears_on_error() {
+        let memory = LastBrowserTab::default();
+        assert_eq!(memory.previous(), None);
+        memory.record(&Ok(json!({ "summary": "done", "tabId": "t2" })));
+        assert_eq!(memory.previous().as_deref(), Some("t2"));
+        memory.record(&Ok(json!({
+            "handoff": true,
+            "summary": "login",
+            "tabId": "t3",
+        })));
+        assert_eq!(memory.previous().as_deref(), Some("t3"));
+        // A failed task closed its owned tab (or could not confirm one).
+        memory.record(&Err("browser task failed".to_string()));
+        assert_eq!(memory.previous(), None);
+        // Results without a usable tab id never become a reuse target.
+        memory.record(&Ok(json!({ "summary": "no tab id" })));
+        assert_eq!(memory.previous(), None);
+        memory.record(&Ok(json!({ "tabId": "  " })));
+        assert_eq!(memory.previous(), None);
+        // The memory is per supervisor instance, never shared across hosts.
+        memory.record(&Ok(json!({ "tabId": "t4" })));
+        let other = LastBrowserTab::default();
+        assert_eq!(memory.previous().as_deref(), Some("t4"));
+        assert_eq!(other.previous(), None);
+    }
 
     #[test]
     fn event_and_offset_helpers_are_stable() {

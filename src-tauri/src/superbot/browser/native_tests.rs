@@ -41,8 +41,9 @@ use super::native::{
     BrowserRuntimeAction, BrowserRuntimeControl, BrowserTaskOutcome, HandoffSnapshot,
     NATIVE_BROWSER_LAUNCH_POLL_MS, NATIVE_BROWSER_MAX_TICK_ERRORS, NATIVE_BROWSER_POLL_MS,
     NativeBrowserConfig, NativeBrowserRuntime, OperatorSessionHandle, TerminalObservation,
-    cleanup_stale_data, map_terminal_outcome, parse_pi_default_settings, parse_pi_models_config,
-    resolve_host_model_thinking, run_native_flow, PiModelsConfig,
+    cleanup_stale_data, keep_owned_tab_open, map_terminal_outcome, parse_pi_default_settings,
+    parse_pi_models_config, resolve_host_model_thinking, run_native_flow,
+    run_native_flow_with_previous, PiModelsConfig,
 };
 use super::{BrowserBackend, BrowserTaskGuard, browser_backend};
 
@@ -241,6 +242,7 @@ struct FakeRuntimeState {
     cleanup_stale_calls: usize,
     prepare_error: Option<String>,
     prepare_calls: usize,
+    prepare_previous: Vec<Option<String>>,
     launch_scripts: VecDeque<LaunchScript>,
     launch_calls: Vec<BrowserDispatchSpec>,
     cancel_launch_calls: usize,
@@ -268,6 +270,7 @@ impl FakeRuntime {
                 cleanup_stale_calls: 0,
                 prepare_error: None,
                 prepare_calls: 0,
+                prepare_previous: Vec::new(),
                 launch_scripts: VecDeque::new(),
                 launch_calls: Vec::new(),
                 cancel_launch_calls: 0,
@@ -339,6 +342,10 @@ impl FakeRuntime {
         self.with(|state| state.prepare_calls)
     }
 
+    fn prepare_previous(&self) -> Vec<Option<String>> {
+        self.with(|state| state.prepare_previous.clone())
+    }
+
     fn order(&self) -> Vec<&'static str> {
         self.with(|state| state.order.clone())
     }
@@ -355,9 +362,13 @@ impl NativeBrowserRuntime for FakeRuntime {
         }
     }
 
-    fn prepare_operator(&self) -> Result<Box<dyn OperatorSessionHandle>, String> {
+    fn prepare_operator(
+        &self,
+        previous_tab: Option<&str>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String> {
         let mut state = self.state.lock().unwrap();
         state.prepare_calls += 1;
+        state.prepare_previous.push(previous_tab.map(str::to_string));
         state.order.push("prepare");
         if let Some(error) = state.prepare_error.clone() {
             return Err(error);
@@ -714,7 +725,12 @@ fn native_flow_dispatches_exact_host_request_and_cleans_up_on_done() {
     assert_eq!(result["summary"], json!("完成摘要：价格已读取"));
     assert_eq!(result["tabId"], json!("tab-owned-1"));
     assert!(result.get("handoff").is_none());
-    assert_eq!(runtime.cleanup_calls(), vec![false], "close only the owned tab");
+    assert_eq!(
+        runtime.cleanup_calls(),
+        vec![true],
+        "completed task keeps the owned tab open for follow-up reuse"
+    );
+    assert_eq!(runtime.prepare_previous(), vec![None]);
     assert!(runtime.stop_calls().is_empty(), "completed run needs no stop");
     assert_eq!(runtime.prepare_calls(), 1);
     assert_eq!(runtime.launch_calls(), vec![spec.clone()]);
@@ -755,6 +771,57 @@ fn native_flow_dispatches_exact_host_request_and_cleans_up_on_done() {
         let detail = value["detail"].as_str().unwrap_or_default();
         assert!(detail.chars().count() <= 400, "{detail}");
     }
+}
+
+#[test]
+fn native_flow_follow_up_forwards_previous_owned_tab_and_reports_the_same_tab_id() {
+    let runtime = FakeRuntime::new();
+    runtime.push_launch(LaunchScript::Immediate(Ok("run-reuse".to_string())));
+    runtime.push_tick(TickScript::Ok(completed(None)));
+    runtime.set_result_data(Ok(Some(done_data("继续在同一页面点击登录"))));
+    let (_tx, rx) = mpsc::channel::<Value>();
+    let spec = test_spec("原来的页面可以点击登录");
+    let config = test_config();
+    let mut progress = |_value: Value| {};
+    let result = run_native_flow_with_previous(
+        runtime.as_ref(),
+        &rx,
+        &mut progress,
+        &config,
+        &spec,
+        Some("tab-owned-1"),
+    )
+    .expect("follow-up done");
+
+    assert_eq!(result["tabId"], json!("tab-owned-1"));
+    assert_eq!(result["summary"], json!("继续在同一页面点击登录"));
+    assert_eq!(
+        runtime.prepare_previous(),
+        vec![Some("tab-owned-1".to_string())]
+    );
+    assert_eq!(runtime.cleanup_calls(), vec![true], "reused owned tab stays open");
+    assert!(runtime.stop_calls().is_empty(), "completed run needs no stop");
+}
+
+#[test]
+fn keep_owned_tab_open_only_for_completed_and_handoff_results() {
+    // A completed task (Ok carrying a tabId) and a handoff both keep the exact
+    // owned tab open for the next follow-up task.
+    assert!(keep_owned_tab_open(&Ok(json!({
+        "summary": "完成",
+        "tabId": "t2",
+    }))));
+    assert!(keep_owned_tab_open(&Ok(json!({
+        "handoff": true,
+        "summary": "需要接管",
+        "tabId": "t2",
+    }))));
+    // Errors (stop/timeout/blocked/failed/dispatch) still close the owned tab.
+    assert!(!keep_owned_tab_open(&Err(
+        "browser-operator 已停止".to_string()
+    )));
+    assert!(!keep_owned_tab_open(&Ok(json!({ "summary": "no owned tab" }))));
+    assert!(!keep_owned_tab_open(&Ok(json!({ "tabId": "" }))));
 }
 
 #[test]
@@ -1303,7 +1370,7 @@ fn steer_control_uses_host_control_helper_and_never_echoes_text() {
     let config = test_config();
     let result = run(&runtime, &rx, &mut progress, &config, &spec).expect("steer continues");
     assert_eq!(result["summary"], json!("完成后摘要"));
-    assert_eq!(runtime.cleanup_calls(), vec![false]);
+    assert_eq!(runtime.cleanup_calls(), vec![true]);
     assert_eq!(
         runtime.control_calls(),
         vec![BrowserRuntimeControl {
@@ -1375,7 +1442,7 @@ fn steer_control_failures_are_bounded_non_fatal_progress_updates() {
         call.action == BrowserRuntimeAction::Steer && call.run_id == "run-steer-fail"
     }));
     assert!(runtime.stop_calls().is_empty());
-    assert_eq!(runtime.cleanup_calls(), vec![false]);
+    assert_eq!(runtime.cleanup_calls(), vec![true]);
     let values = values.lock().unwrap().clone();
     let details: Vec<&str> = values
         .iter()
@@ -2765,7 +2832,11 @@ fn native_flow_saved_credential_login_success_completes_without_credential_card(
     assert!(result.get("handoff").is_none(), "{result}");
     assert!(result.get("credentialRequest").is_none(), "no credential card on success");
     assert_eq!(result["tabId"], json!("tab-owned-1"));
-    assert_eq!(runtime.cleanup_calls(), vec![false], "close only the owned tab");
+    assert_eq!(
+        runtime.cleanup_calls(),
+        vec![true],
+        "completed task keeps owned tab open"
+    );
     assert!(runtime.stop_calls().is_empty(), "completed run needs no stop");
     assert_eq!(runtime.tick_calls(), 2);
     let values = progress_values.lock().unwrap().clone();

@@ -2107,6 +2107,9 @@ fn generated_agent_extension_and_binding_are_isolated_private_and_exact() {
         "不要选择切换登录方式的标签页",
         "提交次数有上限",
         "正常工具错误",
+        "不要假设它是空白页",
+        "先用 snapshot/text/url 观察当前页面",
+        "重新规划",
     ] {
         assert!(body.contains(needle), "prompt body must mention {needle}: {body}");
     }

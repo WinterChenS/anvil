@@ -218,11 +218,26 @@ fn task_dir(app: &AppHandle) -> PathBuf {
 /// Both paths hold one `BrowserTaskGuard`; the native path owns its dedicated
 /// tab/tool server/generated files/runner cleanup, while the legacy path keeps
 /// the exact previous behaviour.
+#[allow(dead_code)]
 pub(super) fn run(
     app: &AppHandle,
     goal: &str,
     control: &Receiver<Value>,
     progress: &mut dyn FnMut(Value),
+) -> Result<Value, String> {
+    run_with_previous(app, goal, control, progress, None)
+}
+
+/// Like [`run`], but carries the last Super Bot-owned isolated tab id into the
+/// native path so a follow-up task continues that exact tab when it is still
+/// usable. The legacy planner path ignores it and keeps opening a fresh
+/// dedicated tab; ordinary-agent browser behavior is untouched.
+pub(super) fn run_with_previous(
+    app: &AppHandle,
+    goal: &str,
+    control: &Receiver<Value>,
+    progress: &mut dyn FnMut(Value),
+    previous_tab: Option<&str>,
 ) -> Result<Value, String> {
     let goal = validate_goal(goal)?;
     let _guard = BrowserTaskGuard::acquire()?;
@@ -231,9 +246,14 @@ pub(super) fn run(
     let mode = anvil_session::native_subagents::read_mode(&app_data_dir(app));
     match browser_backend(native_enabled, platform_supported, mode) {
         BrowserBackend::Legacy => run_legacy(app, &goal, control, progress),
-        BrowserBackend::Native => {
-            native::run_native(app, &goal, control, progress, native_enabled)
-        }
+        BrowserBackend::Native => native::run_native_with_previous(
+            app,
+            &goal,
+            control,
+            progress,
+            native_enabled,
+            previous_tab,
+        ),
     }
 }
 

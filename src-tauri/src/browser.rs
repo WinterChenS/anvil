@@ -1240,6 +1240,44 @@ impl TabTable {
     }
 }
 
+/// Select an existing Super Bot-owned isolated tab for a follow-up browser
+/// task and make it active in the same critical section. Only the exact id is
+/// considered: a missing, shared-profile or view-less tab is refused, and
+/// `active_tab` is never used as a fallback.
+fn rebind_owned_tab_locked(
+    table: &mut TabTable,
+    id: &str,
+    has_view: impl FnOnce(&Tab) -> bool,
+) -> Result<(BrowserTarget, Option<Tab>, Tab), String> {
+    let Some(tab) = table.tabs.iter().find(|tab| tab.id == id).cloned() else {
+        return Err(format!("no browser tab {id}"));
+    };
+    if tab.profile != BrowserProfile::Isolated {
+        return Err(format!(
+            "browser tab {id} is not an isolated dedicated tab"
+        ));
+    }
+    if !has_view(&tab) {
+        return Err(format!("browser tab {id} has no usable view"));
+    }
+    let old_active = table
+        .set_active(Some(tab.id.clone()))
+        .filter(|old_id| old_id != &tab.id)
+        .and_then(|old_id| {
+            table
+                .tabs
+                .iter()
+                .find(|candidate| candidate.id == old_id)
+                .cloned()
+        });
+    let target = BrowserTarget {
+        tab_id: tab.id.clone(),
+        active_generation: table.active_generation,
+        profile: BrowserProfile::Isolated,
+    };
+    Ok((target, old_active, tab))
+}
+
 /// Exact browser target owned by one dedicated task: the created tab id, the
 /// active-tab generation at creation, and the profile the task requested.
 ///
@@ -3726,6 +3764,53 @@ impl Browser {
             return Err(error);
         }
         Ok(created)
+    }
+
+    /// SUPERBOT follow-up reuse: validate and activate one exact Super Bot-owned
+    /// isolated tab, preserving its current URL/DOM/history/login state without
+    /// navigating or reloading. The previous active webview is parked and the
+    /// selected owned tab is placed/spawned as `select_tab` does. Missing,
+    /// shared-profile or view-less tabs are refused; `active_tab` is never a
+    /// fallback. Returns the fresh binding and the tab's current URL.
+    pub(crate) fn rebind_dedicated_tab(
+        &self,
+        app: &AppHandle,
+        tab_id: &str,
+    ) -> Result<(BrowserTarget, String), String> {
+        if !NATIVE_PANE {
+            return Err(
+                "this platform cannot place an embedded webview; open the address with the system browser"
+                    .to_string(),
+            );
+        }
+        let (target, old_active, selected) = {
+            let mut table = self
+                .tabs
+                .lock()
+                .map_err(|_| "browser tabs".to_string())?;
+            rebind_owned_tab_locked(&mut table, tab_id, |tab| tab.webview.is_some())?
+        };
+        if let Some(old) = old_active
+            && old.webview.is_some()
+        {
+            self.park_tab(app, &old);
+        }
+        if selected.webview.is_some() {
+            let (x, y, w, h) = self.bounds_now()?;
+            if w > 1.0 && h > 1.0 {
+                self.place_tab(app, &selected, x, y, w, h)?;
+            } else {
+                self.park_tab(app, &selected);
+            }
+        }
+        let (live_url, _) = self.url_title_for_tab(&selected);
+        let url = live_url
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| selected.url.clone());
+        self.emit_tabs();
+        #[cfg(target_os = "macos")]
+        settle_later(app);
+        Ok((target, url))
     }
 
     fn remove_tab_record(&self, id: &str) -> Option<(Tab, bool)> {
@@ -8833,6 +8918,68 @@ mod placement_tests {
         let (url, title) = browser.target_url_title(&target).expect("target url");
         assert_eq!(url.as_deref(), Some("https://example.test/page"));
         assert_eq!(title.as_deref(), Some("Example"));
+    }
+
+    #[test]
+    fn rebind_owned_tab_selects_only_exact_existing_isolated_view_tab() {
+        let make_tab = |id: &str, profile: BrowserProfile, url: &str| Tab {
+            id: id.to_string(),
+            label: format!("anvil-browser-{id}"),
+            token: "token".to_string(),
+            webview: None,
+            pending_url: None,
+            last_load: None,
+            navigation_generation: 0,
+            committed_generation: 0,
+            finished_generation: 0,
+            url: url.to_string(),
+            title: "Page".to_string(),
+            profile,
+            placed: None,
+            #[cfg(target_os = "macos")]
+            views: None,
+        };
+        let mut table = TabTable {
+            tabs: vec![
+                make_tab("t1", BrowserProfile::Shared, "https://example.test/shared"),
+                make_tab("t2", BrowserProfile::Isolated, "https://example.test/login"),
+                make_tab("t3", BrowserProfile::Isolated, "https://example.test/other"),
+            ],
+            active: Some("t1".to_string()),
+            next: 4,
+            active_generation: 3,
+        };
+        // A missing tab is refused even though an active tab exists.
+        assert!(rebind_owned_tab_locked(&mut table, "missing", |_| true).is_err());
+        // A shared/user profile is never adopted, even when it is active.
+        let shared = rebind_owned_tab_locked(&mut table, "t1", |_| true)
+            .err()
+            .expect("shared tab refused");
+        assert!(shared.contains("isolated"), "{shared}");
+        assert_eq!(
+            table.active.as_deref(),
+            Some("t1"),
+            "a refusal must not switch the active tab"
+        );
+        // An isolated record without a usable view refuses reuse (fresh tab fallback).
+        assert!(rebind_owned_tab_locked(&mut table, "t2", |_| false).is_err());
+        assert_eq!(table.active.as_deref(), Some("t1"));
+        // The exact owned isolated tab is accepted with its current URL and a
+        // fresh active generation; the prior active tab is reported for parking.
+        let generation = table.active_generation;
+        let (target, old_active, selected) = rebind_owned_tab_locked(&mut table, "t2", |_| true)
+            .expect("isolated tab accepted");
+        assert_eq!(target.tab_id, "t2");
+        assert_eq!(target.profile, BrowserProfile::Isolated);
+        assert_eq!(target.active_generation, generation + 1);
+        assert_eq!(table.active.as_deref(), Some("t2"));
+        assert_eq!(selected.url, "https://example.test/login");
+        assert_eq!(old_active.map(|tab| tab.id), Some("t1".to_string()));
+        // Already active: the generation stays stable and nothing needs parking.
+        let (again, old_active, _) = rebind_owned_tab_locked(&mut table, "t2", |_| true)
+            .expect("already active");
+        assert_eq!(again.active_generation, target.active_generation);
+        assert!(old_active.is_none());
     }
 
     #[test]

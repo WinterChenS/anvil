@@ -24,8 +24,9 @@
 //!   the stop inbox/verified termination, and the mpsc sender map is
 //!   unchanged so the main Bot commands route identically;
 //! * every exit path stops/reaps the runner (verified identity), stops the tool
-//!   server, removes generated files and closes only the owned tab unless it
-//!   was a handoff.
+//!   server, removes generated files and closes only the owned tab unless the
+//!   task completed or handed off (completed and handoff tabs stay open so a
+//!   follow-up Super Bot browser task can reuse the exact owned isolated tab).
 //!
 //! Tests inject a fake runtime/operator through [`NativeBrowserRuntime`] and
 //! [`OperatorSessionHandle`]; no Tauri, Pi or real browser is needed.
@@ -217,8 +218,14 @@ pub(super) trait NativeBrowserRuntime: Sync {
     /// dir before preparing a new task (restart/startup cleanup).
     fn cleanup_stale(&self) -> Result<(), String>;
     /// Open the dedicated isolated tab + loopback tool server + generated
-    /// files. On failure no tab/server/file remains (B2 guarantees).
-    fn prepare_operator(&self) -> Result<Box<dyn OperatorSessionHandle>, String>;
+    /// files. `previous_tab` is the last Super Bot-owned isolated tab id when
+    /// this is a follow-up task; implementations may reuse that exact tab when
+    /// it is still usable and otherwise open a fresh dedicated tab. On failure
+    /// no tab/server/file remains (B2 guarantees).
+    fn prepare_operator(
+        &self,
+        previous_tab: Option<&str>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String>;
     /// Launch the async `browser-operator` child and return its host run id.
     fn launch(&self, spec: &BrowserDispatchSpec) -> Result<String, String>;
     /// Cancel an in-progress launch (control terminal event during launch).
@@ -951,16 +958,47 @@ fn run_with_handle<R: NativeBrowserRuntime>(
     }
 }
 
+/// Whether the owned dedicated tab stays open after one native task: a
+/// completed task (Ok result carrying a tabId) and a handoff both keep it open
+/// so the next Super Bot browser task in the same supervisor can reuse the
+/// exact owned isolated tab; stop, blocked/failed and dispatch errors close it.
+pub(super) fn keep_owned_tab_open(result: &Result<Value, String>) -> bool {
+    match result {
+        Ok(value) => {
+            value.get("handoff").and_then(Value::as_bool) == Some(true)
+                || value
+                    .get("tabId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+        }
+        Err(_) => false,
+    }
+}
+
 /// Run one native browser task with an injected runtime. Cleanup happens
-/// exactly once after a prepared operator handle exists: `keep_open` only when
-/// the returned payload is a handoff. Every earlier failure happens before the
-/// handle exists (B2's prepare failure path rolls back its own tab/server).
+/// exactly once after a prepared operator handle exists: `keep_open` for a
+/// completed task or handoff (see [`keep_owned_tab_open`]). Every earlier
+/// failure happens before the handle exists (B2's prepare failure path rolls
+/// back its own tab/server).
 pub(super) fn run_native_flow<R: NativeBrowserRuntime>(
     runtime: &R,
     control: &Receiver<Value>,
     progress: &mut dyn FnMut(Value),
     config: &NativeBrowserConfig,
     spec: &BrowserDispatchSpec,
+) -> Result<Value, String> {
+    run_native_flow_with_previous(runtime, control, progress, config, spec, None)
+}
+
+/// Like [`run_native_flow`], but forwards the last Super Bot-owned isolated tab
+/// id (`previous_tab`) to the runtime's prepare step for exact-tab reuse.
+pub(super) fn run_native_flow_with_previous<R: NativeBrowserRuntime>(
+    runtime: &R,
+    control: &Receiver<Value>,
+    progress: &mut dyn FnMut(Value),
+    config: &NativeBrowserConfig,
+    spec: &BrowserDispatchSpec,
+    previous_tab: Option<&str>,
 ) -> Result<Value, String> {
     runtime.cleanup_stale()?;
     let pre_events = drain_control(control);
@@ -969,7 +1007,7 @@ pub(super) fn run_native_flow<R: NativeBrowserRuntime>(
     }
     let pre_steers = steer_messages(&pre_events);
 
-    let handle = runtime.prepare_operator()?;
+    let handle = runtime.prepare_operator(previous_tab)?;
     let result = run_with_handle(
         runtime,
         handle.as_ref(),
@@ -979,10 +1017,7 @@ pub(super) fn run_native_flow<R: NativeBrowserRuntime>(
         spec,
         pre_steers,
     );
-    let keep_open = matches!(
-        &result,
-        Ok(value) if value.get("handoff").and_then(Value::as_bool) == Some(true)
-    );
+    let keep_open = keep_owned_tab_open(&result);
     handle.cleanup(keep_open);
     result
 }
@@ -1500,11 +1535,15 @@ impl NativeBrowserRuntime for AppRuntime<'_> {
         cleanup_stale_data(&self.data_dir)
     }
 
-    fn prepare_operator(&self) -> Result<Box<dyn OperatorSessionHandle>, String> {
-        let host = BrowserOperatorHost::prepare(
+    fn prepare_operator(
+        &self,
+        previous_tab: Option<&str>,
+    ) -> Result<Box<dyn OperatorSessionHandle>, String> {
+        let host = BrowserOperatorHost::prepare_with_previous(
             self.app,
             &self.data_dir,
             Some(self.session.catalog_database()),
+            previous_tab,
         )?;
         Ok(Box::new(host))
     }
@@ -1586,12 +1625,28 @@ impl NativeBrowserRuntime for AppRuntime<'_> {
 /// Production native browser entry. `gate_open` is the explicit seam standing
 /// in for `native_execution_enabled()`; platform, native switch, policy,
 /// bundle, catalog and model validation are always revalidated.
+#[allow(dead_code)]
 pub(super) fn run_native(
     app: &AppHandle,
     goal: &str,
     control: &Receiver<Value>,
     progress: &mut dyn FnMut(Value),
     gate_open: bool,
+) -> Result<Value, String> {
+    run_native_with_previous(app, goal, control, progress, gate_open, None)
+}
+
+/// Production native browser entry with an optional last Super Bot-owned
+/// isolated tab id. The host validates and reuses that exact tab when usable
+/// and otherwise opens a fresh dedicated tab; it never falls back to the
+/// active or a shared tab.
+pub(super) fn run_native_with_previous(
+    app: &AppHandle,
+    goal: &str,
+    control: &Receiver<Value>,
+    progress: &mut dyn FnMut(Value),
+    gate_open: bool,
+    previous_tab: Option<&str>,
 ) -> Result<Value, String> {
     let Some(state) = app.try_state::<SessionState>() else {
         return Err("superbot browser: native session state is unavailable".to_string());
@@ -1604,11 +1659,12 @@ pub(super) fn run_native(
         data_dir: session.data_dir(),
         ledger: Mutex::new(ApprovalLedger::default()),
     };
-    run_native_flow(
+    run_native_flow_with_previous(
         &runtime,
         control,
         progress,
         &NativeBrowserConfig::production(),
         &spec,
+        previous_tab,
     )
 }

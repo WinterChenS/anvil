@@ -248,6 +248,12 @@ pub(super) fn visibility_block(
     }
 }
 
+/// Normalize a remembered Super Bot-owned tab id for reuse. An empty id is
+/// ignored; there is no active-tab fallback.
+fn previous_owned_tab(previous: Option<&str>) -> Option<&str> {
+    previous.map(str::trim).filter(|id| !id.is_empty())
+}
+
 /// 单步执行前再次校验目标归属与参数权限，越界则拒绝调用 bridge。
 pub(super) fn preflight_step(owned_tab_id: &str, step: &Step) -> Result<(), String> {
     if step.tab_id != owned_tab_id {
@@ -365,7 +371,22 @@ pub(super) struct AppHost {
 impl AppHost {
     /// 为一项浏览器任务打开专属隔离标签并请求右侧面板展示。标签归属由
     /// 创建临界区直接返回的 id/代次证明，不从之后的 activeId 反推。
+    /// Legacy planner 与没有先前专属标签的任务走这里。
     pub(super) fn prepare(app: &AppHandle) -> Result<Self, String> {
+        Self::prepare_with_previous(app, None)
+    }
+
+    /// 为一项浏览器任务准备专属隔离标签。若 `previous_tab` 是 Super Bot 上一次
+    /// 自己保留的专属隔离标签且仍存在可用，则先经 `Browser::rebind_dedicated_tab`
+    /// 在同一临界区校验精确 tabId + isolated profile + 新活动代次并激活/停靠旧
+    /// active webview，再以当前页面 URL 发出 SHOW_EVENT 并等待目标已打开（不导航、
+    /// 不重载、不回空白页）。标签丢失、非隔离配置、缺少可用视图或复用时面板无法
+    /// 挂载时，安全回退到新建专属隔离标签的既有路径；复用时挂载失败不会关闭既有
+    /// 专属标签，也绝不触碰共享/用户标签或把 active_tab 当作回退。
+    pub(super) fn prepare_with_previous(
+        app: &AppHandle,
+        previous_tab: Option<&str>,
+    ) -> Result<Self, String> {
         let browser = app
             .try_state::<BrowserHandle>()
             .map(|handle| handle.get())
@@ -375,7 +396,38 @@ impl AppHost {
             .map(|state| state.config.data_dir.clone())
             .filter(|path| !path.as_os_str().is_empty())
             .ok_or_else(|| "浏览器数据目录尚未就绪".to_string())?;
-        let blank_url = dedicated_blank_page_url(&data_dir)?;
+        if let Some(previous) = previous_owned_tab(previous_tab)
+            && let Ok((target, url)) = browser.rebind_dedicated_tab(app, previous)
+        {
+            let _ = app.emit(
+                SHOW_EVENT,
+                json!({
+                    "url": url,
+                    "tabId": target.tab_id,
+                    "profile": target.profile.as_str(),
+                }),
+            );
+            let deadline = Instant::now() + PANEL_ATTACH_WAIT;
+            if wait_for_attached_view(deadline, || browser.target_is_open(&target)) {
+                return Ok(Self {
+                    app: app.clone(),
+                    browser,
+                    target,
+                    page_guard: None,
+                });
+            }
+            // 复用时面板未在限定时间内挂载：不关闭既有专属标签（保持停靠），
+            // 走下方新建路径；若面板本身不可用则在新建路径 fail-closed。
+        }
+        Self::prepare_fresh(app, browser, &data_dir)
+    }
+
+    fn prepare_fresh(
+        app: &AppHandle,
+        browser: Arc<Browser>,
+        data_dir: &Path,
+    ) -> Result<Self, String> {
+        let blank_url = dedicated_blank_page_url(data_dir)?;
         let target = browser.new_dedicated_tab(
             app,
             Some(blank_url.clone()),
@@ -694,6 +746,14 @@ mod tests {
             &step("evaluate", "t2", json!({ "script": "1" }))
         )
         .is_err());
+    }
+
+    #[test]
+    fn previous_owned_tab_ignores_empty_ids_without_active_tab_fallback() {
+        assert_eq!(previous_owned_tab(None), None);
+        assert_eq!(previous_owned_tab(Some("   ")), None);
+        assert_eq!(previous_owned_tab(Some("t2")), Some("t2"));
+        assert_eq!(previous_owned_tab(Some("  t7 ")), Some("t7"));
     }
 
     #[test]

@@ -24,15 +24,18 @@
 //!   values, page text and credentials are never logged or kept.
 //!
 //! B3 wiring points (all `pub(crate)` on [`BrowserOperatorHost`]):
-//! `BrowserOperatorHost::prepare(app, data_dir, catalog_database)` opens the dedicated tab
-//! (`AppHost::prepare`), starts the tool server and writes the generated
+//! `BrowserOperatorHost::prepare(app, data_dir, catalog_database)` and
+//! `prepare_with_previous(..., previous_tab)` open the dedicated tab (reusing the
+//! last Super Bot-owned isolated tab when usable, otherwise a fresh one) via
+//! `AppHost::prepare_with_previous`, start the tool server and write the generated
 //! agent/extension/binding; on any failure the owned tab is closed and no
 //! server/files remain. While the native child runs, B3 polls
 //! `forced_handoff()`/`credential_request()`/`take_handoff()` and
 //! `last_progress()`/`status_snapshot()`, then calls
-//! `cleanup(keep_open)` exactly once (`keep_open = handoff`; otherwise close
-//! only the owned tab). `cleanup` is idempotent (first call wins) and its drop
-//! fallback keeps the tab open only when a forced handoff was recorded.
+//! `cleanup(keep_open)` exactly once (`keep_open` for a completed task or
+//! handoff; otherwise close only the owned tab). `cleanup` is idempotent (first
+//! call wins) and its drop fallback keeps the tab open only when a forced
+//! handoff was recorded.
 //! [`BROWSER_OPERATOR_TIMEOUT_MS`] is shared with B3 for the dispatch deadline.
 //! No Superbot dispatch, PI-04 lifecycle or UI wiring lives here.
 
@@ -1671,7 +1674,19 @@ impl BrowserOperatorHost {
         data_dir: &Path,
         catalog_database: Option<&Path>,
     ) -> Result<Self, String> {
-        let host = AppHost::prepare(app)?;
+        Self::prepare_with_previous(app, data_dir, catalog_database, None)
+    }
+
+    /// Like [`Self::prepare`], but lets the native follow-up task hand over the
+    /// last Super Bot-owned isolated tab id for reuse. `None` keeps the fresh
+    /// dedicated tab behavior.
+    pub(crate) fn prepare_with_previous(
+        app: &AppHandle,
+        data_dir: &Path,
+        catalog_database: Option<&Path>,
+        previous_tab: Option<&str>,
+    ) -> Result<Self, String> {
+        let host = AppHost::prepare_with_previous(app, previous_tab)?;
         let inner = OperatorSession::prepare_with_credentials(
             host,
             data_dir,
