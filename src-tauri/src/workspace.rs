@@ -591,7 +591,7 @@ fn pick_with_plugin(
         // decides by content, so a renamed file is handled, not trusted.
         dialog = dialog.add_filter("Audio", &["wav", "mp3", "m4a", "flac"]);
     }
-    let dialog = match app.get_webview_window("main") {
+    let dialog = match crate::tray::main_window(app) {
         Some(window) => dialog.set_parent(&window),
         None => dialog,
     };

@@ -50,8 +50,10 @@ fn log_error(app: &AppHandle, message: impl Into<String>) {
 /// carry the window's own label. With a kept browser tab open that made a close
 /// with `closeToBackground=true` log "the main window is unavailable to hide"
 /// and leave the window on screen, and every reopen path equally dead. The plain
-/// `Window` handle exists whenever the window does.
-fn main_window(app: &AppHandle) -> Option<tauri::Window> {
+/// `Window` handle exists whenever the window does. Shared with the other
+/// host modules that call window-level methods on the main window (dialogs,
+/// meeting overlay focus and the focus poller).
+pub(crate) fn main_window(app: &AppHandle) -> Option<tauri::Window> {
     app.get_window("main")
 }
 

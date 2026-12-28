@@ -1289,6 +1289,59 @@ fn tray_window_controls_use_the_window_handle_not_the_webview_window() {
     );
 }
 
+fn rust_sources_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read source directory") {
+        let path = entry.expect("read source entry").path();
+        if path.is_dir() {
+            rust_sources_under(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// No host code may look the main window up as a webview window.
+///
+/// `get_webview_window("main")` answers `None` once the main window owns a
+/// second webview, which is the normal state while a browser-pane tab is open.
+/// Window-level calls (file dialogs, the meeting overlay focus and its focus
+/// poller) must use `crate::tray::main_window`, a plain `get_window("main")`;
+/// the one call that needs to run script in the main page itself (the macOS
+/// fullscreen title-bar inset refresh) uses `get_webview("main")`, which keeps
+/// its own label next to the browser child webviews.
+#[test]
+fn main_window_lookups_survive_child_browser_webviews() {
+    let mut sources = Vec::new();
+    rust_sources_under(&manifest_dir().join("src"), &mut sources);
+    assert!(
+        sources.len() > 20,
+        "the source walk must reach the host modules, found {}",
+        sources.len()
+    );
+    let mut offenders = Vec::new();
+    for path in &sources {
+        let source = fs::read_to_string(path).expect("read rust source");
+        for (index, line) in source.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if line.contains("get_webview_window(\"main\")") {
+                offenders.push(format!("{}:{}", path.display(), index + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "get_webview_window(\"main\") returns None with a child browser webview; use tray::main_window or get_webview(\"main\"): {offenders:?}"
+    );
+
+    let tray = fs::read_to_string(manifest_dir().join("src/tray.rs")).expect("read tray");
+    assert!(
+        tray.contains("pub(crate) fn main_window(app: &AppHandle) -> Option<tauri::Window>"),
+        "the shared main window helper must stay crate-visible for the other call sites"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // System theme
 // ---------------------------------------------------------------------------

@@ -178,3 +178,31 @@ Validation commands (macOS arm64, Rust 1.95.0):
 - If the user can still reproduce the dead X, capture a thread backtrace/sample
   of the stuck process (main thread stack) before killing it to identify any
   remaining synchronous main-thread wait not covered here.
+
+## Addendum (2026-12-28): remaining main-window lookups
+
+The E2E run in `docs/evidence/desktop/superbot-full-flow/final-fixes-e2e/`
+found that `get_webview_window("main")` also answers `None` once the main window
+owns a child webview (any kept browser-pane tab); `tray.rs` (`8b562a8`) was
+switched to `get_window("main")` for hide/show. This pass switched the remaining
+`src-tauri/src` call sites to handle forms that survive child browser webviews:
+
+- `tray::main_window` is now `pub(crate)` and reused by `workspace.rs` (macOS/Linux
+  folder/file dialog parent), `meetings/commands.rs` (`meeting_export_audio`
+  save-dialog parent), and `meetings/overlay.rs` (`focus_main`
+  unminimize/show/focus and the overlay poller's `main_in_front` `is_focused`
+  read, still through the bounded `main_thread::run_on_main` hop).
+- `desktop.rs` macOS fullscreen title-bar inset refresh reads `is_fullscreen`
+  from the plain window handle and runs the `eval` on `get_webview("main")`,
+  which keeps its own label next to browser child webviews.
+- `src-tauri/tests/host_contract.rs` adds
+  `main_window_lookups_survive_child_browser_webviews`: it walks `src-tauri/src`
+  and fails if any non-comment line calls `get_webview_window("main")`, and
+  pins the shared helper's signature.
+
+Validation (macOS arm64, Rust 1.95.0, no GUI/app launch):
+`cargo check --locked --offline -p anvil --tests` exit 0;
+`cargo test --locked --offline --workspace` exit 0 (1438 passed, 0 failed,
+52 ignored; `host_contract` 34 passed); focused lib filters `tray`, `workspace`,
+`desktop`, `meetings` all passed; `git diff --check` clean. Real-desktop
+re-verification with a browser tab open is still pending.

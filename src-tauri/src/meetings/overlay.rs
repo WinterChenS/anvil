@@ -338,7 +338,7 @@ fn place(app: &AppHandle, window: &WebviewWindow) {
 
 /// Bring the main window forward: a double click on either shape asks for it.
 pub fn focus_main(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
+    if let Some(main) = crate::tray::main_window(app) {
         let _ = main.unminimize();
         let _ = main.show();
         let _ = main.set_focus();
@@ -402,7 +402,7 @@ pub fn spawn(app: AppHandle) {
                 // The poller runs on a worker; these getters block on the main
                 // thread. A timed-out read skips this tick instead of hanging
                 // the thread behind a busy or exiting event loop.
-                let main_in_front = match app.get_webview_window("main") {
+                let main_in_front = match crate::tray::main_window(&app) {
                     Some(main) => match crate::main_thread::run_on_main(
                         &app,
                         Duration::from_millis(500),

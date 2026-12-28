@@ -530,7 +530,7 @@ pub async fn meeting_export_audio(
             .set_title("导出录音".to_string())
             .set_file_name(&suggested)
             .add_filter("WAV", &["wav"]);
-        if let Some(window) = app.get_webview_window("main") {
+        if let Some(window) = crate::tray::main_window(&app) {
             dialog = dialog.set_parent(&window);
         }
         dialog.blocking_save_file()

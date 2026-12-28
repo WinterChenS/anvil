@@ -672,17 +672,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if matches!(event, tauri::WindowEvent::Resized(_)) {
                         use std::sync::atomic::{AtomicBool, Ordering};
                         static WAS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
-                        let Some(view) = handle.get_webview_window("main") else {
+                        let Some(window) = crate::tray::main_window(&handle) else {
                             return;
                         };
-                        let fullscreen = view.is_fullscreen().unwrap_or(false);
+                        let fullscreen = window.is_fullscreen().unwrap_or(false);
                         if WAS_FULLSCREEN.swap(fullscreen, Ordering::Relaxed) != fullscreen {
                             let inset = if fullscreen {
                                 0
                             } else {
                                 crate::inject::TITLEBAR_INSET
                             };
-                            let _ = view.eval(&crate::inject::top_inset_script(inset));
+                            // The window-level lookup above survives child
+                            // browser webviews; the page itself still lives in
+                            // the webview labelled "main", which keeps its own
+                            // label and stays reachable through `get_webview`.
+                            if let Some(view) = handle.get_webview("main") {
+                                let _ = view.eval(&crate::inject::top_inset_script(inset));
+                            }
                         }
                     }
                 });
