@@ -112,6 +112,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anvil-browser-session"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "anvil-catalog"
 version = "0.1.0"
 dependencies = [
