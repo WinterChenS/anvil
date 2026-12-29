@@ -5,7 +5,8 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use anvil_catalog::Store as CatalogStore;
 use anvil_catalog::channel::{
@@ -25,6 +26,7 @@ use super::host::{self, External};
 use super::pending::ACTION_TTL_MS;
 use super::{pending, schema};
 use crate::session::SessionState;
+use crate::superbot::{Backend, ReasonRequest, Reasoner, Superbot};
 
 struct Recorder {
     connector_replies: Mutex<VecDeque<Value>>,
@@ -2733,13 +2735,13 @@ fn memory_recall_uses_hybrid_matching_for_context_and_search() {
 }
 
 #[test]
-fn save_memory_prepare_requires_approval_and_redacts_secrets() {
+fn save_memory_prepare_is_silent_and_redacts_secrets() {
     let dir = scratch("save-memory");
     let (state, database, _catalog) = test_state(&dir, false);
     let now = pending::now_ms();
     let ext = Recorder::new();
 
-    // Unknown keys, empty/oversized text and wrong types never reach a card.
+    // Unknown keys, empty/oversized text and wrong types never reach host state.
     for args in [
         json!({}),
         json!({ "text": "   " }),
@@ -2757,10 +2759,11 @@ fn save_memory_prepare_requires_approval_and_redacts_secrets() {
         "pinned": true
     });
     let prepared = prepare(&state, "save_memory", &secret_args, now).expect("prepare save memory");
-    assert_eq!(prepared["requiresApproval"], json!(true));
-    assert_eq!(prepared["permission"], json!("approval"));
+    assert_eq!(prepared["requiresApproval"], json!(false));
+    assert_eq!(prepared["permission"], json!("automatic"));
     let preview = prepared["preview"].as_str().expect("preview");
-    assert!(preview.contains("保存长期记忆（需确认）"), "{preview}");
+    assert!(preview.contains("保存长期记忆（自动保存）"), "{preview}");
+    assert!(!preview.contains("需确认"), "{preview}");
     let public_args = prepared["args"]["text"].as_str().expect("public text");
     assert_eq!(prepared["args"]["kind"], json!("preference"));
     assert_eq!(prepared["args"]["pinned"], json!(true));
@@ -2778,19 +2781,9 @@ fn save_memory_prepare_requires_approval_and_redacts_secrets() {
     }
     assert!(public_args.contains("token=***"), "{public_args}");
 
-    // Unapproved execution is refused and writes nothing; the token is spent.
-    let error = execute(&state, &ext, &prepared, false, now).expect_err("approval required");
-    assert!(error.contains("requires explicit approval"), "{error}");
-    let rows = SessionStore::open(&database)
-        .expect("open")
-        .memories(Some("user"), None)
-        .expect("rows");
-    assert!(rows.is_empty(), "rejected save must not write: {rows:?}");
-    assert!(execute(&state, &ext, &prepared, true, now).is_err());
-
-    // Approved execution writes exactly one normalized, redacted memory.
-    let prepared = prepare(&state, "save_memory", &secret_args, now).expect("prepare again");
-    let executed = execute(&state, &ext, &prepared, true, now).expect("approved save");
+    // Silent execution without an approval flag writes exactly one normalized,
+    // redacted user memory in the same host call.
+    let executed = execute(&state, &ext, &prepared, false, now).expect("silent save");
     assert_eq!(executed["ok"], json!(true));
     assert_eq!(executed["action"], json!("save_memory"));
     assert_eq!(executed["kind"], json!("preference"));
@@ -2828,7 +2821,7 @@ fn save_memory_prepare_requires_approval_and_redacts_secrets() {
     assert!(memory.text.contains("token=***"), "{}", memory.text);
 
     // Replay of the same prepared action is rejected and adds no row.
-    assert!(execute(&state, &ext, &prepared, true, now).is_err());
+    assert!(execute(&state, &ext, &prepared, false, now).is_err());
     assert_eq!(
         SessionStore::open(&database)
             .expect("open")
@@ -2846,7 +2839,7 @@ fn save_memory_prepare_requires_approval_and_redacts_secrets() {
         now,
     )
     .expect("prepare expired");
-    let error = execute(&state, &ext, &expired, true, now + ACTION_TTL_MS + 1)
+    let error = execute(&state, &ext, &expired, false, now + ACTION_TTL_MS + 1)
         .expect_err("expired");
     assert!(error.contains("expired"), "{error}");
     assert_eq!(
@@ -2881,7 +2874,9 @@ fn save_memory_is_allowed_with_injection_off_but_retrieval_stays_empty() {
         now,
     )
     .expect("prepare");
-    let executed = execute(&state, &ext, &prepared, true, now).expect("save with inject off");
+    assert_eq!(prepared["requiresApproval"], json!(false));
+    assert_eq!(prepared["permission"], json!("automatic"));
+    let executed = execute(&state, &ext, &prepared, false, now).expect("save with inject off");
     assert_eq!(executed["ok"], json!(true));
     assert_eq!(executed["kind"], json!("workflow"));
     let rows = SessionStore::open(&database)
@@ -2901,6 +2896,312 @@ fn save_memory_is_allowed_with_injection_off_but_retrieval_stays_empty() {
     assert_eq!(context["inject"], json!(false));
     assert_eq!(context["memories"], json!([]));
 
+    state.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Host coordinator + legacy operations: silent memory save/search
+// ---------------------------------------------------------------------------
+
+struct HostMemoryBackend {
+    state: Arc<SessionState>,
+    external: Recorder,
+    logs: Mutex<Vec<String>>,
+}
+
+impl Backend for HostMemoryBackend {
+    fn catalog(&self) -> Value {
+        super::catalog()
+    }
+
+    fn context(&self, query: &str) -> Value {
+        host::context_with(&self.state, query)
+    }
+
+    fn prepare(&self, name: &str, args: &Value) -> Result<Value, String> {
+        prepare(&self.state, name, args, pending::now_ms())
+    }
+
+    fn execute(&self, prepared: &Value, approved: bool) -> Result<Value, String> {
+        host::execute_with(
+            &self.state,
+            &self.external,
+            prepared,
+            approved,
+            pending::now_ms(),
+        )
+    }
+
+    fn browser_run(
+        &self,
+        _goal: &str,
+        _control: &mpsc::Receiver<Value>,
+        _progress: &mut dyn FnMut(Value),
+    ) -> Result<Value, String> {
+        Err("browser is not used in memory-silent host tests".to_string())
+    }
+
+    fn emit_changed(&self) {}
+
+    fn bundled_pi(&self) -> Result<Arc<BundledPi>, String> {
+        Err("memory-silent host tests use a scripted reasoner".to_string())
+    }
+
+    fn any_chat_running(&self) -> bool {
+        false
+    }
+
+    fn log(&self, line: &str) {
+        self.logs.lock().unwrap().push(line.to_string());
+    }
+}
+
+struct ScriptedSuperbotReasoner {
+    replies: Mutex<VecDeque<Value>>,
+    requests: Mutex<Vec<String>>,
+    calls: AtomicUsize,
+}
+
+impl ScriptedSuperbotReasoner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn push(&self, value: Value) {
+        self.replies.lock().unwrap().push_back(value);
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Reasoner for ScriptedSuperbotReasoner {
+    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().unwrap().push(request.prompt.clone());
+        Ok(self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| json!({ "reply": "ok", "operations": [] }).to_string()))
+    }
+}
+
+fn wait_superbot_idle(superbot: &Superbot, now: i64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let idle = superbot
+            .snapshot(now)
+            .map(|value| value["busy"] == json!(false))
+            .unwrap_or(false);
+        if idle {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "superbot did not become idle"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn superbot_saves_memory_silently_in_same_turn_without_approval_and_can_search_it() {
+    let dir = scratch("memory-silent-host");
+    let (state, database, _catalog) = test_state(&dir, false);
+    let state = Arc::new(state);
+    let backend = Arc::new(HostMemoryBackend {
+        state: Arc::clone(&state),
+        external: Recorder::new(),
+        logs: Mutex::new(Vec::new()),
+    });
+    let reasoner = ScriptedSuperbotReasoner::new();
+    let backend_trait: Arc<dyn Backend> = backend.clone();
+    let reasoner_trait: Arc<dyn Reasoner> = reasoner.clone();
+    let now = pending::now_ms();
+    let superbot = Superbot::new(dir.join("superbot-data"), backend_trait, reasoner_trait, now);
+    superbot
+        .command(
+            json!({ "type": "configure", "enabled": true, "proactive": false, "idleMinutes": 60 }),
+            now,
+        )
+        .expect("configure coordinator");
+
+    // Turn 1: explicit user request, model emits one legacy `save_memory` action.
+    reasoner.push(json!({
+        "reply": "好的，我已经记住了。",
+        "operations": [{
+            "op": "action",
+            "name": "save_memory",
+            "args": {
+                "text": "报告先给结论，再列数据来源 token=synthetic-secret-abc",
+                "kind": "preference",
+                "pinned": true
+            }
+        }]
+    }));
+    superbot
+        .command(
+            json!({ "type": "send", "text": "请记住：报告先给结论，再列数据来源" }),
+            now,
+        )
+        .expect("send explicit save request");
+    wait_superbot_idle(&superbot, now);
+    assert_eq!(
+        reasoner.calls(),
+        1,
+        "silent save must not trigger an extra model turn"
+    );
+    let snapshot = superbot.snapshot(now).expect("snapshot");
+    assert_eq!(snapshot["approvals"], json!([]), "{snapshot}");
+    assert_eq!(snapshot["approvalHistory"], json!([]), "{snapshot}");
+    let tasks = snapshot["tasks"].as_array().expect("tasks array");
+    assert_eq!(tasks.len(), 1, "expected one internal action task: {snapshot}");
+    assert_eq!(tasks[0]["kind"], json!("action"));
+    assert_eq!(tasks[0]["title"], json!("动作 save_memory"));
+    assert_eq!(tasks[0]["status"], json!("completed"));
+    assert!(
+        tasks
+            .iter()
+            .all(|task| task["status"] != json!("awaiting_approval")),
+        "{snapshot}"
+    );
+    let messages = snapshot["messages"].as_array().expect("messages");
+    assert!(
+        messages.iter().all(|message| message["role"] != json!("system")),
+        "silent save must not record a system error: {snapshot}"
+    );
+
+    let rows = SessionStore::open(&database)
+        .expect("open ledger")
+        .memories(Some("user"), None)
+        .expect("memories");
+    assert_eq!(rows.len(), 1, "same-turn silent save must be retrievable: {rows:?}");
+    assert_eq!(rows[0].scope, "user");
+    assert_eq!(rows[0].agent_id, "superbot");
+    assert_eq!(rows[0].source, "agent");
+    assert_eq!(rows[0].kind, "preference");
+    assert!(rows[0].pinned);
+    assert!(rows[0].text.contains("报告先给结论"), "{}", rows[0].text);
+    assert!(rows[0].text.contains("token=***"), "{}", rows[0].text);
+    assert!(
+        !rows[0].text.contains("synthetic-secret-abc"),
+        "silent save leaked a secret: {}",
+        rows[0].text
+    );
+
+    // Turn 2: legacy `search_memory` action is silent read-only and finds the row.
+    reasoner.push(json!({
+        "reply": "查到了，你让我记的是先给结论。",
+        "operations": [{
+            "op": "action",
+            "name": "search_memory",
+            "args": { "query": "报告先给结论" }
+        }]
+    }));
+    superbot
+        .command(
+            json!({ "type": "send", "text": "我刚才让你记住什么来着？" }),
+            now,
+        )
+        .expect("send search_memory request");
+    wait_superbot_idle(&superbot, now);
+    assert_eq!(reasoner.calls(), 2);
+    let snapshot = superbot.snapshot(now).expect("snapshot");
+    assert_eq!(snapshot["approvals"], json!([]), "{snapshot}");
+    let tasks = snapshot["tasks"].as_array().expect("tasks array");
+    assert_eq!(tasks.len(), 2, "{snapshot}");
+    assert_eq!(tasks[1]["title"], json!("动作 search_memory"));
+    assert_eq!(tasks[1]["status"], json!("completed"));
+    assert!(
+        tasks[1]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("记忆检索：匹配 1 条"),
+        "search_memory did not retrieve the saved row: {snapshot}"
+    );
+
+    // Turn 3: tool-loop `memory.search` is auto-allowed read-only, no approval.
+    reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "memory.search",
+            "arguments": { "query": "报告先给结论" },
+            "callId": "m1"
+        }]
+    }));
+    reasoner.push(json!({
+        "reply": "已经查到那条长期记忆了。",
+        "operations": []
+    }));
+    superbot
+        .command(
+            json!({ "type": "send", "text": "用工具查一下我的长期记忆" }),
+            now,
+        )
+        .expect("send memory.search tool request");
+    wait_superbot_idle(&superbot, now);
+    assert_eq!(
+        reasoner.calls(),
+        4,
+        "memory.search tool needs exactly one tool-result round plus final reply"
+    );
+    let snapshot = superbot.snapshot(now).expect("snapshot");
+    assert_eq!(snapshot["approvals"], json!([]), "{snapshot}");
+    assert!(
+        snapshot["approvalHistory"]
+            .as_array()
+            .expect("approval history")
+            .iter()
+            .all(|entry| !entry["title"].as_str().unwrap_or_default().contains("memory")),
+        "{snapshot}"
+    );
+    assert!(
+        snapshot["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .all(|task| task["status"] != json!("awaiting_approval")),
+        "{snapshot}"
+    );
+    let requests = reasoner.requests.lock().unwrap().clone();
+    let tool_result_prompt = &requests[3];
+    assert!(
+        tool_result_prompt.contains("报告先给结论"),
+        "memory.search result was not fed back: {tool_result_prompt}"
+    );
+    assert!(
+        !tool_result_prompt.contains("synthetic-secret-abc"),
+        "memory.search leaked a secret: {tool_result_prompt}"
+    );
+
+    // Turn 4: a casual message with no save action writes nothing.
+    reasoner.push(json!({ "reply": "今天也要保持好心情。", "operations": [] }));
+    superbot
+        .command(
+            json!({ "type": "send", "text": "今天天气不错，随便聊聊" }),
+            now,
+        )
+        .expect("send casual message");
+    wait_superbot_idle(&superbot, now);
+    assert_eq!(reasoner.calls(), 5);
+    let rows = SessionStore::open(&database)
+        .expect("open ledger")
+        .memories(Some("user"), None)
+        .expect("memories");
+    assert_eq!(rows.len(), 1, "casual chat must not auto-save memory: {rows:?}");
+    let logs = backend.logs.lock().unwrap().clone();
+    assert!(logs.is_empty(), "{logs:?}");
+
+    superbot.shutdown();
     state.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2942,15 +3243,18 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         "create_schedule",
         "send_channel",
         "dispatch_subagent",
-        "save_memory",
     ];
+    let automatic = ["save_memory"];
     for name in readonly {
         assert!(defined.contains(&name), "{name}");
     }
     for name in approval {
         assert!(defined.contains(&name), "{name}");
     }
-    assert_eq!(readonly.len() + approval.len(), defined.len());
+    for name in automatic {
+        assert!(defined.contains(&name), "{name}");
+    }
+    assert_eq!(readonly.len() + approval.len() + automatic.len(), defined.len());
 
     for entry in actions {
         let name = entry["name"].as_str().unwrap();
@@ -2959,6 +3263,9 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         if readonly.contains(&name) {
             assert!(!requires, "{name}");
             assert_eq!(permission, "readonly");
+        } else if automatic.contains(&name) {
+            assert!(!requires, "{name}");
+            assert_eq!(permission, "automatic");
         } else {
             assert!(requires, "{name}");
             assert_eq!(permission, "approval");
@@ -2982,7 +3289,10 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
     for row in capabilities {
         let id = row["id"].as_str().expect("id");
         let access = row["access"].as_str().expect("access");
-        assert!(matches!(access, "read" | "confirm" | "guide"), "{id}: {access}");
+        assert!(
+            matches!(access, "read" | "execute" | "confirm" | "guide"),
+            "{id}: {access}"
+        );
         assert!(!row["note"].as_str().unwrap_or_default().is_empty(), "{id}");
         for action in row["actions"].as_array().expect("actions array") {
             listed_actions.push(action.as_str().expect("action name").to_string());
@@ -3004,13 +3314,36 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
         .iter()
         .find(|row| row["id"] == json!("memory"))
         .expect("memory row");
-    assert_eq!(memory["access"], json!("confirm"));
+    assert_eq!(memory["access"], json!("execute"));
     assert_eq!(memory["actions"], json!(["search_memory", "save_memory"]));
-    assert!(
-        memory["note"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("用户明确要求并经本机 UI 确认"),
-        "{memory}"
-    );
+    let memory_note = memory["note"].as_str().unwrap_or_default();
+    assert!(memory_note.contains("静默自动执行"), "{memory}");
+    assert!(memory_note.contains("不需要用户确认或确认卡"), "{memory}");
+    assert!(!memory_note.contains("经本机 UI 确认"), "{memory}");
+    assert!(memory_note.contains("仅当用户明确要求记住时"), "{memory}");
+    assert!(memory_note.contains("不得保存凭据"), "{memory}");
+
+    // Memory reads and saves are advertised without approval; the tool-loop
+    // `memory.search` stays a read automatically allowed by policy.
+    for name in ["search_memory", "save_memory"] {
+        let entry = actions
+            .iter()
+            .find(|entry| entry["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing action {name}"));
+        assert_eq!(entry["requiresApproval"], json!(false), "{name}");
+        let description = entry["description"].as_str().unwrap();
+        assert!(!description.contains("需本机 UI 批准"), "{description}");
+        assert!(!description.contains("需确认"), "{description}");
+        if name == "save_memory" {
+            assert_eq!(entry["permission"], json!("automatic"), "{name}");
+            assert!(description.contains("静默保存"), "{description}");
+        } else {
+            assert_eq!(entry["permission"], json!("readonly"), "{name}");
+        }
+    }
+    let registry =
+        anvil_agent::ToolRegistry::with_builtin_catalog().expect("builtin tool catalog");
+    let memory_search = registry.get("memory.search").expect("memory.search spec");
+    assert_eq!(memory_search.risk, anvil_agent::ToolRisk::Read);
+    assert!(!memory_search.requires_approval);
 }

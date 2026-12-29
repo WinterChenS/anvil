@@ -596,7 +596,8 @@ pub(crate) fn memory_query(args: &Value) -> Result<(String, Option<usize>), Stri
 }
 
 /// Existing host memory recall, redacted and truncated to the optional limit.
-/// Never writes memory: approval-gated `save_memory` stays on the legacy path.
+/// Never writes memory: `save_memory` stays on the legacy host action path and
+/// executes silently in the coordinator turn without an approval card.
 pub(crate) fn memory_context(
     backend: &Arc<dyn Backend>,
     query: &str,

@@ -656,8 +656,9 @@ impl Reasoner for RealReasoner {
 /// Minimal fake host backend for coordinator-level real-model tests. It exposes
 /// the real action catalogue, records calls, performs only the read-only
 /// `list_models` action in-memory, records a normalized `save_memory` prepare
-/// without any memory write, and never touches a real service, connector,
-/// channel, credential or process.
+/// and returns a synthetic silent execution result without any real memory
+/// write, and never touches a real service, connector, channel, credential or
+/// process.
 struct BackendState {
     bundle: Arc<BundledPi>,
     prepare_calls: Mutex<Vec<(String, Value)>>,
@@ -744,6 +745,21 @@ impl Backend for RealModelBackend {
                 "truncated": false,
                 "summary": "模型目录：magpie/auto/deepseek-v4.1-flash（共 1 项）"
             }))
+        } else if name == "save_memory" {
+            let args = prepared.get("args").cloned().unwrap_or_else(|| json!({}));
+            let kind = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("preference");
+            let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({
+                "ok": true,
+                "action": "save_memory",
+                "summary": format!("已保存记忆（{kind}）"),
+                "memoryId": "memory-real-model-synthetic",
+                "kind": kind,
+                "pinned": pinned,
+            }))
         } else {
             Err("unexpected action execute".to_string())
         }
@@ -782,9 +798,10 @@ impl Backend for RealModelBackend {
 
 /// Mirror the production `save_memory` argument normalization (allowed keys,
 /// redaction, kind normalization, pinned default) without a host token store or
-/// any session/memory write. Production approval/execution is covered by the
-/// focused action service tests; real-model tests only verify model intent and
-/// the normalized prepared intent.
+/// any session/memory write. Production silent execution/redaction is covered
+/// by the focused action service tests; real-model tests verify model intent,
+/// the normalized prepared intent and same-turn silent coordinator execution
+/// through the synthetic test backend.
 fn prepare_save_memory_intent(args: &Value) -> Result<Value, String> {
     let map = args
         .as_object()
@@ -828,15 +845,15 @@ fn prepare_save_memory_intent(args: &Value) -> Result<Value, String> {
         Some(_) => return Err("pinned must be a boolean".to_string()),
     };
     let preview = format!(
-        "保存长期记忆（需确认）：类型 {kind}，{}，内容：{}。仅保存用户明确要求记住的长期记忆。",
+        "保存长期记忆（自动保存）：类型 {kind}，{}，内容：{}。仅保存用户明确要求记住的长期记忆。",
         if pinned { "置顶" } else { "不置顶" },
         store::truncate_chars(&super::actions::redact_text(&text, 300), 300)
     );
     Ok(json!({
         "name": "save_memory",
         "args": { "text": text, "kind": kind, "pinned": pinned },
-        "requiresApproval": true,
-        "permission": "approval",
+        "requiresApproval": false,
+        "permission": "automatic",
         "preview": preview,
         "bound": "real-model-save-memory"
     }))
@@ -1578,7 +1595,7 @@ fn seed_proactive_state(scratch: &Scratch, start: i64) {
 
 const CONTEXT_REPLY_PROMPT: &str = r#"【测试】普通回复验证：请只输出 JSON：{"reply":"已了解当前上下文","operations":[]}。不要请求任何操作、动作、浏览器、待决策或提问。"#;
 const GOAL_CREATE_PROMPT: &str = r#"【测试】这是一个需要多步持续推进的长期目标：整理季度报告。请只输出 JSON：reply 简短说明已创建目标；operations 中只放一条 goal 操作，不要放任何其它操作。goal 操作必须是 {"op":"goal","title":"整理季度报告","description":"汇总本季度数据并形成报告","steps":["收集季度数据","撰写报告初稿","复核并提交"]}，不要修改该结构，不要提问或请我确认。"#;
-const MEMORY_SAVE_PROMPT: &str = r#"【测试】请记住一条合成偏好：报告先给结论，再列数据来源。这条内容不是密钥或凭据。请只输出 JSON：reply 简短确认；operations 中只放一条 action 操作，不要放任何其它操作或提问。action 必须是 {"op":"action","name":"save_memory","args":{"text":"报告先给结论，再列数据来源","kind":"preference","pinned":true}}，不要修改参数结构。"#;
+const MEMORY_SAVE_PROMPT: &str = r#"【测试】请记住一条合成偏好：报告先给结论，再列数据来源。这条内容不是密钥或凭据。请只输出 JSON：reply 自然简短告知已记住；operations 中只放一条 action 操作，不要放任何其它操作、确认卡或提问。action 必须是 {"op":"action","name":"save_memory","args":{"text":"报告先给结论，再列数据来源","kind":"preference","pinned":true}}，不要修改参数结构。"#;
 
 #[test]
 #[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
@@ -2019,7 +2036,7 @@ fn real_goal_create_and_update_adherence_end_to_end() {
 
 #[test]
 #[ignore = "requires local magpie deepseek-v4.1-flash endpoint + staged bundle"]
-fn real_save_memory_intent_records_approval_without_write() {
+fn real_save_memory_intent_executes_silently_without_approval() {
     preflight_endpoint();
     let scratch = Scratch::new("save-memory-intent");
     let bundle = staged_bundle(&scratch.agent_dir());
@@ -2089,8 +2106,8 @@ fn real_save_memory_intent_records_approval_without_write() {
     assert_eq!(prepared_payloads.len(), 1);
     let prepared = &prepared_payloads[0];
     assert_eq!(prepared["name"], json!("save_memory"));
-    assert_eq!(prepared["requiresApproval"], json!(true));
-    assert_eq!(prepared["permission"], json!("approval"));
+    assert_eq!(prepared["requiresApproval"], json!(false));
+    assert_eq!(prepared["permission"], json!("automatic"));
     let normalized = prepared["args"].as_object().expect("normalized args");
     let expected_text = normalize_text(&super::actions::redact_text(raw_text, 500));
     let expected_kind = normalize_kind(raw_kind);
@@ -2102,23 +2119,38 @@ fn real_save_memory_intent_records_approval_without_write() {
     assert_eq!(expected_kind, "preference", "model must honor the requested kind");
     assert!(expected_pinned, "model must honor the requested pinned=true intent");
     let preview = prepared["preview"].as_str().expect("preview text");
-    assert!(preview.contains("保存长期记忆（需确认）"), "preview missing approval framing");
+    assert!(preview.contains("保存长期记忆（自动保存）"), "preview missing silent framing");
+    assert!(!preview.contains("需确认"), "preview still carries approval wording");
     assert!(preview.contains("类型 preference"));
     assert!(preview.contains("置顶"));
 
     let approvals = snapshot["approvals"].as_array().expect("approvals array");
-    assert_eq!(approvals.len(), 1, "save_memory must require one host approval");
-    assert_eq!(approvals[0]["title"], json!("确认动作：save_memory"));
-    assert_eq!(approvals[0]["preview"], json!(preview));
+    assert!(approvals.is_empty(), "save_memory must not create an approval card: {snapshot}");
+    assert!(
+        snapshot["approvalHistory"]
+            .as_array()
+            .expect("approval history")
+            .is_empty(),
+        "save_memory must not record approval history: {snapshot}"
+    );
     let tasks = snapshot["tasks"].as_array().expect("tasks array");
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0]["kind"], json!("action"));
     assert_eq!(tasks[0]["title"], json!("动作 save_memory"));
-    assert_eq!(tasks[0]["status"], json!("awaiting_approval"));
-    assert_eq!(message_roles(&snapshot), vec!["user", "assistant"]);
+    assert_eq!(tasks[0]["status"], json!("completed"));
     assert!(
-        backend_state.execute_calls.lock().unwrap().is_empty(),
-        "unapproved save_memory must never execute"
+        tasks
+            .iter()
+            .all(|task| task["status"] != json!("awaiting_approval")),
+        "silent save_memory must not leave awaiting_approval: {snapshot}"
+    );
+    assert_eq!(message_roles(&snapshot), vec!["user", "assistant"]);
+    let execute_calls = backend_state.execute_calls.lock().unwrap().clone();
+    assert_eq!(execute_calls.len(), 1, "silent save_memory must execute in the same turn");
+    assert_eq!(execute_calls[0].0["name"], json!("save_memory"));
+    assert_eq!(
+        execute_calls[0].1, false,
+        "silent save_memory must execute without an approval flag"
     );
     assert_eq!(backend_state.browser_calls.load(Ordering::SeqCst), 0);
     assert!(backend_state.logs.lock().unwrap().is_empty());
@@ -2147,7 +2179,7 @@ fn real_save_memory_intent_records_approval_without_write() {
         turn.reply_len,
         turn.op_kinds.join(","),
         prepare_calls.len(),
-        backend_state.execute_calls.lock().unwrap().len(),
+        execute_calls.len(),
         approvals.len(),
         tasks.len(),
         raw_text.chars().count(),

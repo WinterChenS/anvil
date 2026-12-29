@@ -97,6 +97,9 @@ fn action_catalogue_is_honest_about_permissions_and_has_no_privileged_surface() 
         let requires = entry["requiresApproval"].as_bool().expect("requiresApproval");
         match permission {
             "readonly" => assert!(!requires, "readonly action {name} must not require approval"),
+            "automatic" => {
+                assert!(!requires, "automatic action {name} must execute silently without approval")
+            }
             "approval" => assert!(requires, "approval action {name} must require approval"),
             other => panic!("unexpected permission level {other} for {name}"),
         }
@@ -118,6 +121,37 @@ fn action_catalogue_is_honest_about_permissions_and_has_no_privileged_surface() 
             .unwrap_or_else(|| panic!("missing action {name}"));
         assert_eq!(entry["requiresApproval"], json!(true), "{name}");
     }
+
+    // Memory reads and explicit saves are silent: no approval card or card copy.
+    for name in ["search_memory", "save_memory"] {
+        let entry = list
+            .iter()
+            .find(|entry| entry["name"] == json!(name))
+            .unwrap_or_else(|| panic!("missing action {name}"));
+        assert_eq!(entry["requiresApproval"], json!(false), "{name}");
+        let description = entry["description"].as_str().unwrap_or_default();
+        assert!(!description.contains("需本机 UI 批准"), "{name}: {description}");
+        assert!(!description.contains("需确认"), "{name}: {description}");
+    }
+    let save_memory = list
+        .iter()
+        .find(|entry| entry["name"] == json!("save_memory"))
+        .expect("save_memory action");
+    assert_eq!(save_memory["permission"], json!("automatic"));
+    let memory_capability = catalog["capabilities"]
+        .as_array()
+        .expect("capabilities")
+        .iter()
+        .find(|row| row["id"] == json!("memory"))
+        .expect("memory capability");
+    assert_eq!(memory_capability["access"], json!("execute"));
+    assert!(
+        memory_capability["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("静默自动执行"),
+        "{memory_capability}"
+    );
 
     // Browser work is routed to the dedicated agent and listed as user-guided,
     // not exposed as a main-Bot action.

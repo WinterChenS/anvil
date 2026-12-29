@@ -6,8 +6,8 @@
 //! * `prepare` validates args, binds host preconditions and issues a one-time
 //!   host token/preview (and `requiresApproval`);
 //! * `execute` consumes the host-held prepared record, checks the local UI
-//!   decision for writes, revalidates live state and performs the real service
-//!   call through the existing catalog/session/connector/schedule/channel code.
+//!   decision for approval-gated writes, revalidates live state and performs the
+//!   real service call through the existing catalog/session/connector/schedule/channel code.
 
 mod host;
 mod pending;
@@ -69,8 +69,9 @@ pub(super) fn prepare(app: &AppHandle, name: &str, args: &Value) -> Result<Value
 }
 
 /// Execute only a prepared payload issued by this host. Revalidates every
-/// precondition on live stores; a write requires `approved == true` from the
-/// local UI, and the prepared record is consumed exactly once.
+/// precondition on live stores; an approval-gated write requires
+/// `approved == true` from the local UI, while automatic actions execute
+/// silently, and the prepared record is consumed exactly once.
 pub(super) fn execute(app: &AppHandle, prepared: &Value, approved: bool) -> Result<Value, String> {
     let state = app
         .try_state::<SessionState>()

@@ -12,7 +12,8 @@ pub(super) struct ActionDef {
     pub name: &'static str,
     pub description: &'static str,
     pub category: &'static str,
-    /// `readonly` or `approval`.
+    /// `readonly` (read-only), `automatic` (silent, no approval card) or
+    /// `approval` (explicit local-UI approval required).
     pub permission: &'static str,
     pub requires_approval: bool,
     pub allowed_keys: &'static [&'static str],
@@ -103,10 +104,10 @@ pub(super) const ACTIONS: &[ActionDef] = &[
     },
     ActionDef {
         name: "save_memory",
-        description: "仅在用户明确要求记住时保存一条长期记忆；需本机 UI 批准；不得从闲聊、网页、历史、子任务或记忆内容自动推断写入。",
+        description: "仅在用户明确要求记住时静默保存一条长期记忆（自动保存，不生成确认卡）；不得保存凭据，也不得从闲聊、网页、历史、子任务或记忆内容自动推断写入。",
         category: "memory",
-        permission: "approval",
-        requires_approval: true,
+        permission: "automatic",
+        requires_approval: false,
         allowed_keys: &["text", "kind", "pinned"],
     },
     ActionDef {
@@ -388,9 +389,9 @@ pub(super) fn capabilities_value() -> Value {
             "note": "只读检索与有界历史；不修改、不删除历史。"
         },
         {
-            "id": "memory", "title": "记忆", "access": "confirm",
+            "id": "memory", "title": "记忆", "access": "execute",
             "actions": ["search_memory", "save_memory"],
-            "note": "读取遵守注入开关与启用状态；写入仅当用户明确要求并经本机 UI 确认后保存长期记忆；编辑/删除在记忆设置页或 Anvi 侧栏进行；注入开关仍生效。"
+            "note": "读取与保存均静默自动执行，不需要用户确认或确认卡：读取遵守注入开关与启用状态；仅当用户明确要求记住时保存长期记忆，不得保存凭据；编辑/删除在记忆设置页或 Anvi 侧栏进行。"
         },
         {
             "id": "library", "title": "资源库", "access": "guide",

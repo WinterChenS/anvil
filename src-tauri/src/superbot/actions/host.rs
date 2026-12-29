@@ -3,7 +3,7 @@
 //! Every action is prepared first: arguments are validated strictly, host
 //! preconditions are captured from the live stores, and a one-time token is
 //! recorded. `execute` consumes that token, checks the user's approval decision
-//! for writes, and revalidates every bound precondition immediately before
+//! for approval-gated writes, and revalidates every bound precondition immediately before
 //! touching a service. The model never receives a generic invoke, a path, a
 //! shell or an approval flag it can set.
 
@@ -743,7 +743,7 @@ fn prepare_save_memory(map: &Map<String, Value>) -> Result<Draft, String> {
     let text_chars = text.chars().count() as i64;
     let preview_text = truncate(&text, 300);
     let preview = format!(
-        "保存长期记忆（需确认）：类型 {kind}，{}，内容：{preview_text}。仅保存用户明确要求记住的长期记忆。",
+        "保存长期记忆（自动保存）：类型 {kind}，{}，内容：{preview_text}。仅保存用户明确要求记住的长期记忆。",
         if pinned { "置顶" } else { "不置顶" }
     );
     let args = json!({ "text": text, "kind": kind, "pinned": pinned });
@@ -1726,7 +1726,7 @@ fn execute_save_memory(
         || preconditions.get("textDigest").and_then(Value::as_str) != Some(digest.as_str())
         || preconditions.get("textChars").and_then(Value::as_i64) != Some(chars)
     {
-        return Err("prepared memory binding is inconsistent; confirm again".to_string());
+        return Err("prepared memory binding is inconsistent; prepare again".to_string());
     }
     let at = anvil_session::clock::now_rfc3339();
     let saved = session.with_writer(|service| {
