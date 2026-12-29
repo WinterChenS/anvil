@@ -132,12 +132,12 @@ const COLLAB_STAGE = 6
 /** Maximum collaboration cards rendered inline in the chat timeline. */
 export const MAX_TIMELINE_COLLAB_EVENTS = 50
 
-// Chat messages are already bubbles in the timeline; only collaboration kinds
-// become generic cards. Unknown kinds stay out of the timeline (the audit tab
-// still lists every persisted event).
+// Chat messages are already bubbles in the timeline; only meaningful
+// collaboration kinds become inline cards. High-frequency progress mirrors
+// (`browser_observation`) and unknown kinds stay out of the chat timeline (the
+// audit tab still lists every persisted event).
 const TIMELINE_COLLAB_KINDS = new Set([
   'browser_page_report',
-  'browser_observation',
   'browser_question',
   'browser_auth_required',
   'browser_approval_needed',

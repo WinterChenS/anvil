@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use anvil_agent::events::EventKind;
 use anvil_browser_session::protocol::{bound_text, redact_and_bound};
 use anvil_browser_session::{
     ActivationStarted, ActivationStatus, ActivationSummary, AuthDecisionKind, BrowserAct,
@@ -774,6 +775,29 @@ fn session_error(action: &str, error: SessionError) -> String {
     )
 }
 
+/// Workspace events that should wake a waiting supervisor: operator page
+/// reports/questions/auth/terminal events, supervisor actions and approvals.
+/// Progress mirroring (`browser_observation`), the main agent's own
+/// tool/plan/workspace events and delivery audits are drained (cursor moves
+/// past them) but never return early from `operator_wait`.
+fn is_meaningful_workspace_event(event: &anvil_agent::events::AgentEvent) -> bool {
+    match event.kind {
+        EventKind::BrowserPageReport
+        | EventKind::BrowserQuestion
+        | EventKind::BrowserAuthRequired
+        | EventKind::BrowserApprovalNeeded
+        | EventKind::BrowserDone
+        | EventKind::BrowserBlocked
+        | EventKind::BrowserFailed
+        | EventKind::ApprovalRequested
+        | EventKind::ApprovalDecided => true,
+        EventKind::TaskStatus | EventKind::Audit => {
+            event.payload.get("source").and_then(Value::as_str) == Some("supervisor_action")
+        }
+        _ => false,
+    }
+}
+
 impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBackend
     for AnviRuntimeBrowserToolBackend<R, L>
 {
@@ -1001,10 +1025,17 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
 
     fn operator_wait(&self, args: &Value) -> Result<Value, String> {
         let session = self.session_from_args(args)?;
-        let after = args.get("afterSeq").and_then(Value::as_u64).unwrap_or(0);
+        // Local cursor advances across drained events (including progress-only
+        // batches) so repeated waits never re-read the same flood.
+        let mut after = args.get("afterSeq").and_then(Value::as_u64).unwrap_or(0);
         let requested = args.get("timeoutMs").and_then(Value::as_u64).unwrap_or(0);
         let timeout_ms = requested.min(MAX_OPERATOR_WAIT_MS);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut progress_count = 0usize;
+        let mut progress_latest: Option<Value> = None;
+        let mut meaningful_events: Vec<Value> = Vec::new();
+        let mut meaningful_workspace: Vec<Value> = Vec::new();
+        let mut workspace_cursor = 0u64;
         loop {
             let batch = self
                 .runtime
@@ -1014,47 +1045,61 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
                 .runtime
                 .activation_status(&session)
                 .map_err(|error| session_error("读取激活状态", error))?;
-            let (workspace_events, workspace_cursor) =
+            let (workspace_events, next_workspace_cursor) =
                 self.drain_workspace_events(&session, MAX_WAIT_WORKSPACE_EVENTS)
                     .map_err(|error| session_error("读取工作区事件", error))?;
+            workspace_cursor = next_workspace_cursor;
+            for envelope in &batch.events {
+                if matches!(envelope.payload, OperatorEvent::Progress { .. }) {
+                    progress_count = progress_count.saturating_add(1);
+                    progress_latest = Some(super::mirror_payload_for_event(envelope));
+                } else if meaningful_events.len() < MAX_WAIT_EVENTS {
+                    meaningful_events.push(super::mirror_payload_for_event(envelope));
+                }
+            }
+            for event in &workspace_events {
+                if is_meaningful_workspace_event(event)
+                    && meaningful_workspace.len() < MAX_WAIT_WORKSPACE_EVENTS
+                {
+                    meaningful_workspace.push(json!({
+                        "seq": event.seq,
+                        "at": event.at,
+                        "kind": event.kind.as_str(),
+                        "agent": event.agent.as_str(),
+                        "untrusted": event.untrusted,
+                        "payload": event.payload,
+                    }));
+                }
+            }
+            if batch.next_cursor > after {
+                after = batch.next_cursor;
+            }
             let terminal = activation
                 .as_ref()
                 .is_none_or(|summary| summary.status.is_terminal());
             let now = Instant::now();
-            if !batch.events.is_empty()
-                || !workspace_events.is_empty()
-                || terminal
-                || timeout_ms == 0
-                || now >= deadline
-            {
-                return Ok(json!({
+            let has_meaningful =
+                !meaningful_events.is_empty() || !meaningful_workspace.is_empty();
+            if has_meaningful || terminal || timeout_ms == 0 || now >= deadline {
+                let mut result = json!({
                     "ok": true,
                     "sessionId": session.as_str(),
-                    "cursor": batch.next_cursor,
-                    "events": batch
-                        .events
-                        .iter()
-                        .take(MAX_WAIT_EVENTS)
-                        .map(super::mirror_payload_for_event)
-                        .collect::<Vec<_>>(),
+                    "cursor": after,
+                    "events": meaningful_events,
                     "workspaceCursor": workspace_cursor,
-                    "workspaceEvents": workspace_events
-                        .iter()
-                        .take(MAX_WAIT_WORKSPACE_EVENTS)
-                        .map(|event| json!({
-                            "seq": event.seq,
-                            "at": event.at,
-                            "kind": event.kind.as_str(),
-                            "agent": event.agent.as_str(),
-                            "untrusted": event.untrusted,
-                            "payload": event.payload,
-                        }))
-                        .collect::<Vec<_>>(),
+                    "workspaceEvents": meaningful_workspace,
                     "activationId": activation.as_ref().map(|summary| summary.id.as_str()),
                     "activationStatus": activation
                         .as_ref()
                         .map(|summary| super::activation_status_label(summary.status)),
-                }));
+                });
+                if progress_count > 0 {
+                    result["progress"] = json!({
+                        "count": progress_count,
+                        "latest": progress_latest,
+                    });
+                }
+                return Ok(result);
             }
             let remaining = deadline.saturating_duration_since(now);
             let sleep = remaining.min(Duration::from_millis(OPERATOR_WAIT_POLL_MS));
@@ -1085,5 +1130,40 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
         value["stopped"] = json!(true);
         value["reason"] = json!(reason.map(|text| bound_text(&text, 300)));
         Ok(value)
+    }
+
+    fn stop_active_operators(&self) -> usize {
+        let handles: Vec<(String, OperatorHandle)> = {
+            let mut map = self
+                .operators
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.drain().collect()
+        };
+        let mut stopped = 0usize;
+        for (session_id, handle) in handles {
+            let _ = handle.sender.send(json!({ "type": "stop" }));
+            let session = BrowserSessionId::from(session_id.as_str());
+            if !session.is_valid() {
+                continue;
+            }
+            let active = self
+                .runtime
+                .activation_status(&session)
+                .ok()
+                .flatten()
+                .is_some_and(|summary| !summary.status.is_terminal());
+            if !active {
+                continue;
+            }
+            if self
+                .runtime
+                .stop_operator(&session, Some("主 Agent 回合已结束，操作员已停止并保留页面"))
+                .is_ok()
+            {
+                stopped = stopped.saturating_add(1);
+            }
+        }
+        stopped
     }
 }

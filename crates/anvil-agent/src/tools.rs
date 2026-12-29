@@ -852,6 +852,10 @@ fn string_prop(max_length: usize) -> Value {
     json!({ "type": "string", "maxLength": max_length })
 }
 
+fn optional_string_prop(max_length: usize) -> Value {
+    json!({ "type": ["string", "null"], "maxLength": max_length })
+}
+
 fn integer_prop(minimum: i64, maximum: i64) -> Value {
     json!({ "type": "integer", "minimum": minimum, "maximum": maximum })
 }
@@ -899,15 +903,19 @@ fn spec(name: &str, description: &str, schema: Value, risk: ToolRisk, scope: &st
 #[must_use]
 pub fn builtin_specs() -> Vec<ToolSpec> {
     let empty = object_schema(json!({}), &[]);
+    // Model-friendly plan step shape: `id` may be omitted (the host assigns
+    // stable `sN` ids) and the title may be given as `title` or `text`. Status
+    // aliases are accepted here and normalized strictly by the host handler
+    // (unknown values still fail closed).
     let plan_step_schema = json!({
         "type": "object",
         "properties": {
-            "id": string_prop(128),
-            "title": string_prop(512),
-            "status": enum_prop(&["todo", "doing", "done", "blocked", "skipped"]),
-            "note": string_prop(2_048)
+            "id": optional_string_prop(128),
+            "title": optional_string_prop(512),
+            "text": optional_string_prop(512),
+            "status": optional_string_prop(40),
+            "note": optional_string_prop(2_048)
         },
-        "required": ["id", "title"],
         "additionalProperties": false
     });
     vec![
@@ -950,10 +958,10 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
             "Replace the persistent plan goal, status and steps.",
             object_schema(
                 json!({
-                    "goal": string_prop(4_096),
-                    "status": enum_prop(&["active", "done", "blocked", "paused"]),
+                    "goal": optional_string_prop(4_096),
+                    "status": optional_string_prop(40),
                     "steps": {
-                        "type": "array",
+                        "type": ["array", "null"],
                         "maxItems": 50,
                         "items": plan_step_schema
                     }
@@ -1547,6 +1555,49 @@ mod tests {
 
         let bad_call_id = ToolCall::new("bad\nid", "workspace.read", json!({ "path": "a" }));
         assert!(registry.validate_call(&bad_call_id).is_err());
+    }
+
+    #[test]
+    fn plan_update_schema_accepts_aliases_and_optional_fields() {
+        let registry = ToolRegistry::with_builtin_catalog().expect("catalog");
+        for arguments in [
+            json!({ "status": "complete" }),
+            json!({ "status": "in_progress" }),
+            json!({
+                "status": "completed",
+                "steps": [
+                    { "status": "completed", "text": "made a plan" },
+                    { "id": "s2", "title": "step two", "status": "in_progress" },
+                    { "title": "step three", "status": "pending", "note": "later" }
+                ]
+            }),
+            json!({ "steps": null }),
+            json!({ "goal": "g", "steps": [{ "id": "step-1", "title": "t", "status": "done" }] }),
+        ] {
+            let call = ToolCall::new("call-plan", "plan.update", arguments.clone());
+            registry
+                .validate_call(&call)
+                .unwrap_or_else(|error| panic!("{arguments} must pass schema: {error:?}"));
+        }
+
+        let too_many: Vec<Value> = (0..51)
+            .map(|index| json!({ "title": format!("step {index}") }))
+            .collect();
+        for arguments in [
+            json!({ "steps": [{ "title": "t", "unknown": true }] }),
+            json!({ "steps": [{ "title": "t", "status": 5 }] }),
+            json!({ "steps": [{ "title": "t", "id": 5 }] }),
+            json!({ "steps": "not-an-array" }),
+            json!({ "status": 5 }),
+            json!({ "goal": 5 }),
+            json!({ "steps": too_many }),
+        ] {
+            let call = ToolCall::new("call-bad-plan", "plan.update", arguments.clone());
+            assert!(
+                registry.validate_call(&call).is_err(),
+                "invalid plan.update schema shape must be rejected: {arguments}"
+            );
+        }
     }
 
     #[test]

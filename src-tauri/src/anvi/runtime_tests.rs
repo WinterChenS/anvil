@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anvil_browser_session::protocol::{
     ActionId, AuthDecisionKind, AuthRequiredReason, CredentialFieldMeta, MessageId, OperatorEvent,
@@ -1334,6 +1335,8 @@ struct FakeCollaborativeLauncher {
     controls: Mutex<Vec<serde_json::Value>>,
     emit_question: bool,
     emit_auth_required: bool,
+    flood_progress: usize,
+    delayed_page_report_ms: Option<u64>,
 }
 
 impl FakeCollaborativeLauncher {
@@ -1343,6 +1346,8 @@ impl FakeCollaborativeLauncher {
             controls: Mutex::new(Vec::new()),
             emit_question: true,
             emit_auth_required: false,
+            flood_progress: 0,
+            delayed_page_report_ms: None,
         })
     }
 
@@ -1352,6 +1357,33 @@ impl FakeCollaborativeLauncher {
             controls: Mutex::new(Vec::new()),
             emit_question: false,
             emit_auth_required: true,
+            flood_progress: 0,
+            delayed_page_report_ms: None,
+        })
+    }
+
+    fn with_progress_only(flood_progress: usize) -> Arc<Self> {
+        Arc::new(Self {
+            launches: Mutex::new(Vec::new()),
+            controls: Mutex::new(Vec::new()),
+            emit_question: false,
+            emit_auth_required: false,
+            flood_progress,
+            delayed_page_report_ms: None,
+        })
+    }
+
+    fn with_delayed_page_report(
+        flood_progress: usize,
+        delayed_page_report_ms: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            launches: Mutex::new(Vec::new()),
+            controls: Mutex::new(Vec::new()),
+            emit_question: false,
+            emit_auth_required: false,
+            flood_progress,
+            delayed_page_report_ms: Some(delayed_page_report_ms),
         })
     }
 
@@ -1389,6 +1421,24 @@ impl super::tool_backend::CollaborativeOperatorLauncher for FakeCollaborativeLau
             "detail": format!("fake operator started: {goal}"),
             "tabId": tab_id,
         }));
+        for index in 0..self.flood_progress {
+            progress(serde_json::json!({
+                "status": "running",
+                "detail": format!("fake progress step {index}"),
+                "tabId": tab_id,
+            }));
+        }
+        if let Some(delay_ms) = self.delayed_page_report_ms {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+            collaboration.emit_operator_event(OperatorEvent::PageReport {
+                url: "https://example.test/page".into(),
+                title: "Example page".into(),
+                text_summary: "example text after progress".into(),
+                refs_summary: Some("@1 button \"Go\"".into()),
+                auth: PageAuthState::None,
+                untrusted: true,
+            });
+        }
         if self.emit_question {
             collaboration.emit_operator_event(OperatorEvent::PageReport {
                 url: "https://example.test/page".into(),
@@ -1701,6 +1751,420 @@ fn tool_backend_operator_send_maps_auth_decision_and_missing_auth_is_visible() {
     }
     assert!(runtime.activation_status(&session()).unwrap().is_none());
     assert!(broker.credential_requests().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_dedupes_consecutive_identical_page_reports_and_progress_per_activation() {
+    let dir = scratch("dedupe-page-report");
+    let clock = TestClock::new(12_500);
+    let broker = FakeBrowserBroker::new("https://example.test/page");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let session = session();
+    runtime
+        .open(&session, "https://example.test/page")
+        .expect("open");
+    runtime.start_operator(&session, "inspect").expect("start");
+
+    let report = OperatorEvent::PageReport {
+        url: "https://example.test/page".into(),
+        title: "Example page".into(),
+        text_summary: "qa example text".into(),
+        refs_summary: Some("@1 button \"Go\"".into()),
+        auth: PageAuthState::None,
+        untrusted: true,
+    };
+    let first = runtime
+        .apply_operator_event(&session, report.clone())
+        .expect("first page report");
+    assert!(first.event.is_some(), "first page report must emit");
+    let duplicate = runtime
+        .apply_operator_event(&session, report.clone())
+        .expect("duplicate page report");
+    assert!(
+        duplicate.event.is_none(),
+        "identical consecutive page report must be deduped"
+    );
+    let report_events = runtime
+        .events_since(&session, 0, 50)
+        .expect("operator events")
+        .events
+        .iter()
+        .filter(|envelope| matches!(envelope.payload, OperatorEvent::PageReport { .. }))
+        .count();
+    assert_eq!(report_events, 1, "machine event log holds one page report");
+    let mirrored = runtime
+        .workspace_events_since(0, 200)
+        .expect("workspace events")
+        .iter()
+        .filter(|event| {
+            event.kind == anvil_agent::events::EventKind::BrowserPageReport
+        })
+        .count();
+    assert_eq!(mirrored, 1, "deduped page report is not mirrored twice");
+
+    // A content change emits again; changing back is a change relative to the
+    // last emitted report and emits too.
+    let mut changed = report.clone();
+    if let OperatorEvent::PageReport { text_summary, .. } = &mut changed {
+        *text_summary = "qa changed text".into();
+    }
+    let changed_outcome = runtime
+        .apply_operator_event(&session, changed.clone())
+        .expect("changed page report");
+    assert!(changed_outcome.event.is_some());
+    let changed_duplicate = runtime
+        .apply_operator_event(&session, changed)
+        .expect("duplicate changed report");
+    assert!(changed_duplicate.event.is_none());
+    let back = runtime
+        .apply_operator_event(&session, report.clone())
+        .expect("back to first text");
+    assert!(back.event.is_some(), "changed content emits again");
+    let mirrored_after = runtime
+        .workspace_events_since(0, 200)
+        .expect("workspace events")
+        .iter()
+        .filter(|event| {
+            event.kind == anvil_agent::events::EventKind::BrowserPageReport
+        })
+        .count();
+    assert_eq!(mirrored_after, 3, "only real page changes are mirrored");
+
+    // Identical progress updates are deduped structurally too.
+    let progress = OperatorEvent::Progress {
+        detail: "browser snapshot ok".into(),
+        step: None,
+        url: Some("https://example.test/page".into()),
+        title: Some("Example page".into()),
+        task_id: None,
+    };
+    let before_progress = runtime
+        .latest_workspace_event_seq();
+    let progress_first = runtime
+        .apply_operator_event(&session, progress.clone())
+        .expect("progress first");
+    assert!(progress_first.event.is_some());
+    let progress_duplicate = runtime
+        .apply_operator_event(&session, progress.clone())
+        .expect("progress duplicate");
+    assert!(
+        progress_duplicate.event.is_none(),
+        "identical consecutive progress must be deduped"
+    );
+    let mut changed_progress = progress;
+    if let OperatorEvent::Progress { detail, .. } = &mut changed_progress {
+        *detail = "browser click ok".into();
+    }
+    let progress_changed = runtime
+        .apply_operator_event(&session, changed_progress)
+        .expect("progress changed");
+    assert!(progress_changed.event.is_some());
+    let progress_mirrors = runtime
+        .workspace_events_since(before_progress, 50)
+        .expect("workspace events")
+        .iter()
+        .filter(|event| {
+            event.kind == anvil_agent::events::EventKind::BrowserObservation
+        })
+        .count();
+    assert_eq!(progress_mirrors, 2, "only distinct progress updates mirror");
+
+    // A new activation starts with a clean dedupe state: the same page report
+    // is emitted again on the follow-up activation reusing the same tab.
+    runtime
+        .apply_operator_event(
+            &session,
+            OperatorEvent::Done {
+                summary: "first activation done".into(),
+            },
+        )
+        .expect("done");
+    let continued = runtime
+        .continue_operator(&session, Some("inspect again".into()))
+        .expect("continue");
+    assert!(continued.reused_tab);
+    let new_activation = runtime
+        .apply_operator_event(&session, report)
+        .expect("page report in new activation");
+    assert!(
+        new_activation.event.is_some(),
+        "first page report of a new activation must emit"
+    );
+    assert_eq!(broker.fresh_tabs(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_backend_operator_wait_skips_progress_only_floods_and_advances_cursor() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("wait-progress-only");
+    let clock = TestClock::new(13_000);
+    let broker = FakeBrowserBroker::new("https://example.test/page");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let launcher = FakeCollaborativeLauncher::with_progress_only(12);
+    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let started = backend
+        .operator_start(&serde_json::json!({
+            "goal": "inspect page",
+            "url": "https://example.test/page"
+        }))
+        .expect("operator start");
+    let started_cursor = started["cursor"].as_u64().unwrap_or(0);
+
+    // Wait until the initial + flood progress updates have been ingested.
+    let session_id = session();
+    let mut progress_count = 0usize;
+    for _ in 0..80 {
+        progress_count = runtime
+            .events_since(&session_id, 0, 128)
+            .expect("events")
+            .events
+            .iter()
+            .filter(|envelope| matches!(envelope.payload, OperatorEvent::Progress { .. }))
+            .count();
+        if progress_count >= 13 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(progress_count >= 13, "flood progress ingested: {progress_count}");
+
+    let wait_started = Instant::now();
+    let wait = backend
+        .operator_wait(&serde_json::json!({
+            "afterSeq": started_cursor,
+            "timeoutMs": 300
+        }))
+        .expect("operator wait");
+    let waited = wait_started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(220),
+        "progress-only events must not return early: {waited:?}"
+    );
+    assert_eq!(wait["ok"], serde_json::json!(true));
+    assert!(
+        wait["events"].as_array().unwrap().is_empty(),
+        "progress is summarized, not returned as meaningful events: {wait}"
+    );
+    assert!(
+        wait["workspaceEvents"].as_array().unwrap().is_empty(),
+        "progress observations must not wake the supervisor: {wait}"
+    );
+    assert_eq!(wait["activationStatus"], serde_json::json!("running"));
+    let progress = &wait["progress"];
+    assert!(progress["count"].as_u64().unwrap_or(0) >= 13, "{wait}");
+    assert_eq!(
+        progress["latest"]["kind"],
+        serde_json::json!("progress"),
+        "{wait}"
+    );
+    let cursor = wait["cursor"].as_u64().expect("cursor");
+    assert!(cursor > started_cursor, "{started_cursor} -> {cursor}");
+
+    // The returned cursor already advanced past the progress flood: a repeat
+    // wait with timeout 0 sees no duplicate events and no replayed progress.
+    let again = backend
+        .operator_wait(&serde_json::json!({ "afterSeq": cursor, "timeoutMs": 0 }))
+        .expect("wait after cursor");
+    assert!(again["events"].as_array().unwrap().is_empty(), "{again}");
+    assert!(
+        again["workspaceEvents"].as_array().unwrap().is_empty(),
+        "{again}"
+    );
+    assert!(
+        again.get("progress").is_none(),
+        "old progress must not be re-read after cursor: {again}"
+    );
+    assert_eq!(again["cursor"].as_u64(), Some(cursor));
+
+    let stopped = backend
+        .operator_stop(&serde_json::json!({ "reason": "done" }))
+        .expect("stop");
+    assert_eq!(stopped["stopped"], serde_json::json!(true));
+    assert_eq!(broker.fresh_tabs(), 1, "persistent page stays open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_backend_operator_wait_returns_on_meaningful_event_after_skipping_progress() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("wait-meaningful");
+    let clock = TestClock::new(14_000);
+    let broker = FakeBrowserBroker::new("https://example.test/page");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let launcher = FakeCollaborativeLauncher::with_delayed_page_report(10, 400);
+    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let started = backend
+        .operator_start(&serde_json::json!({
+            "goal": "inspect page",
+            "url": "https://example.test/page"
+        }))
+        .expect("operator start");
+    let started_cursor = started["cursor"].as_u64().unwrap_or(0);
+    // Ensure the progress flood has arrived before the meaningful delayed
+    // page report so the wait must skip progress instead of returning on it.
+    let session_id = session();
+    for _ in 0..80 {
+        let count = runtime
+            .events_since(&session_id, 0, 128)
+            .expect("events")
+            .events
+            .iter()
+            .filter(|envelope| matches!(envelope.payload, OperatorEvent::Progress { .. }))
+            .count();
+        if count >= 11 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let wait_started = Instant::now();
+    let wait = backend
+        .operator_wait(&serde_json::json!({
+            "afterSeq": started_cursor,
+            "timeoutMs": 2_000
+        }))
+        .expect("operator wait");
+    let waited = wait_started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(150),
+        "wait returned on progress instead of waiting for the page report: {waited:?}"
+    );
+    assert!(
+        waited < Duration::from_millis(1_800),
+        "meaningful page report must wake the wait before the timeout: {waited:?}"
+    );
+    let kinds: Vec<&str> = wait["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, vec!["page_report"], "{wait}");
+    assert!(
+        wait["progress"]["count"].as_u64().unwrap_or(0) >= 11,
+        "bounded progress summary accompanies meaningful events: {wait}"
+    );
+    let workspace_kinds: Vec<&str> = wait["workspaceEvents"]
+        .as_array()
+        .expect("workspace events")
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert!(
+        workspace_kinds.contains(&"browser_page_report"),
+        "{wait}"
+    );
+    assert!(
+        !workspace_kinds.contains(&"browser_observation"),
+        "progress mirrors must not be returned as meaningful workspace events: {wait}"
+    );
+    backend
+        .operator_stop(&serde_json::json!({ "reason": "done" }))
+        .expect("stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_backend_stop_active_operators_keeps_page_and_allows_same_tab_restart() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("stop-active-operators");
+    let clock = TestClock::new(15_000);
+    let broker = FakeBrowserBroker::new("https://example.test/page");
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let launcher = FakeCollaborativeLauncher::with_progress_only(4);
+    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let started = backend
+        .operator_start(&serde_json::json!({
+            "goal": "inspect page",
+            "url": "https://example.test/page"
+        }))
+        .expect("operator start");
+    assert_eq!(started["tabId"], serde_json::json!("t1"));
+    let session_id = session();
+    for _ in 0..80 {
+        if runtime
+            .events_since(&session_id, 0, 128)
+            .expect("events")
+            .events
+            .iter()
+            .any(|envelope| matches!(envelope.payload, OperatorEvent::Progress { .. }))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Early turn cleanup stops the active operator once and keeps the page.
+    assert_eq!(backend.stop_active_operators(), 1);
+    let mut saw_stop_control = false;
+    for _ in 0..80 {
+        if launcher
+            .controls()
+            .iter()
+            .any(|value| value["type"] == serde_json::json!("stop"))
+        {
+            saw_stop_control = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_stop_control, "operator control received stop");
+    for _ in 0..80 {
+        if runtime.activation_status(&session_id).unwrap().is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(runtime.activation_status(&session_id).unwrap().is_none());
+    let record = runtime.session_record(&session_id).expect("record kept");
+    assert_eq!(
+        record.tab.as_ref().map(|tab| tab.tab_id.as_str()),
+        Some("t1"),
+        "stop cleanup never closes the persistent page"
+    );
+    assert_eq!(broker.fresh_tabs(), 1, "no replacement tab is opened");
+    // Give the operator thread a bounded moment to exit, then prove no
+    // further operator events or progress mirrors are produced.
+    std::thread::sleep(Duration::from_millis(150));
+    let event_cursor = runtime
+        .events_since(&session_id, 0, 128)
+        .expect("events")
+        .next_cursor;
+    let workspace_cursor = runtime.latest_workspace_event_seq();
+    std::thread::sleep(Duration::from_millis(180));
+    let later_events = runtime
+        .events_since(&session_id, event_cursor, 128)
+        .expect("events")
+        .events;
+    let later_workspace = runtime
+        .workspace_events_since(workspace_cursor, 50)
+        .expect("workspace events");
+    assert!(
+        later_events.is_empty(),
+        "stopped operator must not keep emitting events: {later_events:?}"
+    );
+    assert!(
+        later_workspace.is_empty(),
+        "stopped operator must not keep mirroring events: {later_workspace:?}"
+    );
+
+    // The same persistent tab is reusable by a later turn on the session.
+    let restarted = backend
+        .operator_start(&serde_json::json!({
+            "goal": "inspect page again",
+            "url": "https://example.test/page"
+        }))
+        .expect("restart operator on same session");
+    assert_eq!(restarted["tabId"], serde_json::json!("t1"));
+    assert_eq!(restarted["reusedTab"], serde_json::json!(true));
+    assert_eq!(broker.fresh_tabs(), 1, "same tab reused after cleanup");
+    backend
+        .operator_stop(&serde_json::json!({ "reason": "done" }))
+        .expect("final stop");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

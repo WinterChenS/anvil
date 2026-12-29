@@ -37,6 +37,13 @@ pub(crate) trait BrowserToolBackend: Send + Sync {
     fn operator_wait(&self, args: &Value) -> Result<Value, String>;
     /// `browser.operator.stop`: stop the active operator run; page stays open.
     fn operator_stop(&self, args: &Value) -> Result<Value, String>;
+    /// Stop operator activations started through this backend when the main
+    /// tool loop ends early (loop cap, user stop, disable/shutdown or model
+    /// error). Implementations keep their persistent browser pages open so a
+    /// later turn can reuse the same tab. Returns the number of stopped runs.
+    fn stop_active_operators(&self) -> usize {
+        0
+    }
 }
 
 /// Fail-closed default until ARCH-03 registers a real browser adapter.

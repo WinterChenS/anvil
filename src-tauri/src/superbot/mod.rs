@@ -2709,6 +2709,7 @@ impl Superbot {
         }
 
         prompt.push_str("\n【工作区与计划】\n");
+        prompt.push_str(agent_loop::PLAN_UPDATE_PROMPT_GUIDE);
         prompt.push_str(&agent_loop::prompt_workspace_section(self));
 
         prompt.push_str("\n【Anvi 工具】\n");

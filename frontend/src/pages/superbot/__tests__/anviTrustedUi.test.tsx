@@ -444,6 +444,42 @@ describe('collaboration timeline cards', () => {
     expect(document.body.textContent ?? '').not.toContain('duplicate user text')
   })
 
+  it('filters high-frequency browser_observation progress cards from the chat timeline but keeps them in audit', async () => {
+    const events = collaborationEvents()
+    events.push({
+      seq: 5,
+      kind: 'browser_observation',
+      agent: 'browser-operator',
+      at: NOW + 4000,
+      taskId: 'task-1',
+      sessionId: 'default',
+      summary: 'browser snapshot ok',
+      payload: {
+        kind: 'progress',
+        payload: {
+          detail: 'browser snapshot ok',
+          url: 'https://example.test/page',
+          title: 'Example page',
+        },
+      },
+      untrusted: false,
+      redacted: true,
+    })
+    installHost({ anvi: anviSnapshot({ events, latestEventSeq: 5 }) })
+    renderAt()
+    await screen.findByTestId('superbot-messages')
+    await waitFor(() => expect(screen.getByTestId('superbot-collab-event-1')).toBeInTheDocument())
+    // The meaningful page report stays inline; the progress mirror is filtered.
+    expect(screen.getByTestId('superbot-collab-event-1')).toHaveTextContent('页面观察')
+    expect(screen.queryByTestId('superbot-collab-event-5')).toBeNull()
+    expect(document.body.textContent ?? '').not.toContain('browser snapshot ok')
+    // The audit tab still lists the persisted progress event.
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-events')
+    expect(screen.getByTestId('superbot-anvi-event-5')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-anvi-event-5')).toHaveTextContent('页面变化')
+  })
+
   it('stays unchanged when an older host has no Anvi snapshot bridge', async () => {
     installHost({ anvi: null })
     const { container } = renderAt()

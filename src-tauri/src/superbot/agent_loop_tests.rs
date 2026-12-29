@@ -181,17 +181,29 @@ impl Reasoner for ScriptedReasoner {
 
 struct FakeBrowser {
     calls: Mutex<Vec<(String, Value)>>,
+    stop_calls: AtomicUsize,
+    wait_replies: Mutex<VecDeque<Value>>,
 }
 
 impl FakeBrowser {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
+            stop_calls: AtomicUsize::new(0),
+            wait_replies: Mutex::new(VecDeque::new()),
         })
     }
 
     fn calls(&self) -> Vec<(String, Value)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn stop_calls(&self) -> usize {
+        self.stop_calls.load(Ordering::SeqCst)
+    }
+
+    fn script_wait(&self, reply: Value) {
+        self.wait_replies.lock().unwrap().push_back(reply);
     }
 
     fn record(&self, name: &str, args: &Value) {
@@ -255,6 +267,9 @@ impl BrowserToolBackend for FakeBrowser {
 
     fn operator_wait(&self, args: &Value) -> Result<Value, String> {
         self.record("browser.operator.wait", args);
+        if let Some(scripted) = self.wait_replies.lock().unwrap().pop_front() {
+            return Ok(scripted);
+        }
         Ok(json!({
             "summary": "operator 上报页面",
             "status": "waiting_supervisor",
@@ -269,6 +284,11 @@ impl BrowserToolBackend for FakeBrowser {
             "summary": "operator 已停止，页面保留",
             "status": "stopped"
         }))
+    }
+
+    fn stop_active_operators(&self) -> usize {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        1
     }
 }
 
@@ -947,6 +967,420 @@ fn workspace_tool_arguments_and_content_never_leak_into_events_or_audit() {
 }
 
 #[test]
+fn plan_update_accepts_model_aliases_and_optional_step_fields() {
+    let root = scratch("plan-aliases");
+    let data_dir = root.join("data");
+    let mut workspace = WorkspaceStore::open(&data_dir, WORKSPACE_ID).expect("workspace");
+    let result = super::work_tools::plan_update(
+        &mut workspace,
+        &json!({
+            "goal": "完成桌面 E2E 收尾",
+            "status": "complete",
+            "steps": [
+                { "id": "s1", "title": "背景：确认页面状态", "status": "completed" },
+                { "text": "观察并点击加载更多", "status": "in_progress" },
+                { "title": "写 notes.md", "status": "pending", "note": "收尾" },
+                { "id": "keep-4", "text": "跳过项", "status": "cancelled" }
+            ]
+        }),
+        2_000,
+    )
+    .expect("model aliases accepted");
+    assert!(result.summary.contains("计划已更新"), "{}", result.summary);
+    let plan = workspace.load_plan().expect("plan");
+    assert_eq!(plan.goal, "完成桌面 E2E 收尾");
+    assert_eq!(plan.status.as_str(), "done");
+    let steps: Vec<(&str, &str, &str)> = plan
+        .steps
+        .iter()
+        .map(|step| (step.id.as_str(), step.title.as_str(), step.status.as_str()))
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            ("s1", "背景：确认页面状态", "done"),
+            ("s2", "观察并点击加载更多", "doing"),
+            ("s3", "写 notes.md", "todo"),
+            ("keep-4", "跳过项", "skipped"),
+        ]
+    );
+    assert_eq!(plan.steps[2].note, "收尾");
+    let output = result.output.expect("plan output");
+    assert!(output.contains("\"status\":\"done\""), "{output}");
+    assert!(output.contains("\"status\":\"doing\""), "{output}");
+    assert!(!output.contains("completed"), "{output}");
+    let events = workspace.events_since(0, 20).expect("events");
+    let plan_event = events
+        .iter()
+        .find(|event| event.kind == anvil_agent::events::EventKind::PlanUpdated)
+        .expect("plan event");
+    assert_eq!(plan_event.payload["status"], json!("done"));
+    assert_eq!(plan_event.payload["stepCount"], json!(4));
+
+    // Top-level `complete` alias; omitted fields keep their values; null steps
+    // keeps existing steps.
+    let second = super::work_tools::plan_update(&mut workspace, &json!({ "status": "complete" }), 2_500)
+        .expect("status only");
+    assert!(second.summary.contains("done"), "{}", second.summary);
+    assert_eq!(workspace.load_plan().unwrap().steps.len(), 4);
+    super::work_tools::plan_update(
+        &mut workspace,
+        &json!({ "status": "paused", "steps": null }),
+        2_600,
+    )
+    .expect("null steps");
+    let paused = workspace.load_plan().unwrap();
+    assert_eq!(paused.status.as_str(), "paused");
+    assert_eq!(paused.steps.len(), 4);
+
+    // Existing canonical input stays compatible.
+    super::work_tools::plan_update(
+        &mut workspace,
+        &json!({
+            "status": "active",
+            "steps": [
+                { "id": "step-1", "title": "规范化输入", "status": "doing", "note": "ok" }
+            ]
+        }),
+        2_700,
+    )
+    .expect("canonical input");
+    let canonical = workspace.load_plan().unwrap();
+    assert_eq!(canonical.status.as_str(), "active");
+    assert_eq!(canonical.steps[0].id, "step-1");
+    assert_eq!(canonical.steps[0].status.as_str(), "doing");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn plan_update_rejects_invalid_shapes_and_unknown_statuses_fail_closed() {
+    let root = scratch("plan-invalid");
+    let data_dir = root.join("data");
+    let mut workspace = WorkspaceStore::open(&data_dir, WORKSPACE_ID).expect("workspace");
+    let too_many: Vec<Value> = (0..51)
+        .map(|index| json!({ "title": format!("step {index}") }))
+        .collect();
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({}), "至少需要"),
+        (json!({ "status": "mystery" }), "计划状态无效"),
+        (json!({ "steps": [] }), "不能为空"),
+        (json!({ "steps": [{ "status": "done" }] }), "缺少非空标题"),
+        (json!({ "steps": [{ "title": "   " }] }), "缺少非空标题"),
+        (json!({ "steps": [{ "text": "x", "status": "weird_status" }] }), "步骤状态无效"),
+        (json!({ "steps": "nope" }), "必须是数组"),
+        (json!({ "steps": ["nope"] }), "必须是对象"),
+        (json!({ "steps": [{ "id": 5, "title": "x" }] }), "id 必须是字符串"),
+        (json!({ "steps": [{ "id": "bad id", "title": "x" }] }), "只能包含"),
+        (json!({ "steps": [{ "title": 5 }] }), "title 必须是字符串"),
+        (json!({ "steps": [{ "title": "x", "text": 5 }] }), "text 必须是字符串"),
+        (json!({ "steps": [{ "title": "x", "status": 5 }] }), "status 必须是字符串"),
+        (json!({ "steps": [{ "title": "x", "note": 5 }] }), "note 必须是字符串"),
+        (
+            json!({ "steps": [{ "id": "s1", "title": "a" }, { "id": "s1", "title": "b" }] }),
+            "id 重复",
+        ),
+        (json!({ "steps": too_many }), "超过上限"),
+    ];
+    for (arguments, needle) in cases {
+        let error = super::work_tools::plan_update(&mut workspace, &arguments, 3_000)
+            .expect_err("invalid plan.update must fail closed");
+        assert!(error.contains(needle), "{arguments}: {error}");
+    }
+    let untouched = workspace.load_plan().expect("plan");
+    assert_eq!(untouched.steps.len(), 0, "rejected updates never mutate the plan");
+    // A valid single step with no id still succeeds after the failures above.
+    let created = super::work_tools::plan_update(
+        &mut workspace,
+        &json!({ "steps": [{ "text": "唯一有效步骤" }] }),
+        3_100,
+    )
+    .expect("valid step");
+    assert!(created.summary.contains("计划已更新"), "{}", created.summary);
+    let plan = workspace.load_plan().expect("plan");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.steps[0].id, "s1");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn plan_update_real_model_shape_completes_tool_loop_with_canonical_plan() {
+    let harness = make("plan-model-loop");
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            {
+                "name": "plan.update",
+                "arguments": {
+                    "status": "complete",
+                    "steps": [
+                        { "status": "completed", "text": "打开并登录站点" },
+                        { "id": "s2", "title": "点击加载更多并读取日志", "status": "in_progress" }
+                    ]
+                },
+                "callId": "plan-1"
+            },
+            {
+                "name": "workspace.write",
+                "arguments": { "path": "notes.md", "content": "ILOG-7422" },
+                "callId": "write-1"
+            }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已完成第二条消息并记录 ILOG-7422。",
+        "operations": []
+    }));
+    harness.send("继续点击加载更多");
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "one tool round then final reply");
+    assert!(requests[1].prompt.contains("计划已更新"), "{}", requests[1].prompt);
+    let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
+    let plan = workspace.load_plan().expect("plan");
+    assert_eq!(plan.status.as_str(), "done");
+    let steps: Vec<(&str, &str)> = plan
+        .steps
+        .iter()
+        .map(|step| (step.id.as_str(), step.status.as_str()))
+        .collect();
+    assert_eq!(steps, vec![("s1", "done"), ("s2", "doing")]);
+    assert_eq!(
+        workspace.read_file("notes.md").expect("notes"),
+        "ILOG-7422"
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已完成第二条消息并记录 ILOG-7422。")
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn long_turn_with_progress_only_waits_plan_alias_and_workspace_completes_within_cap() {
+    let harness = make("long-turn");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    // 17 waits only report a bounded progress summary (the backend skips
+    // progress-only floods), then a page_report/auth event, then terminal.
+    for index in 1..=17 {
+        fake.script_wait(json!({
+            "ok": true,
+            "sessionId": "default",
+            "cursor": index,
+            "events": [],
+            "workspaceEvents": [],
+            "progress": { "count": 3, "latest": { "kind": "progress", "payload": { "detail": "browser snapshot ok" } } },
+            "activationStatus": "running"
+        }));
+    }
+    fake.script_wait(json!({
+        "ok": true,
+        "sessionId": "default",
+        "cursor": 18,
+        "events": [
+            { "kind": "page_report", "payload": { "url": "https://example.test/page", "textSummary": "logs page ILOG-7422" } },
+            { "kind": "auth_required", "payload": { "requestId": "auth-1", "reason": "credentials_missing" } }
+        ],
+        "workspaceEvents": [
+            { "seq": 42, "kind": "browser_auth_required", "payload": { "source": "supervisor_action", "action": "ask_user_for_credentials" } }
+        ],
+        "progress": { "count": 1, "latest": { "kind": "progress" } },
+        "activationStatus": "waiting_user"
+    }));
+    fake.script_wait(json!({
+        "ok": true,
+        "sessionId": "default",
+        "cursor": 19,
+        "events": [
+            { "kind": "done", "payload": { "summary": "loaded ILOG-7422" } }
+        ],
+        "workspaceEvents": [
+            { "seq": 43, "kind": "browser_done", "payload": { "summary": "loaded ILOG-7422" } }
+        ],
+        "activationStatus": "done"
+    }));
+
+    // Turn: plan alias update + workspace.write + operator start + 17
+    // progress-only waits + auth/page_report wait + terminal wait + final
+    // reply = 23 model calls, within the raised 24 model-call cap.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "plan.update",
+            "arguments": {
+                "status": "completed",
+                "steps": [
+                    { "status": "completed", "text": "打开并登录" },
+                    { "status": "in_progress", "title": "点击加载更多" }
+                ]
+            }
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "workspace.write",
+            "arguments": { "path": "notes.md", "content": "ILOG-7422" }
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.operator.start", "arguments": { "goal": "load more" } }]
+    }));
+    for index in 0..17 {
+        harness.reasoner.push(json!({
+            "reply": "",
+            "tool_calls": [{
+                "name": "browser.operator.wait",
+                "arguments": { "afterSeq": index, "timeoutMs": 1000 },
+                "callId": format!("wait-{index}")
+            }]
+        }));
+    }
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "browser.operator.wait",
+            "arguments": { "afterSeq": 17, "timeoutMs": 1000 },
+            "callId": "wait-auth"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "browser.operator.wait",
+            "arguments": { "afterSeq": 18, "timeoutMs": 1000 },
+            "callId": "wait-done"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "页面已显示 ILOG-7422，计划与 notes.md 已更新。",
+        "operations": []
+    }));
+
+    harness.send("继续点击加载更多并读取日志");
+    let requests = harness.requests();
+    assert_eq!(
+        requests.len(),
+        23,
+        "one model call per tool round plus final reply stays under cap"
+    );
+    let final_prompt = &requests[requests.len() - 1].prompt;
+    assert!(final_prompt.contains("计划已更新"), "{final_prompt}");
+    assert!(final_prompt.contains("已写入工作区文件 notes.md"), "{final_prompt}");
+    assert!(final_prompt.contains("ILOG-7422"), "{final_prompt}");
+    assert!(final_prompt.contains("auth_required"), "{final_prompt}");
+    let snapshot = harness.snapshot();
+    assert!(
+        role_texts(&snapshot, "system").is_empty(),
+        "turn must not hit a limit: {snapshot}"
+    );
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("页面已显示 ILOG-7422，计划与 notes.md 已更新。")
+    );
+    let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
+    let plan = workspace.load_plan().expect("plan");
+    assert_eq!(plan.status.as_str(), "done");
+    assert_eq!(plan.steps[0].id, "s1");
+    assert_eq!(plan.steps[0].status.as_str(), "done");
+    assert_eq!(plan.steps[1].id, "s2");
+    assert_eq!(plan.steps[1].status.as_str(), "doing");
+    assert_eq!(workspace.read_file("notes.md").expect("notes"), "ILOG-7422");
+    assert_eq!(fake.calls().len(), 20, "one start + 19 waits");
+    harness.cleanup();
+}
+
+#[test]
+fn early_turn_termination_stops_background_operators() {
+    // Loop cap: the discarded turn stops the active operator once.
+    let capped = make("cap-operator-cleanup");
+    let fake = FakeBrowser::new();
+    capped
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    for index in 0..(MAX_AGENT_ITERATIONS + 2) {
+        capped.reasoner.push(json!({
+            "reply": "",
+            "tool_calls": [{
+                "name": "browser.operator.wait",
+                "arguments": { "timeoutMs": 0 },
+                "callId": format!("wait-{index}")
+            }]
+        }));
+    }
+    capped.send("长任务等待");
+    assert_eq!(capped.requests().len(), MAX_AGENT_ITERATIONS);
+    assert_eq!(fake.stop_calls(), 1, "loop cap stops background operators once");
+    let snapshot = capped.snapshot();
+    assert!(
+        role_texts(&snapshot, "system")
+            .iter()
+            .any(|line| line.contains("工具循环达到上限")),
+        "{snapshot}"
+    );
+    capped.cleanup();
+
+    // User global stop: the in-flight model call ends the turn and stops the
+    // background operator once.
+    let stopped = make("user-stop-operator-cleanup");
+    let fake = FakeBrowser::new();
+    stopped
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let (entered, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    stopped.reasoner.push_blocked(
+        entered,
+        release_rx,
+        json!({
+            "reply": "",
+            "tool_calls": [{
+                "name": "browser.operator.wait",
+                "arguments": { "timeoutMs": 1000 }
+            }]
+        }),
+    );
+    stopped
+        .superbot
+        .command(json!({ "type": "send", "text": "停止测试" }), START)
+        .expect("send");
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("entered");
+    stopped
+        .superbot
+        .command(json!({ "type": "stop" }), START)
+        .expect("stop");
+    release_tx.send(()).expect("release");
+    wait_idle(&stopped.superbot, START);
+    assert_eq!(fake.stop_calls(), 1, "user stop stops background operators once");
+    stopped.cleanup();
+
+    // Normal async final reply leaves a still-running operator for the next
+    // turn's wait instead of stopping it.
+    let normal = make("normal-operator-kept");
+    let fake = FakeBrowser::new();
+    normal
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    normal.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "browser.operator.start",
+            "arguments": { "goal": "inspect page" }
+        }]
+    }));
+    normal.reasoner.push(json!({
+        "reply": "已启动并异步等待真实结果。",
+        "operations": []
+    }));
+    normal.send("启动");
+    assert_eq!(fake.stop_calls(), 0, "normal final reply keeps async operator");
+    normal.cleanup();
+}
+
+#[test]
 fn malformed_tool_calls_envelope_uses_single_retry_then_executes() {
     let harness = make("envelope-retry");
     harness.reasoner.push(json!({
@@ -979,7 +1413,7 @@ fn malformed_tool_calls_envelope_uses_single_retry_then_executes() {
 
 #[test]
 fn tool_loop_respects_iteration_and_total_tool_call_caps() {
-    // Iteration cap: 16 model calls per turn.
+    // Iteration cap: MAX_AGENT_ITERATIONS model calls per turn.
     let iterations = make("cap-iterations");
     for index in 0..(MAX_AGENT_ITERATIONS + 4) {
         iterations.reasoner.push(json!({
@@ -1011,9 +1445,11 @@ fn tool_loop_respects_iteration_and_total_tool_call_caps() {
     );
     iterations.cleanup();
 
-    // Total tool-call cap: 32 calls per turn even with 8 calls per response.
+    // Total tool-call cap: MAX_TOOL_CALLS_PER_TURN calls per turn even with 8
+    // calls per response.
     let budget = make("cap-tool-calls");
-    for index in 0..5 {
+    let batches = MAX_TOOL_CALLS_PER_TURN.div_ceil(8);
+    for index in 0..(batches + 1) {
         let calls: Vec<Value> = (0..8)
             .map(|call| {
                 json!({
@@ -1026,7 +1462,11 @@ fn tool_loop_respects_iteration_and_total_tool_call_caps() {
         budget.reasoner.push(json!({ "reply": "", "tool_calls": calls }));
     }
     budget.send("批量工具调用");
-    assert_eq!(budget.requests().len(), 5, "fifth response stops before execution");
+    assert_eq!(
+        budget.requests().len(),
+        batches + 1,
+        "the response after the tool-call cap stops before execution"
+    );
     let snapshot = budget.snapshot();
     assert!(
         role_texts(&snapshot, "system")

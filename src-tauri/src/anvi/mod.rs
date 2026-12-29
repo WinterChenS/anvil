@@ -58,6 +58,7 @@ pub use store::{MAX_WORKSPACE_SESSIONS, SESSIONS_FILE, WorkspaceBrowserSessionSt
 
 pub(crate) use operator_bridge::RuntimeCollaboration;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -67,8 +68,8 @@ use anvil_agent::policy::AuditEntry;
 use anvil_agent::workspace::WorkspaceStore;
 use anvil_browser_session::broker::BrokerStatus;
 use anvil_browser_session::protocol::{
-    ApprovalId, CredentialFieldMeta, HostCredentialNotice, OperatorEventEnvelope, RequestId,
-    SupervisorCommand, bound_text,
+    ApprovalId, CredentialFieldMeta, HostCredentialNotice, OperatorEventEnvelope, PageAuthState,
+    RequestId, SupervisorCommand, bound_text, sanitize_operator_event,
 };
 use anvil_browser_session::{
     ActivationStarted, ActivationStatus, BrowserBroker, BrowserObservation, BrowserSessionId,
@@ -208,6 +209,12 @@ struct RuntimeCore<B: BrowserBroker + Send + 'static> {
     app: Option<AppHandle>,
     credential_card_sink: Option<Arc<dyn CollaborativeCredentialCardSink>>,
     mirror_errors: u64,
+    /// Last emitted page-report fingerprint per session/activation (dedupes
+    /// repeated identical observations from operator tool steps).
+    last_page_report: HashMap<String, String>,
+    /// Last emitted progress fingerprint per session/activation (dedupes
+    /// repeated identical progress updates).
+    last_progress: HashMap<String, String>,
 }
 
 /// Anvi collaborative browser runtime owning the real
@@ -286,6 +293,8 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
                 app: config.app.clone(),
                 credential_card_sink: None,
                 mirror_errors: 0,
+                last_page_report: HashMap::new(),
+                last_progress: HashMap::new(),
             }),
             session_id: config.session_id.clone(),
         }))
@@ -515,14 +524,45 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
     }
 
     /// Applies one sanitized operator event to the session machine (operator
-    /// bridge / direct test path).
+    /// bridge / direct test path). Consecutive identical `page_report` or
+    /// `progress` updates within the same activation are structurally deduped
+    /// before they reach the machine/workspace event log; any content change
+    /// (or a new activation) is emitted again.
     pub fn apply_operator_event(
         &self,
         session: &BrowserSessionId,
         event: OperatorEvent,
     ) -> Result<MachineOutcome, SessionError> {
         let mut core = self.lock();
+        let activation_id = core
+            .machine
+            .activation_status(session)
+            .ok()
+            .flatten()
+            .map(|summary| summary.id.as_str().to_string());
+        let page_key = activation_id
+            .as_deref()
+            .and_then(|id| page_report_fingerprint(id, &event));
+        if let Some(key) = &page_key
+            && core.last_page_report.get(session.as_str()) == Some(key)
+        {
+            return Ok(empty_outcome());
+        }
+        let progress_key = activation_id
+            .as_deref()
+            .and_then(|id| progress_fingerprint(id, &event));
+        if let Some(key) = &progress_key
+            && core.last_progress.get(session.as_str()) == Some(key)
+        {
+            return Ok(empty_outcome());
+        }
         let outcome = core.machine.apply_operator_event(session, event)?;
+        if let Some(key) = page_key {
+            core.last_page_report.insert(session.as_str().to_string(), key);
+        }
+        if let Some(key) = progress_key {
+            core.last_progress.insert(session.as_str().to_string(), key);
+        }
         core.mirror_outcome(session, &outcome);
         core.emit_changed(session, "operator_event");
         Ok(outcome)
@@ -833,6 +873,74 @@ pub fn fill_outcome_from_machine_outcome(outcome: &MachineOutcome) -> FillOutcom
     FillOutcome::Unavailable {
         state: CredentialState::Available,
     }
+}
+
+fn empty_outcome() -> MachineOutcome {
+    MachineOutcome {
+        event: None,
+        deliveries: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
+/// Fingerprint of a sanitized page report under one activation, using the same
+/// bounded fields that `mirror_payload_for_event` publishes to the supervisor
+/// and UI. `None` for other event kinds.
+fn page_report_fingerprint(activation_id: &str, event: &OperatorEvent) -> Option<String> {
+    let mut sanitized = event.clone();
+    sanitize_operator_event(&mut sanitized);
+    let OperatorEvent::PageReport {
+        url,
+        title,
+        text_summary,
+        refs_summary,
+        auth,
+        ..
+    } = sanitized
+    else {
+        return None;
+    };
+    let parts = (
+        activation_id,
+        redacted_text(&url, 300),
+        redacted_text(&title, 120),
+        redacted_text(&text_summary, 600),
+        refs_summary.map(|text| redacted_text(&text, 300)),
+        serde_json::to_value(auth).unwrap_or(serde_json::Value::Null),
+    );
+    Some(format!(
+        "page:{}",
+        serde_json::to_string(&parts).unwrap_or_default()
+    ))
+}
+
+/// Fingerprint of a sanitized progress update under one activation. `None`
+/// for other event kinds.
+fn progress_fingerprint(activation_id: &str, event: &OperatorEvent) -> Option<String> {
+    let mut sanitized = event.clone();
+    sanitize_operator_event(&mut sanitized);
+    let OperatorEvent::Progress {
+        detail,
+        step,
+        url,
+        title,
+        task_id,
+    } = sanitized
+    else {
+        return None;
+    };
+    let parts = (
+        activation_id,
+        redacted_text(&detail, 300),
+        step.map(|text| redacted_text(&text, 120)),
+        url.map(|text| redacted_text(&text, 300)),
+        title.map(|text| redacted_text(&text, 120)),
+        task_id.map(|id| id.as_str().to_string()),
+    );
+    Some(format!(
+        "progress:{}",
+        serde_json::to_string(&parts).unwrap_or_default()
+    ))
 }
 
 fn event_kind_for_payload(payload: &OperatorEvent) -> EventKind {

@@ -172,6 +172,11 @@ fn wait_idle(superbot: &Superbot, now: i64) {
 #[test]
 fn system_prompt_requires_structured_actions_and_scoped_pending() {
     let prompt = pi::SYSTEM_PROMPT;
+    let cap_phrase = format!(
+        "每回合最多 {} 次模型调用、{} 次工具调用",
+        super::agent_loop::MAX_AGENT_ITERATIONS,
+        super::agent_loop::MAX_TOOL_CALLS_PER_TURN
+    );
     for expected in [
         "只输出一个 JSON 对象",
         "\"op\":\"action\"",
@@ -258,7 +263,7 @@ fn system_prompt_requires_structured_actions_and_scoped_pending() {
         "agent.wait 按 afterSeq 游标轮询",
         "agent.spawn 的 browser 角色会被拒绝",
         "schedule.* 只管理 Anvi 工作区定时触发",
-        "每回合最多 16 次模型调用、32 次工具调用",
+        cap_phrase.as_str(),
         "同一回合不要同时给 tool_calls 和 operations",
     ] {
         assert!(prompt.contains(expected), "missing prompt phrase: {expected}");
@@ -576,6 +581,20 @@ fn empty_state_prompt_stays_clear_and_small() {
         assert!(prompt.contains(tool), "missing tool catalog entry {tool}: {prompt}");
     }
     assert!(prompt.contains("browser.act"), "{prompt}");
+    assert!(
+        prompt.contains(super::agent_loop::PLAN_UPDATE_PROMPT_GUIDE),
+        "plan.update usage example must be in the prompt: {prompt}"
+    );
+    for needle in [
+        "plan.update 示例",
+        "completed/complete→done",
+        "in_progress/running→doing",
+        "pending→todo",
+        "cancelled→skipped",
+        "title/text 至少一个非空",
+    ] {
+        assert!(prompt.contains(needle), "plan guide missing {needle}: {prompt}");
+    }
     assert!(
         prompt.chars().count() < 4_000,
         "empty prompt should stay small: {}",

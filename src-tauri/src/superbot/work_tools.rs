@@ -9,10 +9,11 @@
 //! workspace file keyword search. Multi-agent and schedule tools live in
 //! [`super::agents`] and [`super::schedule_service`] respectively.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anvil_agent::events::EventKind;
-use anvil_agent::plan::{PlanStatus, PlanStep, StepStatus};
+use anvil_agent::plan::{MAX_PLAN_STEPS, PlanStatus, PlanStep, StepStatus};
 use anvil_agent::redact;
 use anvil_agent::workspace::WorkspaceStore;
 use anvil_agent::{AgentId, EventDraft};
@@ -188,27 +189,76 @@ pub(crate) fn plan_get(workspace: &WorkspaceStore, _args: &Value) -> Result<Hand
 }
 
 fn parse_plan_status(raw: &str) -> Result<PlanStatus, String> {
-    match raw.trim() {
-        "active" => Ok(PlanStatus::Active),
-        "done" => Ok(PlanStatus::Done),
-        "blocked" => Ok(PlanStatus::Blocked),
-        "paused" => Ok(PlanStatus::Paused),
-        other => Err(format!(
-            "计划状态无效：{other}；只允许 active/done/blocked/paused"
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "active" | "in_progress" | "in-progress" | "running" | "ongoing" | "started"
+        | "pending" | "planned" | "not_started" | "not-started" => Ok(PlanStatus::Active),
+        "done" | "complete" | "completed" | "finished" | "succeeded" | "success"
+        | "resolved" | "cancelled" | "canceled" | "stopped" | "aborted" => {
+            Ok(PlanStatus::Done)
+        }
+        "blocked" | "stuck" | "waiting" | "error" | "errored" | "failed" => {
+            Ok(PlanStatus::Blocked)
+        }
+        "paused" | "on_hold" | "on-hold" | "hold" | "suspended" => Ok(PlanStatus::Paused),
+        _ => Err(format!(
+            "计划状态无效：{}；只允许 active/done/blocked/paused（常见别名 completed/complete→done、in_progress/running→active）",
+            store::clean_text(&normalized, 40)
         )),
     }
 }
 
 fn parse_step_status(raw: &str) -> Result<StepStatus, String> {
-    match raw.trim() {
-        "todo" => Ok(StepStatus::Todo),
-        "doing" => Ok(StepStatus::Doing),
-        "done" => Ok(StepStatus::Done),
-        "blocked" => Ok(StepStatus::Blocked),
-        "skipped" => Ok(StepStatus::Skipped),
-        other => Err(format!(
-            "步骤状态无效：{other}；只允许 todo/doing/done/blocked/skipped"
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "todo" | "pending" | "not_started" | "not-started" | "to_do" | "to-do"
+        | "planned" | "queued" | "open" | "new" => Ok(StepStatus::Todo),
+        "doing" | "in_progress" | "in-progress" | "running" | "active" | "started"
+        | "current" | "working" => Ok(StepStatus::Doing),
+        "done" | "complete" | "completed" | "finished" | "succeeded" | "success"
+        | "resolved" | "ok" => Ok(StepStatus::Done),
+        "blocked" | "stuck" | "waiting" | "error" | "errored" | "failed" => {
+            Ok(StepStatus::Blocked)
+        }
+        "skipped" | "skip" | "cancelled" | "canceled" | "not_applicable"
+        | "not-applicable" | "n/a" | "na" | "dropped" => Ok(StepStatus::Skipped),
+        _ => Err(format!(
+            "步骤状态无效：{}；只允许 todo/doing/done/blocked/skipped（常见别名 completed/complete→done、in_progress/running→doing、pending→todo、cancelled→skipped）",
+            store::clean_text(&normalized, 40)
         )),
+    }
+}
+
+fn parse_step_id(raw: &str) -> Result<Option<String>, String> {
+    let id = store::clean_text(raw, 128);
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let valid = id.len() <= 128
+        && id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':'));
+    if !valid {
+        return Err("计划步骤的 id 只能包含 ASCII 字母、数字或 - _ . :（或省略由宿主生成）".into());
+    }
+    Ok(Some(id))
+}
+
+fn parse_step_title(entry: &serde_json::Map<String, Value>) -> Result<String, String> {
+    let title = match entry.get("title") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(store::clean_text(raw, 512)),
+        Some(_) => return Err("计划步骤的 title 必须是字符串".to_string()),
+    };
+    let text = match entry.get("text") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(store::clean_text(raw, 512)),
+        Some(_) => return Err("计划步骤的 text 必须是字符串".to_string()),
+    };
+    match (title.filter(|value| !value.is_empty()), text.filter(|value| !value.is_empty())) {
+        (Some(title), _) => Ok(title),
+        (None, Some(text)) => Ok(text),
+        (None, None) => Err("计划步骤缺少非空标题：title 或 text 至少提供一个".to_string()),
     }
 }
 
@@ -222,19 +272,37 @@ fn parse_steps(args: &Value, now_ms: u64) -> Result<Option<Vec<PlanStep>>, Strin
     let items = raw_steps
         .as_array()
         .ok_or_else(|| "plan.update 的 steps 必须是数组".to_string())?;
-    let mut steps = Vec::with_capacity(items.len());
+    if items.is_empty() {
+        return Err("plan.update 的 steps 不能为空数组；要保留现有步骤请省略 steps".to_string());
+    }
+    if items.len() > MAX_PLAN_STEPS {
+        return Err(format!("plan.update 的 steps 超过上限 {MAX_PLAN_STEPS}"));
+    }
+    // First pass validates every field and records explicit ids so generated
+    // `sN` ids never collide with a model-supplied id.
+    struct ParsedStep {
+        id: Option<String>,
+        title: String,
+        status: StepStatus,
+        note: String,
+    }
+    let mut explicit_ids: HashSet<String> = HashSet::new();
+    let mut parsed: Vec<ParsedStep> = Vec::with_capacity(items.len());
     for item in items {
         let entry = item
             .as_object()
             .ok_or_else(|| "plan.update 的步骤必须是对象".to_string())?;
-        let id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "计划步骤缺少字符串字段 id".to_string())?;
-        let title = entry
-            .get("title")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "计划步骤缺少字符串字段 title".to_string())?;
+        let id = match entry.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => parse_step_id(raw)?,
+            Some(_) => return Err("计划步骤的 id 必须是字符串".to_string()),
+        };
+        if let Some(id) = &id
+            && !explicit_ids.insert(id.clone())
+        {
+            return Err(format!("计划步骤 id 重复：{id}"));
+        }
+        let title = parse_step_title(entry)?;
         let status = match entry.get("status") {
             None | Some(Value::Null) => StepStatus::Todo,
             Some(Value::String(raw)) => parse_step_status(raw)?,
@@ -245,11 +313,33 @@ fn parse_steps(args: &Value, now_ms: u64) -> Result<Option<Vec<PlanStep>>, Strin
             Some(Value::String(raw)) => store::clean_text(raw, 2_048),
             Some(_) => return Err("计划步骤的 note 必须是字符串".to_string()),
         };
-        steps.push(PlanStep {
-            id: store::clean_text(id, 128),
-            title: store::clean_text(title, 512),
+        parsed.push(ParsedStep {
+            id,
+            title,
             status,
             note,
+        });
+    }
+    let mut next_auto = 1u64;
+    let mut steps = Vec::with_capacity(parsed.len());
+    for step in parsed {
+        let id = match step.id {
+            Some(id) => id,
+            None => loop {
+                let candidate = format!("s{next_auto}");
+                next_auto = next_auto.saturating_add(1);
+                if !explicit_ids.contains(&candidate)
+                    && !steps.iter().any(|existing: &PlanStep| existing.id == candidate)
+                {
+                    break candidate;
+                }
+            },
+        };
+        steps.push(PlanStep {
+            id,
+            title: step.title,
+            status: step.status,
+            note: step.note,
             updated_at: now_ms,
         });
     }

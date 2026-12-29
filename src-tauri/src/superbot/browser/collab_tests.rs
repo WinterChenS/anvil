@@ -549,6 +549,30 @@ fn collab_login_submit_cap_reports_credentials_rejected_structurally() {
 }
 
 #[test]
+fn collab_operator_step_cap_fails_closed_to_handoff_on_same_page() {
+    use super::operator::MAX_OPERATOR_STEPS;
+    let host = FakeHost::new(normal_observation());
+    let collab = CaptureCollab::default();
+    let mut core = core_with_collab(host.clone(), &collab);
+    for _ in 0..MAX_OPERATOR_STEPS {
+        let reply = snapshot(&mut core);
+        assert_eq!(reply["handoff"], json!(false), "{reply}");
+    }
+    let capped = snapshot(&mut core);
+    assert_eq!(capped["ok"], json!(true), "{capped}");
+    assert_eq!(capped["handoff"], json!(true), "{capped}");
+    let text = capped["text"].as_str().unwrap();
+    assert!(text.contains("HANDOFF REQUIRED"), "{text}");
+    assert!(text.contains("步骤上限"), "{text}");
+    assert!(host.executed().is_empty(), "no page action after the step cap");
+    assert!(host.cleanups().is_empty(), "page stays open after the step cap");
+    let again = snapshot(&mut core);
+    assert_eq!(again["handoff"], json!(true), "{again}");
+    assert!(again["text"].as_str().unwrap().contains("步骤上限"), "{again}");
+    assert_eq!(collab.event_count("blocked"), 0);
+}
+
+#[test]
 fn collab_event_helpers_are_value_free_and_stable() {
     let observation = login_observation();
     let request_id = next_auth_request_id(OWNED);

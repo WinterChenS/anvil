@@ -6,8 +6,8 @@
 //! executes the host handler (workspace/plan/task/memory/user question or the
 //! browser backend seam), appends bounded `tool_call`/`tool_result` events to
 //! the persistent workspace event log, and feeds the real results back into the
-//! next reasoner request. The loop is bounded per user turn (16 model calls /
-//! 32 tool calls), honors shutdown/disable/user stop between calls, and never
+//! next reasoner request. The loop is bounded per user turn (24 model calls /
+//! 48 tool calls), honors shutdown/disable/user stop between calls, and never
 //! fabricates results. Legacy `operations` without `tool_calls` keep their
 //! exact existing execution path.
 
@@ -38,9 +38,9 @@ use super::{Backend, ReasonRequest, Superbot};
 /// Default persistent workspace id for the Anvi main agent.
 pub(crate) const WORKSPACE_ID: &str = "workspace-default";
 /// Hard bound on model calls per user turn.
-pub(crate) const MAX_AGENT_ITERATIONS: usize = 16;
+pub(crate) const MAX_AGENT_ITERATIONS: usize = 24;
 /// Hard bound on tool calls per user turn.
-pub(crate) const MAX_TOOL_CALLS_PER_TURN: usize = 32;
+pub(crate) const MAX_TOOL_CALLS_PER_TURN: usize = 48;
 /// Prompt budget (below the Pi 48k truncation) so the newest tool results survive.
 pub(crate) const MAX_TOOL_PROMPT_CHARS: usize = 44_000;
 /// Bounded tool transcript section carried into the next model call.
@@ -257,6 +257,7 @@ pub(crate) fn run_turn(
                 format!("superbot: 模型推理失败：{error}"),
                 at,
             );
+            stop_background_operators(superbot);
             return;
         }
     };
@@ -265,6 +266,7 @@ pub(crate) fn run_turn(
         if !pi::plan_envelope_valid(&text) {
             if !retried_invalid {
                 if shutdown_or_disabled(superbot) {
+                    stop_background_operators(superbot);
                     return;
                 }
                 retried_invalid = true;
@@ -288,11 +290,13 @@ pub(crate) fn run_turn(
                             format!("superbot: 模型推理失败：{error}"),
                             at,
                         );
+                        stop_background_operators(superbot);
                         return;
                     }
                 }
             }
             superbot.apply_plan_text(&text, at);
+            stop_background_operators(superbot);
             return;
         }
         retried_invalid = false;
@@ -304,6 +308,7 @@ pub(crate) fn run_turn(
                     format!("superbot: 模型输出无效：{error}"),
                     at,
                 );
+                stop_background_operators(superbot);
                 return;
             }
         };
@@ -312,6 +317,7 @@ pub(crate) fn run_turn(
             return;
         }
         if shutdown_or_disabled(superbot) {
+            stop_background_operators(superbot);
             return;
         }
         if superbot.agent_cancel.load(Ordering::SeqCst) {
@@ -320,6 +326,7 @@ pub(crate) fn run_turn(
                 "superbot: 用户已停止本轮工具循环".to_string(),
                 at,
             );
+            stop_background_operators(superbot);
             return;
         }
         if total_calls >= MAX_TOOL_CALLS_PER_TURN {
@@ -328,6 +335,7 @@ pub(crate) fn run_turn(
                 format!("superbot: 工具调用超过上限 {MAX_TOOL_CALLS_PER_TURN}，已停止本轮工具循环"),
                 at,
             );
+            stop_background_operators(superbot);
             return;
         }
         if iteration > MAX_AGENT_ITERATIONS {
@@ -336,10 +344,12 @@ pub(crate) fn run_turn(
                 format!("superbot: 工具循环超过上限 {MAX_AGENT_ITERATIONS} 次模型调用，已停止本轮"),
                 at,
             );
+            stop_background_operators(superbot);
             return;
         }
         for requested in &tool_calls {
             if shutdown_or_disabled(superbot) {
+                stop_background_operators(superbot);
                 return;
             }
             if superbot.agent_cancel.load(Ordering::SeqCst) {
@@ -348,6 +358,7 @@ pub(crate) fn run_turn(
                     "superbot: 用户已停止本轮工具循环".to_string(),
                     at,
                 );
+                stop_background_operators(superbot);
                 return;
             }
             if total_calls >= MAX_TOOL_CALLS_PER_TURN {
@@ -356,6 +367,7 @@ pub(crate) fn run_turn(
                     format!("superbot: 工具调用超过上限 {MAX_TOOL_CALLS_PER_TURN}，已停止本轮工具循环"),
                     at,
                 );
+                stop_background_operators(superbot);
                 return;
             }
             total_calls += 1;
@@ -382,6 +394,7 @@ pub(crate) fn run_turn(
         // was waiting (for example on an approval card) ends the turn before
         // another model request or side effect.
         if shutdown_or_disabled(superbot) {
+            stop_background_operators(superbot);
             return;
         }
         if superbot.agent_cancel.load(Ordering::SeqCst) {
@@ -390,6 +403,7 @@ pub(crate) fn run_turn(
                 "superbot: 用户已停止本轮工具循环".to_string(),
                 at,
             );
+            stop_background_operators(superbot);
             return;
         }
         if iteration >= MAX_AGENT_ITERATIONS {
@@ -398,6 +412,7 @@ pub(crate) fn run_turn(
                 format!("superbot: 工具循环达到上限 {MAX_AGENT_ITERATIONS} 次模型调用，已停止本轮"),
                 at,
             );
+            stop_background_operators(superbot);
             return;
         }
         let next_prompt = compose_tool_prompt(&base_prompt, &entries);
@@ -413,9 +428,23 @@ pub(crate) fn run_turn(
                     format!("superbot: 模型推理失败：{error}"),
                     at,
                 );
+                stop_background_operators(superbot);
                 return;
             }
         };
+    }
+}
+
+/// Early turn termination (loop cap, user stop, disable/shutdown, model error)
+/// stops any operator activations started by the tool loop so a discarded turn
+/// cannot leave an unbounded background event stream. The persistent browser
+/// page stays open and a later turn can start/continue on the same tab.
+fn stop_background_operators(superbot: &Arc<Superbot>) {
+    let stopped = superbot.browser_tool_backend().stop_active_operators();
+    if stopped > 0 {
+        superbot.backend.log(&format!(
+            "superbot: tool loop ended early; stopped {stopped} active browser operator(s) (persistent page kept)"
+        ));
     }
 }
 
@@ -1228,6 +1257,10 @@ pub(crate) fn workspace_summary(superbot: &Superbot) -> Value {
         "latestEventSeq": workspace.latest_event_seq(),
     })
 }
+
+/// Fixed concise `plan.update` usage guide for the model prompt: canonical
+/// values, accepted common aliases, optional fields and one concrete example.
+pub(crate) const PLAN_UPDATE_PROMPT_GUIDE: &str = "plan.update 示例：{\"goal\":\"目标\",\"status\":\"active|done|blocked|paused\",\"steps\":[{\"id\":\"s1\",\"title\":\"步骤\",\"status\":\"todo|doing|done|blocked|skipped\"}]}。字段可省略（保持原值；steps 不能为空）；id 可省略（宿主生成 s1、s2…），title/text 至少一个非空；别名 completed/complete→done、in_progress/running→doing、pending→todo、cancelled→skipped 会规范化；拒绝未知状态或空标题。\n";
 
 /// Bounded workspace/plan summary section for the model prompt.
 pub(crate) fn prompt_workspace_section(superbot: &Superbot) -> String {

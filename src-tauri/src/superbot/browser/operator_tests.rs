@@ -2124,6 +2124,9 @@ fn generated_agent_extension_and_binding_are_isolated_private_and_exact() {
         "不要假设它是空白页",
         "先用 snapshot/text/url 观察当前页面",
         "重新规划",
+        "立即调用一次 structured_output",
+        "不要为了重复确认/刷新而反复调用 waitFor、snapshot、text 或重复点击",
+        "每步只做推进目标所需的最少动作",
     ] {
         assert!(body.contains(needle), "prompt body must mention {needle}: {body}");
     }

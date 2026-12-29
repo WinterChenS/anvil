@@ -104,6 +104,10 @@ pub(super) const SAVED_LOGIN_PREPARED_NOTICE: &str =
 /// Bounded host `fill` attempts per saved login field: one retry after a
 /// transient bridge/guard/page error (two attempts total; no secret logged).
 pub(super) const MAX_SAVED_LOGIN_FILL_ATTEMPTS: u32 = 2;
+/// Hard upper bound on browser tool steps for one operator run. Reaching it
+/// fails closed to a handoff on the same persistent page instead of letting a
+/// model loop indefinitely.
+pub(super) const MAX_OPERATOR_STEPS: u64 = 60;
 /// Legacy host handoff phrase when a password field needs a human login. It
 /// is replaced by [`SAVED_CREDENTIAL_LOGIN_INCOMPLETE_REASON`] whenever the
 /// exact-origin saved credential already exists.
@@ -1718,6 +1722,12 @@ impl<H: Host> OperatorCore<H> {
             // After a forced handoff nothing is executed: no page actions, no
             // observation, no host check — only the bounded handoff answer.
             return self.handoff_payload(&method, &reason);
+        }
+        if self.steps >= MAX_OPERATOR_STEPS {
+            let reason = format!(
+                "browser-operator 达到步骤上限 {MAX_OPERATOR_STEPS}，已停止当前任务并保留同一页面供 supervisor/用户接管"
+            );
+            return self.force_handoff(&method, &reason, None);
         }
         if let Some(reason) = self.host_block_reason() {
             return self.force_handoff(&method, &reason, None);
