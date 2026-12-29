@@ -19,7 +19,8 @@
 | 后端回归 | PASS | `meetings::` 170 passed / 0 failed / 8 ignored；`anvil` lib 714 passed / 0 failed / 24 ignored |
 | 前端回归 | PASS | `tsc -b` 0；vitest 143 files / 1356 tests passed；`vite build` 0 |
 | 全 workspace | PARTIAL | 1 个既有失败：`anvil-session` `extensions::tests::the_scanner_sees_every_layout_pi_loads`；已在 `main` 复现同样失败，非本次改动 |
-| agent-desktop 真桌面交互 | **BLOCKED** | 本机 TCC 未给 CLI Accessibility/Screen Recording 权限；`agent-desktop status` denied，`list-windows` 返回 `PERM_DENIED`。见 §5 |
+| 真桌面设置页可视验收 | PASS（截屏） | Screen Recording 已授权；`screencapture -l` 捕获隔离实例真实窗口截图 `docs/evidence/tinyasr-meetings-settings.png` |
+| agent-desktop 语义交互 | **BLOCKED** | `accessibility` 仍为 `denied`；`snapshot` 返回 `PERM_DENIED`，无法点击/输入。见 §5 |
 | Windows / Linux 真机 | **NOT_RUN** | 当前主机 macOS 15.4.1 / M4；核心 Rust 实现无平台专属分支，但未在 win/linux 编译或真机运行 |
 | 精度门禁 | 用户自测 | 按用户要求不设自动质量门槛；探针与真实模型结果见 §2 / §3 |
 
@@ -66,6 +67,7 @@
 
 1. **任务进度回调整数下溢**：`jobs.rs` 中 `last_progress = i32::MIN`，首次 `progress - last_progress` 在 debug 构建 panic，被 `catch_unwind` 记为共同失败；修复为先判 `last_progress == i32::MIN`，并用真实服务端到端测试覆盖。
 2. **下载进度提前到 100%**：`TinyAsrStore::bytes_on_disk` 曾把解压后的 runtime 大小计入压缩总字节；已改为已验证 runtime 按 compressed 字节计数，并更新单测。
+3. **共享资产导致所有语言包显示“继续下载”**：`bytes_on_disk` 曾把已安装共享资产计入每个未安装语言包，设置页因此把 37 个未安装包都当成部分下载并全部展开；已改为只有本包已有字节时才计入共享资产，加回归断言，并用真实窗口截图验证。
 
 ## 3. 真实模型验证
 
@@ -170,19 +172,28 @@ layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
 i18n-title: title=设置 · Anvil
 ```
 
-**agent-desktop 结果：BLOCKED（系统权限）**。按 `~/.anvil/skill/agent-desktop` 技能调用 CLI（npm 1.4.1，以及已有 1.0.2），两者 `status` 均返回：
+### agent-desktop 与真实窗口截图
+
+按用户要求重试后，`agent-desktop status` 当前为：
 
 ```json
-{"permissions":{"accessibility":{"state":"denied"},"screen_recording":{"state":"denied"}}}
+{"permissions":{"accessibility":{"state":"denied"},"automation":{"state":"granted"},"screen_recording":{"state":"granted"}}}
 ```
 
-`list-windows --app anvil` 返回：
+- Screen Recording 已生效，`list-windows --app anvil` 能列出隔离实例窗口（pid 59441，`w-86713`，1180×820，visible）。
+- Accessibility 仍为 `denied`：`snapshot --window-id w-86713` 返回 `PERM_DENIED: Accessibility permission not granted`，因此 click / type / set-value 等语义交互仍无法执行。
+- 使用已生效的 Screen Recording 直接按窗口 id 截取真实窗口画面：
+  ```bash
+  screencapture -x -l86713 docs/evidence/tinyasr-meetings-settings.png
+  ```
+  截图 `docs/evidence/tinyasr-meetings-settings.png` 来自隔离实例的真实 WebView2 窗口，显示：
+  - 系统语言 zh_CN，正式转写模型与实时预览模型都是 `TinyASR Chinese (Simplified & Traditional)`；
+  - TinyASR 行带“推荐 / 正式 / 实时”，显示 `42 MB · GPL-3.0-or-later (tinyasr) · 存在本机，可离线` 和“删除”按钮；
+  - Whisper 兼容模型保留在列表中，可手动下载；
+  - 底部“其他语言包（37）”折叠入口存在。
+- 该截图同时暴露并触发修复了一个 UI bug：`TinyAsrStore::bytes_on_disk` 曾把共享资产算进每个语言包，导致 37 个未安装语言包都显示“继续下载”并全部展开；已改为共享资产只在本包已有字节时计入，并加单测回归。重新构建后截图确认只展开推荐包和兼容模型，其他语言包收进折叠入口。
 
-```json
-{"ok":false,"command":"list-windows","error":{"code":"PERM_DENIED","message":"Accessibility surface read failed for AXFrontmost","suggestion":"Grant Accessibility permission, then retry","details":{"attribute":"AXFrontmost","ax_error":-25211,"kind":"surface_read","retryable":false}}}
-```
-
-因此本次**未能通过 agent-desktop 完成真实窗口点击/输入/截图**，没有伪造桌面截图或用静态页面替代。恢复条件：在系统设置 > 隐私与安全性中为运行 `agent-desktop` 的终端/宿主（以及如列出的 `agent-desktop` 二进制）授予 Accessibility 与 Screen Recording，再重跑 `/settings#meeting` 与会议导入/录制流程。
+仍待补的桌面动作：在系统设置 > 隐私与安全 > Accessibility 中为运行本会话的宿主（`/Applications/Anvil.app`）及 `agent-desktop` 授予 Accessibility，再重跑设置页点击下载、导入录音、转写与详情页交互。
 
 ## 6. 未覆盖 / 风险
 

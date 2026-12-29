@@ -983,10 +983,16 @@ impl TinyAsrStore {
         if self.pack_fast_ok() {
             total += self.spec.compressed_bytes;
         }
-        for asset in SHARED_ASSETS {
-            total += file_len(&shared.join(format!("{}.partial", asset.file)));
-            if shared_asset_fast_ok(&shared, asset) {
-                total += asset.compressed_bytes;
+        // Shared assets are counted only once this pack has bytes of its own.
+        // Otherwise every other language pack would report the installed
+        // shared directory as its own progress and look "partially downloaded"
+        // in the settings page.
+        if total > 0 {
+            for asset in SHARED_ASSETS {
+                total += file_len(&shared.join(format!("{}.partial", asset.file)));
+                if shared_asset_fast_ok(&shared, asset) {
+                    total += asset.compressed_bytes;
+                }
             }
         }
         total
@@ -1696,6 +1702,12 @@ mod tests {
         // counts as its compressed archive, not its decompressed size.
         // The leftover 1024-byte partial from above is still on disk.
         assert_eq!(installed.bytes_on_disk, expected_bytes + 1024);
+
+        // Another pack's untouched store must not look partial just because the
+        // shared assets already exist on disk.
+        let other = TinyAsrStore::new(&root, pack_spec("tinyasr-am").expect("am spec"));
+        assert_eq!(other.status().bytes_on_disk, 0);
+        assert!(!other.status().installed);
 
         // Deleting removes the pack directory and leaves shared assets alone.
         store.delete().expect("delete");
