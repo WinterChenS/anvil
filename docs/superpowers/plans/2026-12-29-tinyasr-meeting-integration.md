@@ -1,7 +1,7 @@
 # Anvil 会议接入 TinyASR 实施方案
 
 > 基线：`main` @ `bf885e9`。工作树：`/Volumes/work/anvil-wt/tinyasr-meetings`。分支：`feature/tinyasr-meetings`。
-> 上游：`https://github.com/dkaraush/tinyasr`，固定提交 `8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0`；模型：`TelegramMessenger/TinyASR`。
+> 上游：`https://github.com/dkaraush/tinyasr`，固定提交 `8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0`（源码已 vendor 到 `third_party/tinyasr/`，不把上游 models/ 目录带进仓库）；模型：`TelegramMessenger/TinyASR`。
 
 ## 0. 用户已确认的决策
 
@@ -96,11 +96,11 @@ ModelCatalog / 设置页
 依赖（`src-tauri/Cargo.toml`）：
 
 ```toml
-tinyasr = { git = "https://github.com/dkaraush/tinyasr", rev = "8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0" }
+tinyasr = { path = "../third_party/tinyasr" }
 flate2 = "1"
 ```
 
-不要启用 `c-api` feature（Rust 原生调用即可）；上游 release profile 的 `panic = "abort"` 不影响本仓库 profile。确认 `cargo build` 生成的 Cargo.lock 锁定该 rev，并提交 lock。
+不要启用 `c-api` feature（Rust 原生调用即可）；上游 release profile 的 `panic = "abort"` 不影响本仓库 profile。上游仓库包含约 1.3 GB 的 `models/` 且 Cargo git 依赖会拉取全部 blob；因此使用 `third_party/tinyasr/` 源码快照作为 path 依赖，不把模型带进 git。Cargo.lock 会记录本 crate，提交 lock。
 
 ### 3.1 终稿转写
 
