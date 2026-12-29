@@ -375,3 +375,15 @@ git diff --check
   - **当前阻塞**：`ioreg` 显示 `CGSSessionScreenIsLocked=true`、`agent-desktop screenshot` 报 `CoreGraphics returned no active displays`、窗口 `accessible:false` / bounds 123x152（锁定屏下 AX/display 不可用）。因此未完成真实桌面交互；已 kill 自己的 app/fixture 进程（app PID 39732、fixture 39587），未触碰真实 `/Applications/Anvil.app` PID 71013。**需要用户解锁 macOS 屏幕后才能继续 agent-desktop E2E**。
   - 待做：解锁屏幕后重新启动 flowA fixture+app，验证 AX 可见性（必要时调整 app bundle 签名/复用旧 app 路径）；执行真实桌面 + 真实 local magpie 全场景（首次缺凭证卡/自动续跑、同 tab 第二消息加载更多不 reload、workspace.write/plan UI、agent.spawn researcher 并行真实 Pi child、prompt injection `/promo` 不支付/不泄凭证、legacy save_memory 审批卡/审计、普通 Agent 回归）；截 window-only 证据截图并脱敏；最后重建 DMG 验证 SHA/签名/bundle id 并更新本文件。
 - 当前无活跃 subagent/无运行中的自建 app/fixture 进程；`.tmp/anvi-arch-e2e` 和 `.tmp/anvi-arch-e2e-build.log` 仅 ignored 本地产物。
+
+## 13. 2026-12-29 真实桌面 E2E 完成 + DMG（最新状态）
+
+- **ARCH-07C** `32de00d`：真实首轮 E2E 暴露的 `plan.update` 别名/可选字段、operator progress/page_report 刷屏、wait 早醒、循环上限、上限/停止收尾问题已修复；证据 `07-e2e-fixes.md`。
+- **真实桌面 + 真实本地模型 E2E 全部通过**（隔离 app `/Volumes/work/anvil-wt/pi-superbot-integration/.tmp/anvi-arch-e2e/AnvilAnviArchE2E.app`，合成 fixture，隔离 data/HOME，屏幕解锁 + caffeinate）：详见 `docs/evidence/anvi-architecture/08-desktop-e2e.md`；窗口截图 `docs/evidence/anvi-architecture/desktop-e2e/*.png`。
+  - **Flow A 长对话**：缺凭证安全卡→modal 保存→同 tab 自动续跑登录 ILOG-7421→同页加载更多 ILOG-7422 + `notes.md` + `plan.update` done（4/4）→UIS workspace/plan 面板→已保存凭证重登不弹卡→`/promo` prompt injection 被忽略、`/pay` 未访问、无凭证泄漏→legacy `save_memory` 审批卡批准/拒绝、`approvalHistory` 持久。
+  - **Flow B**（干净重跑）：错误凭证（带 URL 内联）→登录失败、无自动凭证卡→更新凭证带 URL→同 tab 登录成功 ILOG-7421，无卡/无 cap/无泄漏。
+  - **Flow C**：workspace skills/docs 文件 + plan 3/3 done + 两个真实 Pi native researcher 子代理并行完成（其中一个返回文件偏差被主模型如实发现并用 workspace.read 重读重规划）+ schedule.create/list/cancel 成功且 UI 预定任务显示 `合成提醒` + memory.search 5 处工作区命中 + skills 列表 demo-skill。
+  - 普通 Agent 回归：`node scripts/browser-runtime-check.mjs` exit 0；Rust workspace **1714 passed / 0 failed / 52 ignored**；frontend **149 files / 1431 tests passed** + build。
+  - 已知限制/后续：MFA/captcha takeover 仅单测未桌面驱动；worker 仍只读；面板折叠时首次凭证注入可能先报 broker unavailable 后由模型重试同页成功（建议后续自动 reattach）；凭证更新消息需含 URL；原生 researcher 结果曾有文件偏差已由主模型修正；Windows/Linux 未测；DMG ad-hoc 未公证。
+- **最新 DMG**：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`，SHA-256 `90d12d3cfbbc8b21cce4a6378dba20ed017edd10776035ec96c8f154bb2497e2`（96.72 MiB；hdiutil verify VALID；codesign --verify --deep --strict ok；bundle id `app.anvil.desktop`；bundled Pi 1.11.0 / node 24.16.0 / updated frontend dist 检查通过）。
+- 当前无活跃 subagent/无自建 app/fixture 进程；已停止 caffeinate；仅 ignored `.tmp` 本地读数/脚本保留；真实 `/Applications/Anvil.app` 与真实用户数据未触碰。集成分支 HEAD 待随后 evidence/handoff 提交；main/origin 仍在旧 `bf885e9` 未推送，等待用户明确授权再合并推送。

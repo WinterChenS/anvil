@@ -1,7 +1,7 @@
 # ADR 0011：Anvi 协作式持久 Agent 架构（Muse 公开原则本地化）
 
 - 日期：2026-12-28
-- 状态：已采纳（ARCH-01..04 + ANVI-INT-01 已实现；ARCH-05/06/07 实施中，最终真实桌面验收待 ARCH-07）
+- 状态：已采纳并完成 ARCH-01..06 + ANVI-INT-01 + ARCH-07A/07B/07C；真实桌面 + 真实本地模型 + 合成站点多场景长对话验收已通过（见 `docs/evidence/anvi-architecture/08-desktop-e2e.md`），DMG 已重建并验证
 - 关联规格：[Anvi 协作式持久 Agent 架构设计](../superpowers/specs/2026-12-28-anvi-collaborative-agent-architecture.md)
 - 关联计划：[Anvi 协作式持久 Agent 实施计划](../superpowers/plans/2026-12-28-anvi-collaborative-agent-plan.md)
 - 取代/扩展：扩展 [ADR 0010](0010-native-superbot-browser-operator.md) 的浏览器任务链路（保留原生 `browser-operator` 作为执行角色，改由持久 BrowserBroker/协作状态机管理其生命周期与页面）；普通 Agent 浏览器路径不变。
@@ -42,3 +42,6 @@
 
 - ARCH-01 `5583c11`、ARCH-02 `232a285`、ARCH-03 `8e62236`、ARCH-04 `f8d234d`、ANVI-INT-01 `fc5081c`；证据见 `docs/evidence/anvi-architecture/01-agent-core.md`、`02-browser-session.md`、`03-browser-runtime.md`、`04-agent-loop.md`、`05-browser-wiring.md`。
 - ARCH-05（multi-agent/skills/schedules）与 ARCH-06（trusted UI）实施中；ARCH-07（迁移/Policy 固化/真实桌面验收/DMG）待后续。
+- ARCH-05 `e84a7ce`、ARCH-06 `b36b99b`、ARCH-07A `81ec07b`、ARCH-07B `7294501`、ARCH-07C `32de00d`；证据：`05-multiagent-skills-schedules.md`、`06-trusted-ui.md`、`07-hardening-migration.md`、`07-credential-card-bridge.md`、`07-e2e-fixes.md`。
+- 2026-12-29 真实桌面验收（macOS arm64，隔离 app，真实本地 magpie `auto/deepseek-v4.1-flash`，合成 fixture 多场景长对话）：Flow A（缺凭证安全卡→保存→同 tab 自动续跑登录→第二条消息加载更多+workspace/plan→已保存凭证重登不弹卡→`/promo` prompt injection 不支付/不泄凭证→legacy `save_memory` 审批卡批准/拒绝与历史）、Flow B（错误凭证失败→更新凭证→同页成功、不自动弹卡）、Flow C（workspace/skills/plan + 两个真实 Pi researcher 子代理并行 + schedule.create/list/cancel + memory.search/workspace.list），普通 Agent runtime check 与全量单测回归通过；证据 `docs/evidence/anvi-architecture/08-desktop-e2e.md` 与 `docs/evidence/anvi-architecture/desktop-e2e/` 截图。
+- DMG：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`，SHA-256 `90d12d3cfbbc8b21cce4a6378dba20ed017edd10776035ec96c8f154bb2497e2`（96.72 MiB，ad-hoc 签名未公证；`hdiutil verify`/`codesign --verify --deep --strict`/bundle id `app.anvil.desktop`/bundled Pi 1.11.0 + node 24.16.0/frontend dist 已检查）。
