@@ -54,7 +54,7 @@ pub const MAX_AUDIT_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum bytes for one serialized audit line.
 pub const MAX_AUDIT_LINE_BYTES: usize = 16 * 1024;
 /// Maximum bytes for a scope key.
-pub const MAX_SCOPE_KEY_BYTES: usize = 256;
+pub const MAX_SCOPE_KEY_BYTES: usize = 4 * 1024 + 64;
 
 /// Tool/action risk classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -361,6 +361,8 @@ pub struct AuditEntry {
     pub decision: AuditDecision,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_key: Option<String>,
     #[serde(default)]
     pub args_summary: String,
     #[serde(default)]
@@ -390,6 +392,7 @@ impl AuditEntry {
             risk,
             decision,
             grant_id: None,
+            scope_key: None,
             args_summary: sanitize_summary(args_summary, MAX_SUMMARY_BYTES),
             result_summary: sanitize_summary(result_summary, MAX_SUMMARY_BYTES),
             untrusted_context: false,
@@ -407,6 +410,14 @@ impl AuditEntry {
     #[must_use]
     pub fn with_grant_id(mut self, grant_id: &str) -> Self {
         self.grant_id = Some(sanitize_inline(grant_id.trim(), MAX_ID_BYTES));
+        self
+    }
+
+    /// Attach the policy scope key the decision was evaluated against.
+    #[must_use]
+    pub fn with_scope_key(mut self, scope_key: &str) -> Self {
+        let clean = sanitize_inline(scope_key.trim(), MAX_SCOPE_KEY_BYTES);
+        self.scope_key = if clean.is_empty() { None } else { Some(clean) };
         self
     }
 
@@ -833,6 +844,10 @@ impl InMemoryPolicyEngine {
             let clean = sanitize_inline(grant_id.trim(), MAX_ID_BYTES);
             if clean.is_empty() { None } else { Some(clean) }
         });
+        entry.scope_key = entry.scope_key.and_then(|scope_key| {
+            let clean = sanitize_inline(scope_key.trim(), MAX_SCOPE_KEY_BYTES);
+            if clean.is_empty() { None } else { Some(clean) }
+        });
         entry.args_summary = sanitize_summary(&entry.args_summary, MAX_SUMMARY_BYTES);
         entry.result_summary = sanitize_summary(&entry.result_summary, MAX_SUMMARY_BYTES);
         self.audit.append(&entry)
@@ -862,6 +877,7 @@ impl InMemoryPolicyEngine {
             ),
             result_summary: reason.to_string(),
             untrusted_context: request.untrusted_context,
+            scope_key: normalized.map(|value| value.scope_key.clone()),
         };
         self.record_audit(entry)?;
         Ok(Authorization::Denied {
@@ -894,6 +910,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
                 args_summary: normalized.args_summary.clone(),
                 result_summary: record.result_summary.clone(),
                 untrusted_context: request.untrusted_context,
+                scope_key: Some(normalized.scope_key.clone()),
             };
             self.record_audit(entry)?;
             return Ok(Authorization::Replay {
@@ -915,6 +932,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
                 args_summary: normalized.args_summary.clone(),
                 result_summary: "read allowed".to_string(),
                 untrusted_context: request.untrusted_context,
+                scope_key: Some(normalized.scope_key.clone()),
             };
             self.record_audit(entry)?;
             return Ok(Authorization::Execute { grant_id: None });
@@ -950,6 +968,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
                 args_summary: normalized.args_summary.clone(),
                 result_summary: result_summary.to_string(),
                 untrusted_context: request.untrusted_context,
+                scope_key: Some(normalized.scope_key.clone()),
             };
             self.record_audit(entry)?;
             return Ok(Authorization::Execute {
@@ -998,6 +1017,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
             args_summary: normalized.args_summary,
             result_summary: format!("approval requested: {summary}"),
             untrusted_context: request.untrusted_context,
+            scope_key: Some(normalized.scope_key.clone()),
         };
         self.record_audit(entry)?;
         Ok(Authorization::RequireApproval {
@@ -1077,6 +1097,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
                 args_summary: "approval".to_string(),
                 result_summary: format!("approval expired: {}", ticket.summary),
                 untrusted_context: false,
+                scope_key: Some(ticket.scope_key.clone()),
             };
             self.record_audit(entry)?;
             return Err(Error::Rejected("approval ticket has expired".to_string()));
@@ -1125,6 +1146,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
             args_summary: "approval".to_string(),
             result_summary: format!("approved by {approver}: {}", ticket.summary),
             untrusted_context: false,
+            scope_key: Some(ticket.scope_key.clone()),
         };
         self.record_audit(entry)?;
         Ok(grant)
@@ -1155,6 +1177,7 @@ impl PolicyEngine for InMemoryPolicyEngine {
             args_summary: "approval".to_string(),
             result_summary: format!("denied by {approver}: {reason}"),
             untrusted_context: false,
+            scope_key: Some(ticket.scope_key.clone()),
         };
         self.record_audit(entry)?;
         Ok(())
@@ -1955,6 +1978,60 @@ mod tests {
         };
         engine.record_grant(expired).expect("record");
         let _ = engine.check_grant("scope-old", RiskClass::Write);
+    }
+
+    #[test]
+    fn external_read_scope_key_and_audit_scope_are_preserved() {
+        let mut engine = engine(clock());
+        let long_root = format!("/Volumes/work/projects/{}", "a".repeat(300));
+        let scope = format!("external-read:{long_root}");
+        assert!(scope.len() > 256);
+        assert!(scope.len() <= MAX_SCOPE_KEY_BYTES);
+        let request =
+            PolicyRequest::new(AgentId::anvi(), "workspace.list", RiskClass::Write, &scope)
+                .with_args_summary("{\"path\":\"external\"}");
+        let PolicyDecision::RequireApproval {
+            approval_id,
+            scope_key,
+            risk,
+            ..
+        } = engine.decide(&request).expect("decide")
+        else {
+            panic!("external-read scope must require approval without a grant");
+        };
+        assert_eq!(scope_key, scope);
+        assert_eq!(risk, RiskClass::Write);
+        let entries = engine.audit().list(10).expect("audit");
+        assert_eq!(
+            entries
+                .last()
+                .and_then(|entry| entry.scope_key.as_deref()),
+            Some(scope.as_str())
+        );
+        let grant = engine
+            .approve(&approval_id, GrantKind::Once, "user")
+            .expect("approve");
+        assert_eq!(grant.scope_key, scope);
+        assert!(matches!(
+            engine.authorize(&request).expect("authorize"),
+            Authorization::Execute { grant_id: Some(id) } if id == grant.id
+        ));
+        let entries = engine.audit().list(10).expect("audit");
+        assert!(entries.iter().all(|entry| {
+            entry.scope_key.as_deref() == Some(scope.as_str())
+        }));
+
+        let manual = AuditEntry::new(
+            NOW,
+            AgentId::anvi(),
+            "workspace.read",
+            RiskClass::Write,
+            AuditDecision::Deny,
+            "approval",
+            "denied",
+        )
+        .with_scope_key(&scope);
+        assert_eq!(manual.scope_key.as_deref(), Some(scope.as_str()));
     }
 
     #[test]

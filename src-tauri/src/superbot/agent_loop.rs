@@ -50,6 +50,8 @@ pub(crate) const MAX_TOOL_RESULT_OUTPUT_CHARS: usize = 3_000;
 /// Host wall-clock bound per browser/memory tool call.
 pub(crate) const TOOL_CALL_TIMEOUT_MS: u64 = 65_000;
 const MAX_AUDIT_ARGS_CHARS: usize = 1_024;
+/// Hard bound on session-approved external read roots (runtime only).
+const MAX_EXTERNAL_READ_ROOTS: usize = 64;
 
 /// Test-only synthetic SensitiveWrite tool registered by approval hardening
 /// tests. It is never part of the production builtin catalog.
@@ -66,6 +68,9 @@ pub(crate) struct AgentRuntime {
     pub(crate) registry: ToolRegistry,
     /// Bounded Anvi subagent registry + shared message bus (ANVI-ARCH-05).
     pub(crate) agents: super::agents::AgentHub,
+    /// Session-only approved external read roots (canonical paths). Runtime
+    /// memory only: a restart starts without any external grant.
+    pub(crate) external_read_roots: Vec<PathBuf>,
 }
 
 impl AgentRuntime {
@@ -109,6 +114,7 @@ impl AgentRuntime {
             workspace_error,
             registry,
             agents,
+            external_read_roots: Vec::new(),
         }
     }
 }
@@ -142,6 +148,29 @@ impl TurnPolicy {
         kind: GrantKind,
     ) -> anvil_agent::error::Result<Grant> {
         self.engine.approve(approval_id, kind, "host-approval")
+    }
+
+    /// Ensure a session grant exists for an already-approved external read
+    /// root so the same turn's policy check is audited and does not pop a
+    /// second approval card. The runtime root list is the source of truth for
+    /// what the user approved in this session.
+    pub(crate) fn ensure_external_read_grant(&mut self, scope_key: &str) {
+        if self
+            .engine
+            .check_grant(scope_key, RiskClass::Write)
+            .is_some()
+        {
+            return;
+        }
+        if let Ok(grant) = Grant::new(
+            scope_key,
+            RiskClass::Write,
+            GrantKind::Session,
+            unix_ms(),
+            "host-external-read",
+        ) {
+            let _ = self.engine.record_grant(grant);
+        }
     }
 
     pub(crate) fn new(audit_path: Option<PathBuf>) -> Self {
@@ -225,6 +254,7 @@ enum PreparedCall {
         request: PolicyRequest,
         approval_id: String,
         summary: String,
+        external: Option<work_tools::ExternalTarget>,
     },
 }
 
@@ -567,10 +597,82 @@ fn execute_tool_call(
                 };
             }
         };
-        let scope_key = scope_key_for_tool(&call.name, &runtime.workspace_id);
         let args_summary = args_summary_redacted(&call.arguments);
+        let workspace_root = runtime
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.root().to_path_buf());
+        let external_target = match work_tools::classify_external_path(
+            &call.name,
+            &call.arguments,
+            workspace_root.as_deref(),
+        ) {
+            Ok(target) => target,
+            Err(message) => {
+                append_tool_call_event(
+                    runtime,
+                    call,
+                    Some(&spec),
+                    Some(&args_summary),
+                    untrusted_seen,
+                );
+                record_external_denial_audit(&policy.engine, call, &message);
+                let result = ToolResult::failure(&call_id, &message);
+                append_tool_result_event(runtime, call, &result, false);
+                return ToolOutcome {
+                    result,
+                    untrusted: false,
+                };
+            }
+        };
+        if let Some(target) = &external_target {
+            let raw = call.arguments.get("path").and_then(Value::as_str).map(str::trim);
+            if raw.is_some_and(|raw| {
+                work_tools::symlink_escapes_approved_roots(
+                    raw,
+                    &target.canonical,
+                    &runtime.external_read_roots,
+                )
+            }) {
+                let message = "外部路径通过符号链接指向已授权目录之外，已拒绝".to_string();
+                append_tool_call_event(
+                    runtime,
+                    call,
+                    Some(&spec),
+                    Some(&args_summary),
+                    untrusted_seen,
+                );
+                record_external_denial_audit(&policy.engine, call, &message);
+                let result = ToolResult::failure(&call_id, &message);
+                append_tool_result_event(runtime, call, &result, false);
+                return ToolOutcome {
+                    result,
+                    untrusted: false,
+                };
+            }
+        }
+        let (scope_key, risk) = match &external_target {
+            Some(target) => {
+                let matched_root = runtime
+                    .external_read_roots
+                    .iter()
+                    .find(|root| target.canonical.starts_with(root))
+                    .cloned();
+                if let Some(root) = matched_root {
+                    // Already approved in this session: reuse the matched
+                    // approved root scope (component boundary checked by
+                    // `starts_with`) and re-audit through the policy engine.
+                    let scope = work_tools::external_scope_key(&root);
+                    policy.ensure_external_read_grant(&scope);
+                    (scope, RiskClass::Write)
+                } else {
+                    (target.scope_key(), RiskClass::Write)
+                }
+            }
+            None => (scope_key_for_tool(&call.name, &runtime.workspace_id), spec.risk),
+        };
         let idempotency_key = format!("{turn_key}:{}", call.call_id);
-        let mut request = PolicyRequest::new(AgentId::anvi(), &call.name, spec.risk, &scope_key)
+        let mut request = PolicyRequest::new(AgentId::anvi(), &call.name, risk, &scope_key)
             .with_args_summary(&args_summary)
             .with_idempotency_key(&idempotency_key);
         if untrusted_seen && spec.risk == RiskClass::SensitiveWrite {
@@ -627,6 +729,7 @@ fn execute_tool_call(
                     request,
                     approval_id,
                     summary,
+                    external: external_target,
                 }
             }
             Err(error) => {
@@ -648,6 +751,7 @@ fn execute_tool_call(
             request,
             approval_id,
             summary,
+            external,
         } => {
             let gate = superbot.host_approval_gate();
             match gate.decide(&request, &approval_id) {
@@ -679,7 +783,7 @@ fn execute_tool_call(
                                 );
                             }
                             drop(guard);
-                            match policy.engine.authorize(&request) {
+                            let authorized = match policy.engine.authorize(&request) {
                                 Ok(Authorization::Execute { .. }) => Ok(()),
                                 Ok(other) => {
                                     Err(format!("审批通过后策略状态异常：{other:?}"))
@@ -689,7 +793,30 @@ fn execute_tool_call(
                                     error.detail(),
                                     error.code()
                                 )),
+                            };
+                            if authorized.is_ok()
+                                && let Some(target) = &external
+                            {
+                                {
+                                    let mut guard = agent_lock(superbot);
+                                    if let Some(runtime) = guard.as_mut()
+                                        && !runtime
+                                            .external_read_roots
+                                            .iter()
+                                            .any(|root| root == target.root())
+                                    {
+                                        if runtime.external_read_roots.len() >= MAX_EXTERNAL_READ_ROOTS
+                                        {
+                                            runtime.external_read_roots.remove(0);
+                                        }
+                                        runtime
+                                            .external_read_roots
+                                            .push(target.root().to_path_buf());
+                                    }
+                                }
+                                policy.ensure_external_read_grant(&target.scope_key());
                             }
+                            authorized
                         }
                         Err(error) => Err(format!(
                             "审批失败：{}（{}）",
@@ -713,7 +840,11 @@ fn execute_tool_call(
                     }
                 }
                 super::tool_backend::ApprovalOutcome::Expired => {
-                    let message = "审批已过期".to_string();
+                    let message = if external.is_some() {
+                        "审批已过期，未读取任何工作区外内容".to_string()
+                    } else {
+                        "审批已过期".to_string()
+                    };
                     let _ = policy.engine.deny(&approval_id, "host-approval", &message);
                     let result = ToolResult::failure(&call_id, &message);
                     let mut guard = agent_lock(superbot);
@@ -726,11 +857,17 @@ fn execute_tool_call(
                         untrusted: false,
                     };
                 }
-                super::tool_backend::ApprovalOutcome::Deny(reason) => {
-                    let message = format!("审批被拒绝：{reason}");
+                super::tool_backend::ApprovalOutcome::Deny(_reason) => {
+                    let message = match &external {
+                        Some(target) => format!(
+                            "审批被拒绝：用户拒绝了访问工作区外{}的请求，未读取任何内容。可以询问用户是否换一个路径或方式。",
+                            if target.is_list() { "目录" } else { "文件" }
+                        ),
+                        None => format!("审批被拒绝：{_reason}"),
+                    };
                     let _ = policy
                         .engine
-                        .deny(&approval_id, "host-approval", &reason);
+                        .deny(&approval_id, "host-approval", &_reason);
                     let result = ToolResult::failure(&call_id, &message);
                     let mut guard = agent_lock(superbot);
                     if let Some(runtime) = guard.as_mut() {
@@ -747,7 +884,7 @@ fn execute_tool_call(
     };
 
     let agent_context = super::agents::AgentToolContext {
-        call_id: call_id.to_string(),
+        call_id: call_id.clone(),
         turn_key: turn_key.to_string(),
     };
     let handler_result = run_handler(superbot, &call.name, &call.arguments, at, &agent_context);
@@ -810,7 +947,7 @@ fn run_handler(
                     let Some(workspace) = runtime.workspace.as_ref() else {
                         return Err(workspace_unavailable(runtime));
                     };
-                    work_tools::workspace_read(workspace, arguments)
+                    work_tools::workspace_read(workspace, arguments, &runtime.external_read_roots)
                 }
                 "workspace.write" => {
                     let Some(workspace) = runtime.workspace.as_mut() else {
@@ -822,7 +959,7 @@ fn run_handler(
                     let Some(workspace) = runtime.workspace.as_ref() else {
                         return Err(workspace_unavailable(runtime));
                     };
-                    work_tools::workspace_list(workspace, arguments)
+                    work_tools::workspace_list(workspace, arguments, &runtime.external_read_roots)
                 }
                 "plan.get" => {
                     let Some(workspace) = runtime.workspace.as_ref() else {
@@ -1053,6 +1190,26 @@ fn record_manual_audit(
         &args_summary_redacted(&call.arguments),
         result_summary,
     );
+    let _ = engine.audit().append(&entry);
+}
+
+fn record_external_denial_audit(
+    engine: &InMemoryPolicyEngine,
+    call: &ToolCall,
+    message: &str,
+) {
+    let mut entry = AuditEntry::new(
+        unix_ms(),
+        AgentId::anvi(),
+        &call.name,
+        RiskClass::Write,
+        AuditDecision::Deny,
+        &args_summary_redacted(&call.arguments),
+        message,
+    );
+    if let Some(path) = call.arguments.get("path").and_then(Value::as_str) {
+        entry = entry.with_scope_key(&format!("external-read:{}", path.trim()));
+    }
     let _ = engine.audit().append(&entry);
 }
 

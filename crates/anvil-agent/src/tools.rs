@@ -860,6 +860,10 @@ fn integer_prop(minimum: i64, maximum: i64) -> Value {
     json!({ "type": "integer", "minimum": minimum, "maximum": maximum })
 }
 
+fn optional_integer_prop(minimum: i64, maximum: i64) -> Value {
+    json!({ "type": ["integer", "null"], "minimum": minimum, "maximum": maximum })
+}
+
 fn enum_prop(values: &[&str]) -> Value {
     json!({ "type": "string", "enum": values })
 }
@@ -921,8 +925,8 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "workspace.read",
-            "Read a UTF-8 workspace file (bounded, path-confined).",
-            object_schema(json!({ "path": string_prop(200) }), &["path"]),
+            "Read UTF-8 workspace file; external absolute path needs host approval card (read-only).",
+            object_schema(json!({ "path": string_prop(1_024) }), &["path"]),
             ToolRisk::Read,
             "workspace",
         ),
@@ -941,8 +945,16 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "workspace.list",
-            "List workspace files in sorted bounded order.",
-            empty.clone(),
+            "List/search workspace files; external absolute path needs host approval card (read-only).",
+            object_schema(
+                json!({
+                    "path": optional_string_prop(1_024),
+                    "query": optional_string_prop(256),
+                    "depth": optional_integer_prop(1, 8),
+                    "limit": optional_integer_prop(1, 200)
+                }),
+                &[],
+            ),
             ToolRisk::Read,
             "workspace",
         ),
@@ -1508,7 +1520,7 @@ mod tests {
         let too_long = ToolCall::new(
             "call-8",
             "workspace.read",
-            json!({ "path": "p".repeat(201) }),
+            json!({ "path": "p".repeat(1_025) }),
         );
         assert_eq!(
             registry
@@ -1555,6 +1567,58 @@ mod tests {
 
         let bad_call_id = ToolCall::new("bad\nid", "workspace.read", json!({ "path": "a" }));
         assert!(registry.validate_call(&bad_call_id).is_err());
+    }
+
+    #[test]
+    fn workspace_external_path_schema_accepts_absolute_paths_and_list_options() {
+        let registry = ToolRegistry::with_builtin_catalog().expect("catalog");
+        let long_external = format!("/{}", "a".repeat(1_023));
+        assert_eq!(long_external.chars().count(), 1_024);
+        let read = ToolCall::new("call-read", "workspace.read", json!({ "path": long_external }));
+        assert_eq!(
+            registry.validate_call(&read).expect("absolute path up to 1024 chars").risk,
+            ToolRisk::Read
+        );
+        let too_long = format!("/{}", "a".repeat(1_024));
+        assert!(
+            registry
+                .validate_call(&ToolCall::new(
+                    "call-read-long",
+                    "workspace.read",
+                    json!({ "path": too_long })
+                ))
+                .is_err()
+        );
+        for arguments in [
+            json!({}),
+            json!({ "path": "/Volumes/work/projects" }),
+            json!({ "path": "/Volumes/work/projects", "query": "psd2svg", "depth": 4, "limit": 50 }),
+            json!({ "path": null, "query": null, "depth": null, "limit": null }),
+            json!({ "depth": 1, "limit": 1 }),
+            json!({ "depth": 8, "limit": 200 }),
+        ] {
+            registry
+                .validate_call(&ToolCall::new("call-list", "workspace.list", arguments.clone()))
+                .unwrap_or_else(|error| panic!("{arguments} must pass schema: {error:?}"));
+        }
+        for arguments in [
+            json!({ "path": 7 }),
+            json!({ "path": "/x", "extra": true }),
+            json!({ "path": "/x", "query": "q".repeat(257) }),
+            json!({ "path": "/x", "query": 7 }),
+            json!({ "depth": 0 }),
+            json!({ "depth": 9 }),
+            json!({ "depth": 1.5 }),
+            json!({ "limit": 0 }),
+            json!({ "limit": 201 }),
+        ] {
+            assert!(
+                registry
+                    .validate_call(&ToolCall::new("call-list-bad", "workspace.list", arguments.clone()))
+                    .is_err(),
+                "invalid workspace.list schema shape must be rejected: {arguments}"
+            );
+        }
     }
 
     #[test]

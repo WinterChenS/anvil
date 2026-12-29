@@ -462,6 +462,24 @@ fn tool_approval_card(harness: &Harness) -> Option<Value> {
         .cloned()
 }
 
+/// Visible trusted-UI approval card matching a title (and optional preview needle).
+fn approval_card_matching(harness: &Harness, title: &str, preview_needle: Option<&str>) -> Option<Value> {
+    let snapshot = harness.superbot.snapshot(START).ok()?;
+    snapshot["approvals"]
+        .as_array()?
+        .iter()
+        .find(|approval| {
+            let title_matches = approval["title"].as_str() == Some(title);
+            let preview_matches = preview_needle.is_none_or(|needle| {
+                approval["preview"]
+                    .as_str()
+                    .is_some_and(|preview| preview.contains(needle))
+            });
+            title_matches && preview_matches
+        })
+        .cloned()
+}
+
 const TEST_SENSITIVE_COUNT_FILE: &str = "test-sensitive-executions.txt";
 
 // ───────────────────────── Tests ─────────────────────────
@@ -3594,4 +3612,1195 @@ fn mixed_tool_calls_and_legacy_operations_response_executes_tool_calls_only() {
     assert_eq!(snapshot["pending"].as_array().expect("pending").len(), 1);
     assert_eq!(snapshot["pending"][0]["title"], json!("纯旧操作仍执行"));
     harness.cleanup();
+}
+
+// ───────────────────────── External path read-only access ─────────────────────────
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
+
+fn make_external_projects(harness: &Harness) -> PathBuf {
+    let projects = harness.root.join("external-projects");
+    std::fs::create_dir_all(projects.join("demo-a")).expect("create external fixture");
+    std::fs::write(
+        projects.join("demo-a").join("README.md"),
+        "# Demo A\nPSD2SVG 0.15.0\n页面 http://172.16.20.75:8080/\nsentinel=anvil-external-approve-71\n",
+    )
+    .expect("write external README");
+    std::fs::canonicalize(&projects).expect("canonical projects")
+}
+
+#[test]
+fn external_path_list_approval_card_approves_and_reads_without_second_card() {
+    let harness = make("external-approve");
+    let projects = make_external_projects(&harness);
+    let readme = std::fs::canonicalize(projects.join("demo-a").join("README.md")).expect("readme");
+    std::fs::create_dir_all(projects.join("demo-b")).expect("demo-b");
+    std::fs::write(projects.join("demo-b").join("notes.txt"), "demo-b notes no keyword\n")
+        .expect("notes");
+    let notes = std::fs::canonicalize(projects.join("demo-b").join("notes.txt")).expect("notes");
+    let projects_text = path_string(&projects);
+    let readme_text = path_string(&readme);
+    let notes_text = path_string(&notes);
+    let sentinel = "anvil-external-approve-71";
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "ext-list-1" },
+            { "name": "workspace.read", "arguments": { "path": readme_text }, "callId": "ext-read-1" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "已找到并读取 demo-a 的说明。", "operations": [] }));
+    harness
+        .superbot
+        .command(
+            json!({ "type": "send", "text": "帮我看看工作区外的项目目录里有没有 psd2svg 相关项目" }),
+            START,
+        )
+        .expect("send");
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+            3_000
+        ),
+        "external list approval card did not appear"
+    );
+    let card = approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text))
+        .expect("external list card");
+    let id = card["id"].as_str().expect("approval id").to_string();
+    assert!(id.starts_with("approval-"), "{card}");
+    assert_eq!(card["anchorMessageId"], Value::Null);
+    let created = card["createdAt"].as_i64().expect("createdAt");
+    let expires = card["expiresAt"].as_i64().expect("expiresAt");
+    assert_eq!(
+        expires - created,
+        i64::try_from(anvil_agent::policy::APPROVAL_TTL_MS).expect("ttl")
+    );
+    let preview = card["preview"].as_str().unwrap_or_default();
+    assert!(preview.contains(&projects_text), "preview path missing: {preview}");
+    assert!(preview.contains("只读") && preview.contains("不会修改文件"), "{preview}");
+    assert!(
+        !preview.contains("workspace.list")
+            && !preview.contains("external-read")
+            && !preview.contains("approval-"),
+        "friendly card must not expose tool/internal ids: {preview}"
+    );
+
+    // Before the decision the handler has not executed and no file content or
+    // match path has been written to events.
+    let pending = harness.snapshot();
+    assert_eq!(pending["approvals"].as_array().map(Vec::len), Some(1));
+    assert!(pending["approvalHistory"].as_array().expect("history").is_empty());
+    let before_events = events(&harness.data_dir);
+    assert!(before_events.iter().any(|event| {
+        event["kind"] == json!("approval_requested") && event["payload"]["approvalId"] == json!(id)
+    }));
+    assert!(!before_events.iter().any(|event| {
+        event["kind"] == json!("tool_result") && event["payload"]["callId"] == json!("ext-list-1")
+    }));
+    let before_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .expect("events text");
+    assert!(!before_text.contains(sentinel));
+    assert!(!before_text.contains("demo-a/README.md"));
+
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": id, "approve": true }),
+            START + 1_000,
+        )
+        .expect("approve external list");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "one tool round then final reply");
+    let result_prompt = &requests[1].prompt;
+    assert!(result_prompt.contains("<untrusted-content>"), "{result_prompt}");
+    assert!(result_prompt.contains("demo-a/README.md"), "{result_prompt}");
+    assert!(result_prompt.contains("PSD2SVG 0.15.0"), "{result_prompt}");
+    assert!(result_prompt.contains("172.16.20.75"), "{result_prompt}");
+    assert!(result_prompt.contains(sentinel), "approved read content reaches the model prompt");
+
+    let turn1_events = events(&harness.data_dir);
+    let approval_requests: Vec<&Value> = turn1_events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_requested"))
+        .collect();
+    assert_eq!(approval_requests.len(), 1, "list + covered read share one card: {turn1_events:?}");
+    assert_eq!(approval_requests[0]["payload"]["approvalId"], json!(id));
+    assert_eq!(approval_requests[0]["payload"]["tool"], json!("workspace.list"));
+    assert_eq!(approval_requests[0]["payload"]["risk"], json!("write"));
+    let scope = approval_requests[0]["payload"]["scopeKey"].as_str().unwrap_or_default();
+    assert_eq!(scope, format!("external-read:{projects_text}"));
+    let decided: Vec<&Value> = turn1_events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_decided"))
+        .collect();
+    assert_eq!(decided.len(), 1, "{turn1_events:?}");
+    assert_eq!(decided[0]["payload"]["decision"], json!("approved"));
+    assert!(decided[0]["payload"]["grantId"].is_string());
+    let results: Vec<&Value> = turn1_events
+        .iter()
+        .filter(|event| event["kind"] == json!("tool_result"))
+        .collect();
+    assert_eq!(
+        results
+            .iter()
+            .find(|event| event["payload"]["callId"] == json!("ext-list-1"))
+            .map(|event| event["payload"]["ok"].clone()),
+        Some(json!(true))
+    );
+    assert_eq!(
+        results
+            .iter()
+            .find(|event| event["payload"]["callId"] == json!("ext-read-1"))
+            .map(|event| event["payload"]["ok"].clone()),
+        Some(json!(true))
+    );
+
+    let audit = audits(&harness.data_dir);
+    let list_entries: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["tool"] == json!("workspace.list"))
+        .collect();
+    let expected_scope = format!("external-read:{projects_text}");
+    assert!(
+        list_entries.iter().any(|entry| {
+            entry["decision"] == json!("require_approval")
+                && entry["risk"] == json!("write")
+                && entry["scopeKey"] == json!(expected_scope)
+        }),
+        "{list_entries:?}"
+    );
+    assert!(
+        list_entries.iter().any(|entry| {
+            entry["decision"] == json!("allow")
+                && entry["risk"] == json!("write")
+                && entry.get("grantId").is_some()
+        }),
+        "{list_entries:?}"
+    );
+    let read_entries: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["tool"] == json!("workspace.read"))
+        .collect();
+    assert!(
+        read_entries.iter().any(|entry| {
+            entry["decision"] == json!("allow")
+                && entry["risk"] == json!("write")
+                && entry.get("grantId").is_some()
+                && entry["scopeKey"] == json!(expected_scope)
+        }),
+        "{read_entries:?}"
+    );
+    assert!(
+        !read_entries
+            .iter()
+            .any(|entry| entry["decision"] == json!("require_approval")),
+        "covered read must not ask again: {read_entries:?}"
+    );
+
+    let snapshot = harness.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1, "{snapshot}");
+    assert_eq!(history[0]["title"], json!("允许访问工作区外目录"));
+    assert_eq!(history[0]["decision"], json!("approved"));
+    let history_preview = history[0]["preview"].as_str().unwrap_or_default();
+    assert!(history_preview.contains(&projects_text), "{history_preview}");
+    assert!(!history_preview.contains(sentinel));
+
+    // Later turn: another file under the same approved root needs no new card.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": notes_text }, "callId": "ext-read-2" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "第二份笔记也读到了。", "operations": [] }));
+    harness.send("再看看 demo-b 的笔记");
+    let last_prompt = harness.requests().last().expect("final request").prompt.clone();
+    assert!(last_prompt.contains("demo-b notes"), "{last_prompt}");
+    let events_after = events(&harness.data_dir);
+    assert_eq!(
+        events_after
+            .iter()
+            .filter(|event| event["kind"] == json!("approval_requested"))
+            .count(),
+        1,
+        "later turn under the same root must not pop another card"
+    );
+    assert_eq!(
+        harness.snapshot()["approvalHistory"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let audit_after = audits(&harness.data_dir);
+    assert!(
+        audit_after
+            .iter()
+            .filter(|entry| {
+                entry["tool"] == json!("workspace.read")
+                    && entry["decision"] == json!("allow")
+                    && entry["risk"] == json!("write")
+            })
+            .count()
+            >= 2,
+        "{audit_after:?}"
+    );
+
+    // File content/sentinel never enters events, audit, state, logs or snapshot.
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .expect("events");
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .expect("audit");
+    let state_text = std::fs::read_to_string(harness.data_dir.join("superbot").join("state.json"))
+        .expect("state");
+    let logs = harness.backend.logs.lock().unwrap().join("\n");
+    let snapshot_text = harness.snapshot().to_string();
+    for (label, text) in [
+        ("events", events_text),
+        ("audit", audit_text),
+        ("state", state_text),
+        ("logs", logs),
+        ("snapshot", snapshot_text),
+    ] {
+        assert!(!text.contains(sentinel), "sentinel leaked into {label}");
+        assert!(!text.contains("PSD2SVG 0.15.0"), "content leaked into {label}");
+    }
+    // External directory is read-only: nothing created or modified.
+    assert!(
+        std::fs::read_to_string(&readme)
+            .expect("readme after")
+            .contains("PSD2SVG 0.15.0")
+    );
+    assert_eq!(
+        std::fs::read_dir(projects.join("demo-a")).expect("demo-a dir").count(),
+        1,
+        "external directory must stay untouched"
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn external_path_approval_denial_blocks_read_and_is_audited() {
+    let harness = make("external-deny");
+    let projects = make_external_projects(&harness);
+    let readme = std::fs::canonicalize(projects.join("demo-a").join("README.md")).expect("readme");
+    let projects_text = path_string(&projects);
+    let readme_text = path_string(&readme);
+    let sentinel = "anvil-external-approve-71";
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "ext-deny-list" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "好的，不读取那个目录。", "operations": [] }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索外部项目目录" }), START)
+        .expect("send");
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+            3_000
+        ),
+        "list card did not appear"
+    );
+    let card = approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text))
+        .expect("card");
+    let id = card["id"].as_str().expect("id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": id, "approve": false }),
+            START + 1_000,
+        )
+        .expect("deny list");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    let first_prompt = harness.requests()[1].prompt.clone();
+    assert!(first_prompt.contains("审批被拒绝"), "{first_prompt}");
+    assert!(first_prompt.contains("未读取任何内容"), "{first_prompt}");
+    assert!(!first_prompt.contains(sentinel), "{first_prompt}");
+    assert!(!first_prompt.contains("demo-a/README.md"), "{first_prompt}");
+    let snapshot = harness.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["decision"], json!("rejected"));
+    assert_eq!(history[0]["title"], json!("允许访问工作区外目录"));
+
+    // A denied root is not remembered: a later read asks for a new card.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": readme_text }, "callId": "ext-deny-read" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "仍未读取这个文件。", "operations": [] }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "读取那个文件" }), START + 2_000)
+        .expect("send read");
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许读取工作区外文件", Some(&readme_text)).is_some(),
+            3_000
+        ),
+        "read card did not appear after denial"
+    );
+    let read_card = approval_card_matching(&harness, "允许读取工作区外文件", Some(&readme_text))
+        .expect("read card");
+    let read_preview = read_card["preview"].as_str().unwrap_or_default();
+    assert!(read_preview.contains(&readme_text), "{read_preview}");
+    assert!(read_preview.contains("不会修改文件"), "{read_preview}");
+    assert!(!read_preview.contains("workspace.read") && !read_preview.contains("external-read"));
+    let read_id = read_card["id"].as_str().expect("read id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": read_id, "approve": false }),
+            START + 3_000,
+        )
+        .expect("deny read");
+    wait_idle(&harness.superbot, START + 3_000);
+
+    let requests = harness.requests();
+    let last_prompt = requests.last().expect("final request").prompt.clone();
+    assert!(last_prompt.contains("审批被拒绝"), "{last_prompt}");
+    assert!(!last_prompt.contains(sentinel), "{last_prompt}");
+    assert!(!last_prompt.contains("PSD2SVG 0.15.0"), "{last_prompt}");
+    let snapshot = harness.snapshot();
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 2, "{snapshot}");
+    assert_eq!(history[0]["decision"], json!("rejected"));
+    assert_eq!(history[1]["decision"], json!("rejected"));
+    assert_eq!(history[0]["title"], json!("允许读取工作区外文件"));
+    assert_eq!(history[1]["title"], json!("允许访问工作区外目录"));
+    let events = events(&harness.data_dir);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == json!("approval_requested"))
+            .count(),
+        2,
+        "denied root must ask again: {events:?}"
+    );
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_decided"))
+        .collect();
+    assert_eq!(decided.len(), 2);
+    assert!(decided.iter().all(|event| event["payload"]["decision"] == json!("denied")));
+    let audit = audits(&harness.data_dir);
+    for (tool, expected_scope) in [
+        ("workspace.list", format!("external-read:{projects_text}")),
+        ("workspace.read", format!("external-read:{readme_text}")),
+    ] {
+        let entries: Vec<&Value> = audit
+            .iter()
+            .filter(|entry| entry["tool"] == json!(tool))
+            .collect();
+        assert!(
+            entries.iter().any(|entry| {
+                entry["decision"] == json!("require_approval")
+                    && entry["risk"] == json!("write")
+                    && entry["scopeKey"] == json!(expected_scope)
+            }),
+            "{tool}: {entries:?}"
+        );
+        assert!(
+            entries.iter().any(|entry| {
+                entry["decision"] == json!("deny")
+                    && entry["risk"] == json!("write")
+                    && entry["scopeKey"] == json!(expected_scope)
+            }),
+            "{tool}: {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry["decision"] == json!("allow")),
+            "{tool} must not be allowed after denial: {entries:?}"
+        );
+    }
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .expect("events");
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .expect("audit");
+    let state_text = std::fs::read_to_string(harness.data_dir.join("superbot").join("state.json"))
+        .expect("state");
+    for (label, text) in [("events", events_text), ("audit", audit_text), ("state", state_text)] {
+        assert!(!text.contains(sentinel), "sentinel leaked into {label}");
+        assert!(!text.contains("PSD2SVG 0.15.0"), "content leaked into {label}");
+    }
+    harness.cleanup();
+}
+
+#[test]
+fn external_path_scope_boundaries_require_new_cards_and_write_is_rejected() {
+    let harness = make("external-boundary");
+    let projects = make_external_projects(&harness);
+    let file = std::fs::canonicalize(projects.join("demo-a").join("README.md")).expect("file");
+    let evil = harness.root.join("external-projects-evil");
+    std::fs::create_dir_all(&evil).expect("evil dir");
+    std::fs::write(evil.join("secret.txt"), "evil-sentinel-73\n").expect("evil file");
+    let evil = std::fs::canonicalize(&evil).expect("canonical evil");
+    let evil_file = std::fs::canonicalize(evil.join("secret.txt")).expect("evil file");
+    let parent_secret = harness.root.join("parent-secret.txt");
+    std::fs::write(&parent_secret, "parent-sentinel-74\n").expect("parent file");
+    let parent_secret = std::fs::canonicalize(&parent_secret).expect("canonical parent");
+    let projects_text = path_string(&projects);
+    let file_text = path_string(&file);
+    let evil_text = path_string(&evil_file);
+    let parent_text = path_string(&parent_secret);
+    let new_external_file = projects.join("demo-a").join("written.txt");
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            {
+                "name": "workspace.write",
+                "arguments": { "path": path_string(&new_external_file), "content": "write attempt" },
+                "callId": "ext-write"
+            },
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "ext-list" },
+            { "name": "workspace.read", "arguments": { "path": evil_text }, "callId": "ext-read-evil" },
+            { "name": "workspace.read", "arguments": { "path": parent_text }, "callId": "ext-read-parent" },
+            { "name": "workspace.read", "arguments": { "path": file_text }, "callId": "ext-read-child" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "已读取获准目录内的文件；其他路径被拒绝。", "operations": [] }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索并读取外部项目" }), START)
+        .expect("send");
+
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+            3_000
+        ),
+        "list card did not appear"
+    );
+    let list_card = approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text))
+        .expect("list card");
+    let list_id = list_card["id"].as_str().expect("id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": list_id, "approve": true }),
+            START + 1_000,
+        )
+        .expect("approve list");
+
+    // Sibling path sharing a string prefix but not a path component must ask again.
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许读取工作区外文件", Some(&evil_text)).is_some(),
+            3_000
+        ),
+        "sibling-prefix path must require a new approval card"
+    );
+    let evil_card = approval_card_matching(&harness, "允许读取工作区外文件", Some(&evil_text))
+        .expect("evil card");
+    let evil_id = evil_card["id"].as_str().expect("evil id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": evil_id, "approve": false }),
+            START + 2_000,
+        )
+        .expect("deny evil");
+
+    // Parent directory path also requires a new card (approval never widens).
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许读取工作区外文件", Some(&parent_text)).is_some(),
+            3_000
+        ),
+        "parent path must require a new approval card"
+    );
+    let parent_card = approval_card_matching(&harness, "允许读取工作区外文件", Some(&parent_text))
+        .expect("parent card");
+    let parent_id = parent_card["id"].as_str().expect("parent id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": parent_id, "approve": false }),
+            START + 3_000,
+        )
+        .expect("deny parent");
+    wait_idle(&harness.superbot, START + 3_000);
+
+    // The approved root itself still works: child read needed no card.
+    let final_prompt = harness.requests().last().expect("final request").prompt.clone();
+    assert!(final_prompt.contains("PSD2SVG 0.15.0"), "{final_prompt}");
+    assert!(!final_prompt.contains("evil-sentinel-73"), "{final_prompt}");
+    assert!(!final_prompt.contains("parent-sentinel-74"), "{final_prompt}");
+    assert!(!new_external_file.exists(), "external write must never touch disk");
+
+    let events = events(&harness.data_dir);
+    let approval_requests: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("approval_requested"))
+        .collect();
+    assert_eq!(approval_requests.len(), 3, "write/child must not pop cards: {events:?}");
+    assert_eq!(approval_requests[0]["payload"]["tool"], json!("workspace.list"));
+    assert_eq!(approval_requests[1]["payload"]["tool"], json!("workspace.read"));
+    assert_eq!(approval_requests[2]["payload"]["tool"], json!("workspace.read"));
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("tool_result"))
+        .collect();
+    let result_for = |call_id: &str| {
+        results
+            .iter()
+            .find(|event| event["payload"]["callId"] == json!(call_id))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing result for {call_id}: {events:?}"))
+    };
+    assert_eq!(result_for("ext-write")["payload"]["ok"], json!(false));
+    assert!(
+        result_for("ext-write")["payload"]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("不能写入工作区外"),
+        "{}",
+        result_for("ext-write")
+    );
+    assert_eq!(result_for("ext-read-evil")["payload"]["ok"], json!(false));
+    assert_eq!(result_for("ext-read-parent")["payload"]["ok"], json!(false));
+    assert_eq!(result_for("ext-read-child")["payload"]["ok"], json!(true));
+
+    let snapshot = harness.snapshot();
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 3, "{snapshot}");
+    assert_eq!(history[0]["decision"], json!("rejected"));
+    assert_eq!(history[1]["decision"], json!("rejected"));
+    assert_eq!(history[2]["decision"], json!("approved"));
+    let audit = audits(&harness.data_dir);
+    let expected_scope = format!("external-read:{projects_text}");
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|entry| {
+                entry["tool"] == json!("workspace.list")
+                    && entry["decision"] == json!("require_approval")
+                    && entry["scopeKey"] == json!(expected_scope)
+            })
+            .count(),
+        1,
+        "{audit:?}"
+    );
+    let read_asks: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| {
+            entry["tool"] == json!("workspace.read")
+                && entry["decision"] == json!("require_approval")
+                && entry["risk"] == json!("write")
+        })
+        .collect();
+    assert_eq!(read_asks.len(), 2, "{audit:?}");
+    assert!(read_asks.iter().any(|entry| {
+        entry["scopeKey"] == json!(format!("external-read:{evil_text}"))
+    }), "{read_asks:?}");
+    assert!(read_asks.iter().any(|entry| {
+        entry["scopeKey"] == json!(format!("external-read:{parent_text}"))
+    }), "{read_asks:?}");
+    assert!(
+        audit.iter().any(|entry| {
+            entry["tool"] == json!("workspace.read")
+                && entry["decision"] == json!("allow")
+                && entry["risk"] == json!("write")
+                && entry["scopeKey"] == json!(expected_scope)
+        }),
+        "{audit:?}"
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn external_path_invalid_targets_and_workspace_paths_do_not_pop_cards() {
+    let harness = make("external-invalid");
+    let projects = make_external_projects(&harness);
+    let projects_file = std::fs::canonicalize(projects.join("demo-a").join("README.md")).expect("file");
+    let missing = projects.join("not-there");
+    let new_external = projects.join("demo-a").join("nope.txt");
+    let workspace_file = workspace_root(&harness.data_dir)
+        .join("files")
+        .join("notes.md");
+    let workspace_file_text = path_string(&workspace_file);
+    let projects_text = path_string(&projects);
+    let file_text = path_string(&projects_file);
+    let missing_text = path_string(&missing);
+    let new_external_text = path_string(&new_external);
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.write", "arguments": { "path": "notes.md", "content": "workspace hello" }, "callId": "ws-write" },
+            { "name": "workspace.read", "arguments": { "path": workspace_file_text }, "callId": "ws-abs-read" },
+            { "name": "workspace.list", "arguments": {}, "callId": "ws-list" },
+            { "name": "workspace.list", "arguments": { "path": "docs" }, "callId": "ws-sub-list" },
+            { "name": "workspace.list", "arguments": { "path": file_text }, "callId": "bad-list-file" },
+            { "name": "workspace.read", "arguments": { "path": projects_text }, "callId": "bad-read-dir" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "第一批路径已检查。", "operations": [] }));
+    harness.send("检查工作区和无效外部路径（一）");
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": missing_text }, "callId": "bad-read-missing" },
+            { "name": "workspace.list", "arguments": { "path": missing_text }, "callId": "bad-list-missing" },
+            { "name": "workspace.list", "arguments": { "path": "/" }, "callId": "bad-list-root" },
+            { "name": "workspace.read", "arguments": { "path": "../escape.txt" }, "callId": "bad-ws-traversal" },
+            { "name": "workspace.write", "arguments": { "path": new_external_text, "content": "nope" }, "callId": "bad-write-abs" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "已检查可用路径。", "operations": [] }));
+    harness.send("检查工作区和无效外部路径（二）");
+
+    let snapshot = harness.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    assert!(snapshot["approvalHistory"].as_array().expect("history").is_empty());
+    let events = events(&harness.data_dir);
+    assert!(
+        !events.iter().any(|event| event["kind"] == json!("approval_requested")),
+        "invalid/workspace paths must not pop approval cards: {events:?}"
+    );
+    let results: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["kind"] == json!("tool_result"))
+        .collect();
+    let ok_for = |call_id: &str| {
+        results
+            .iter()
+            .find(|event| event["payload"]["callId"] == json!(call_id))
+            .map(|event| event["payload"]["ok"].clone())
+            .unwrap_or_else(|| panic!("missing result for {call_id}: {events:?}"))
+    };
+    for call_id in ["ws-write", "ws-abs-read", "ws-list", "ws-sub-list"] {
+        assert_eq!(ok_for(call_id), json!(true), "{call_id}: {events:?}");
+    }
+    for call_id in [
+        "bad-list-file",
+        "bad-read-dir",
+        "bad-read-missing",
+        "bad-list-missing",
+        "bad-list-root",
+        "bad-ws-traversal",
+        "bad-write-abs",
+    ] {
+        assert_eq!(ok_for(call_id), json!(false), "{call_id}: {events:?}");
+    }
+    let requests = harness.requests();
+    let final_prompt = requests.last().expect("final request").prompt.clone();
+    assert!(!final_prompt.contains("workspace hello"), "{final_prompt}");
+    let first_prompt = &requests[1].prompt;
+    assert!(first_prompt.contains("workspace hello"), "{first_prompt}");
+    assert!(!new_external.exists(), "absolute workspace.write must not create files");
+    assert!(!harness.root.join("escape.txt").exists());
+    harness.cleanup();
+}
+
+#[test]
+fn external_path_scan_is_bounded_skips_dangerous_files_and_blocks_symlink_escape() {
+    let harness = make("external-scan");
+    let projects = harness.root.join("external-scan-projects");
+    std::fs::create_dir_all(projects.join("demo-a")).expect("projects");
+    std::fs::create_dir_all(projects.join("demo-a").join("node_modules").join("pkg")).expect("nm");
+    std::fs::write(
+        projects.join("demo-a").join("README.md"),
+        "root psd2svg line\n",
+    )
+    .expect("readme");
+    std::fs::write(
+        projects.join("demo-a").join("node_modules").join("pkg").join("index.js"),
+        "psd2svg node module\n",
+    )
+    .expect("node");
+    std::fs::create_dir_all(projects.join("demo-a").join(".git")).expect(".git");
+    std::fs::write(projects.join("demo-a").join(".git").join("config"), "psd2svg git\n")
+        .expect("git");
+    std::fs::write(projects.join("demo-a").join(".hidden.md"), "psd2svg hidden\n").expect("hidden");
+    std::fs::write(projects.join("demo-a").join("binary.bin"), [0xff, 0xfe, 0x00, b'p', b's'])
+        .expect("binary");
+    std::fs::write(
+        projects.join("demo-a").join("huge.txt"),
+        "x".repeat(1_024 * 1024 + 10),
+    )
+    .expect("huge");
+    std::fs::create_dir_all(
+        projects
+            .join("demo-a")
+            .join("deep")
+            .join("a")
+            .join("b")
+            .join("c")
+            .join("d"),
+    )
+    .expect("deep dirs");
+    std::fs::write(
+        projects
+            .join("demo-a")
+            .join("deep")
+            .join("a")
+            .join("b")
+            .join("c")
+            .join("d")
+            .join("deep.md"),
+        "deep psd2svg line\n",
+    )
+    .expect("deep");
+    let outside = harness.root.join("outside-secret.txt");
+    std::fs::write(&outside, "outside psd2svg secret sentinel-75\n").expect("outside");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, projects.join("demo-a").join("link.txt"))
+        .expect("symlink");
+    let projects = std::fs::canonicalize(&projects).expect("canonical projects");
+    let projects_text = path_string(&projects);
+    let outside_text = path_string(&std::fs::canonicalize(&outside).expect("canonical outside"));
+    let symlink_path = projects.join("demo-a").join("link.txt");
+    let symlink_text = path_string(&symlink_path);
+    let binary_text = path_string(&projects.join("demo-a").join("binary.bin"));
+    let huge_text = path_string(&projects.join("demo-a").join("huge.txt"));
+    let sentinel = "sentinel-75";
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg", "depth": 8, "limit": 50 }, "callId": "scan-deep" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "已搜索外部目录。", "operations": [] }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索外部项目目录" }), START)
+        .expect("send");
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+            3_000
+        ),
+        "scan card did not appear"
+    );
+    let card = approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text))
+        .expect("card");
+    let id = card["id"].as_str().expect("id").to_string();
+    harness
+        .superbot
+        .command(json!({ "type": "decide", "id": id, "approve": true }), START + 1_000)
+        .expect("approve scan");
+    wait_idle(&harness.superbot, START + 1_000);
+    let deep_prompt = harness.requests().last().expect("deep prompt").prompt.clone();
+    assert!(deep_prompt.contains("demo-a/README.md"), "{deep_prompt}");
+    assert!(
+        deep_prompt.contains("demo-a/deep/a/b/c/d/deep.md"),
+        "{deep_prompt}"
+    );
+    for skipped in [
+        "node_modules",
+        ".git",
+        ".hidden.md",
+        "binary.bin",
+        "link.txt",
+        "outside-secret.txt",
+        sentinel,
+    ] {
+        assert!(!deep_prompt.contains(skipped), "skipped {skipped} leaked: {deep_prompt}");
+    }
+
+    // Depth bound.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg", "depth": 2, "limit": 50 }, "callId": "scan-shallow" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "浅层搜索完成。", "operations": [] }));
+    harness.send("只搜索浅层");
+    let shallow_prompt = harness.requests().last().expect("shallow prompt").prompt.clone();
+    assert!(shallow_prompt.contains("demo-a/README.md"), "{shallow_prompt}");
+    assert!(!shallow_prompt.contains("deep.md"), "{shallow_prompt}");
+
+    // Result limit and truncation marker.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg", "depth": 8, "limit": 1 }, "callId": "scan-limit" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "受限搜索完成。", "operations": [] }));
+    harness.send("限制结果数");
+    let limited_prompt = harness.requests().last().expect("limited prompt").prompt.clone();
+    assert!(limited_prompt.contains("结果已截断"), "{limited_prompt}");
+    assert!(limited_prompt.contains("\"truncated\":true"), "{limited_prompt}");
+
+    // Depth-1 listing returns only the top-level directory entries and skips hidden/heavy dirs.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "depth": 1 }, "callId": "scan-list" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "列目录完成。", "operations": [] }));
+    harness.send("列出顶层条目");
+    let list_prompt = harness.requests().last().expect("list prompt").prompt.clone();
+    assert!(list_prompt.contains("\"path\":\"demo-a\",\"type\":\"dir\""), "{list_prompt}");
+    assert!(!list_prompt.contains("node_modules"), "{list_prompt}");
+    assert!(!list_prompt.contains(".git"), "{list_prompt}");
+
+    // Symlink escape is rejected without a new card or outside content.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": symlink_text }, "callId": "read-symlink" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "符号链接未读取。", "operations": [] }));
+    harness.send("读取符号链接");
+    let symlink_prompt = harness.requests().last().expect("symlink prompt").prompt.clone();
+    assert!(symlink_prompt.contains("符号链接"), "{symlink_prompt}");
+    assert!(!symlink_prompt.contains(sentinel), "{symlink_prompt}");
+
+    // Binary and oversized files return static errors without content.
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": binary_text }, "callId": "read-binary" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "二进制文件未读取。", "operations": [] }));
+    harness.send("读取二进制文件");
+    let binary_prompt = harness.requests().last().expect("binary prompt").prompt.clone();
+    assert!(
+        binary_prompt.contains("UTF-8") || binary_prompt.contains("二进制"),
+        "{binary_prompt}"
+    );
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": huge_text }, "callId": "read-huge" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "超大文件未读取。", "operations": [] }));
+    harness.send("读取超大文件");
+    let huge_prompt = harness.requests().last().expect("huge prompt").prompt.clone();
+    assert!(huge_prompt.contains("KB 只读上限"), "{huge_prompt}");
+
+    let events = events(&harness.data_dir);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["kind"] == json!("approval_requested"))
+            .count(),
+        1,
+        "only the first scan approval card was shown: {events:?}"
+    );
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .expect("events");
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .expect("audit");
+    let state_text = std::fs::read_to_string(harness.data_dir.join("superbot").join("state.json"))
+        .expect("state");
+    for (label, text) in [("events", events_text), ("audit", audit_text), ("state", state_text)] {
+        assert!(!text.contains(sentinel), "sentinel leaked into {label}");
+        assert!(!text.contains("root psd2svg line"), "content leaked into {label}");
+    }
+    let _ = outside_text;
+    harness.cleanup();
+}
+
+#[test]
+fn external_path_grants_are_runtime_only_and_cleared_on_restart() {
+    let harness = make("external-restart");
+    let projects = make_external_projects(&harness);
+    let readme = std::fs::canonicalize(projects.join("demo-a").join("README.md")).expect("readme");
+    let projects_text = path_string(&projects);
+    let readme_text = path_string(&readme);
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "restart-list" }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "已搜索。", "operations": [] }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索外部项目" }), START)
+        .expect("send");
+    assert!(wait_until(
+        || approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+        3_000
+    ));
+    let id = approval_card_matching(&harness, "允许访问工作区外目录", Some(&projects_text))
+        .expect("card")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    harness
+        .superbot
+        .command(json!({ "type": "decide", "id": id, "approve": true }), START + 1_000)
+        .expect("approve");
+    wait_idle(&harness.superbot, START + 1_000);
+    assert_eq!(
+        harness.snapshot()["approvalHistory"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    harness.superbot.shutdown();
+    let (backend2, _backend2) = LoopBackend::new();
+    let (reasoner2, requests2) = ScriptedReasoner::new();
+    let reasoner_trait2: Arc<dyn Reasoner> = reasoner2.clone();
+    let restarted = Superbot::new(
+        harness.data_dir.clone(),
+        backend2,
+        reasoner_trait2,
+        START + 2_000,
+    );
+    reasoner2.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.read", "arguments": { "path": readme_text }, "callId": "restart-read" }
+        ]
+    }));
+    reasoner2.push(json!({ "reply": "重启后重新授权并读取。", "operations": [] }));
+    restarted
+        .command(json!({ "type": "send", "text": "读取之前目录里的文件" }), START + 2_000)
+        .expect("send after restart");
+    assert!(
+        wait_until(
+            || {
+                restarted
+                    .snapshot(START + 2_000)
+                    .ok()
+                    .and_then(|snapshot| {
+                        snapshot["approvals"]
+                            .as_array()?
+                            .iter()
+                            .find(|approval| {
+                                approval["title"] == json!("允许读取工作区外文件")
+                                    && approval["preview"]
+                                        .as_str()
+                                        .is_some_and(|preview| preview.contains(&readme_text))
+                            })
+                            .cloned()
+                    })
+                    .is_some()
+            },
+            3_000
+        ),
+        "restarted session must ask for a new approval card"
+    );
+    let restarted_snapshot = restarted.snapshot(START + 2_000).expect("snapshot");
+    assert!(
+        !restarted_snapshot["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("PSD2SVG 0.15.0"))),
+        "restart must not read before a new approval: {restarted_snapshot}"
+    );
+    let card = restarted_snapshot["approvals"]
+        .as_array()
+        .expect("approvals")
+        .iter()
+        .find(|approval| approval["title"] == json!("允许读取工作区外文件"))
+        .cloned()
+        .expect("restart card");
+    let read_id = card["id"].as_str().expect("id").to_string();
+    restarted
+        .command(
+            json!({ "type": "decide", "id": read_id, "approve": true }),
+            START + 3_000,
+        )
+        .expect("approve after restart");
+    assert!(wait_until(
+        || restarted
+            .snapshot(START + 3_000)
+            .map(|snapshot| snapshot["busy"] == json!(false))
+            .unwrap_or(false),
+        5_000
+    ));
+    let final_prompt = requests2
+        .lock()
+        .unwrap()
+        .last()
+        .expect("final request")
+        .prompt
+        .clone();
+    assert!(final_prompt.contains("PSD2SVG 0.15.0"), "{final_prompt}");
+    let final_snapshot = restarted.snapshot(START + 3_000).expect("final snapshot");
+    assert_eq!(
+        final_snapshot["approvalHistory"].as_array().map(Vec::len),
+        Some(2),
+        "{final_snapshot}"
+    );
+    assert_eq!(final_snapshot["approvalHistory"][0]["decision"], json!("approved"));
+    assert_eq!(final_snapshot["approvalHistory"][1]["decision"], json!("approved"));
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&harness.root);
+}
+
+#[test]
+fn external_path_approval_expiry_stop_and_disable_do_not_read() {
+    // 1. Expiry: card drops with expired history/audit, nothing is read.
+    let expired = make("external-expire");
+    let projects = make_external_projects(&expired);
+    let projects_text = path_string(&projects);
+    expired.superbot.set_host_approval_gate(Arc::new(
+        SuperbotUiApprovalGate::with_ttl_ms(Arc::downgrade(&expired.superbot), 120),
+    ));
+    expired.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "expire-list" }
+        ]
+    }));
+    expired.reasoner.push(json!({ "reply": "授权过期，未读取。", "operations": [] }));
+    let started = Instant::now();
+    expired
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索外部目录" }), START)
+        .expect("send");
+    assert!(wait_until(
+        || expired
+            .superbot
+            .snapshot(START)
+            .map(|snapshot| snapshot["busy"] == json!(false))
+            .unwrap_or(false),
+        3_000
+    ));
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "short TTL external approval waited too long: {:?}",
+        started.elapsed()
+    );
+    let snapshot = expired.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    let history = snapshot["approvalHistory"].as_array().expect("history");
+    assert_eq!(history.len(), 1, "{snapshot}");
+    assert_eq!(history[0]["decision"], json!("expired"));
+    let prompt = expired.requests().last().expect("final").prompt.clone();
+    assert!(prompt.contains("审批已过期"), "{prompt}");
+    assert!(!prompt.contains("PSD2SVG 0.15.0"), "{prompt}");
+    assert!(!prompt.contains("demo-a/README.md"), "{prompt}");
+    assert!(
+        agent_lock(&expired.superbot)
+            .as_ref()
+            .is_some_and(|runtime| runtime.external_read_roots.is_empty()),
+        "expired approval must not record a runtime root"
+    );
+    let events = events(&expired.data_dir);
+    assert!(events.iter().any(|event| {
+        event["kind"] == json!("approval_decided") && event["payload"]["decision"] == json!("expired")
+    }));
+    let audit = audits(&expired.data_dir);
+    assert!(audit.iter().any(|entry| {
+        entry["tool"] == json!("workspace.list")
+            && entry["decision"] == json!("require_approval")
+            && entry["risk"] == json!("write")
+    }));
+    assert!(audit.iter().any(|entry| {
+        entry["tool"] == json!("workspace.list")
+            && entry["decision"] == json!("deny")
+            && entry["risk"] == json!("write")
+    }));
+    expired.cleanup();
+
+    // 2. Global user stop while waiting: wakes bounded, no read, no root.
+    let stopped = make("external-stop");
+    let projects = make_external_projects(&stopped);
+    let projects_text = path_string(&projects);
+    stopped.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "stop-list" }
+        ]
+    }));
+    stopped
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索外部目录" }), START)
+        .expect("send");
+    assert!(wait_until(
+        || approval_card_matching(&stopped, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+        3_000
+    ));
+    let started = Instant::now();
+    stopped
+        .superbot
+        .command(json!({ "type": "stop" }), START + 1_000)
+        .expect("stop");
+    wait_idle(&stopped.superbot, START + 1_000);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "external approval stop waited too long: {:?}",
+        started.elapsed()
+    );
+    let snapshot = stopped.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    assert!(snapshot["approvalHistory"].as_array().expect("history").is_empty());
+    assert!(role_texts(&snapshot, "assistant").is_empty());
+    assert!(role_texts(&snapshot, "system")
+        .iter()
+        .any(|line| line.contains("用户已停止本轮工具循环")));
+    assert!(
+        agent_lock(&stopped.superbot)
+            .as_ref()
+            .is_some_and(|runtime| runtime.external_read_roots.is_empty()),
+        "stopped approval must not record a runtime root"
+    );
+    stopped.cleanup();
+
+    // 3. Disable while waiting: wakes bounded without reading or cards left.
+    let disabled = make("external-disable");
+    let projects = make_external_projects(&disabled);
+    let projects_text = path_string(&projects);
+    disabled.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "workspace.list", "arguments": { "path": projects_text, "query": "psd2svg" }, "callId": "disable-list" }
+        ]
+    }));
+    disabled
+        .superbot
+        .command(json!({ "type": "send", "text": "搜索外部目录" }), START)
+        .expect("send");
+    assert!(wait_until(
+        || approval_card_matching(&disabled, "允许访问工作区外目录", Some(&projects_text)).is_some(),
+        3_000
+    ));
+    let started = Instant::now();
+    disabled
+        .superbot
+        .command(
+            json!({ "type": "configure", "enabled": false }),
+            START + 1_000,
+        )
+        .expect("disable");
+    wait_idle(&disabled.superbot, START + 1_000);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "external approval disable waited too long: {:?}",
+        started.elapsed()
+    );
+    let snapshot = disabled.snapshot();
+    assert!(snapshot["approvals"].as_array().expect("approvals").is_empty());
+    assert!(snapshot["approvalHistory"].as_array().expect("history").is_empty());
+    assert!(role_texts(&snapshot, "assistant").is_empty());
+    assert!(
+        agent_lock(&disabled.superbot)
+            .as_ref()
+            .is_some_and(|runtime| runtime.external_read_roots.is_empty()),
+        "disabled approval must not record a runtime root"
+    );
+    disabled.cleanup();
 }
