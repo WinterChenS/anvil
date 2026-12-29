@@ -400,6 +400,55 @@ function stopReasonsByRun(events: SessionEvent[]): Record<string, string> {
   return result
 }
 
+interface ActiveAutoRetry {
+  attempt: number | null
+  maxAttempts: number | null
+  message: string
+}
+
+/**
+ * The provider retry the live turn is still waiting on, if any.
+ *
+ * Pi clears an abandoned attempt's streamed text when it starts retrying; the
+ * notice explains that disappearance until the retry answers or ends.
+ */
+function activeAutoRetry(events: SessionEvent[]): ActiveAutoRetry | null {
+  let active: ActiveAutoRetry | null = null
+  const ordered = [...events].sort((left, right) => left.seq - right.seq)
+  for (const event of ordered) {
+    if (event.kind === 'unknown' && event.payload.type === 'auto_retry') {
+      const phase = typeof event.payload.phase === 'string' ? event.payload.phase : 'start'
+      if (phase === 'end') {
+        active = null
+        continue
+      }
+      active = {
+        attempt: typeof event.payload.attempt === 'number' ? event.payload.attempt : null,
+        maxAttempts:
+          typeof event.payload.maxAttempts === 'number' ? event.payload.maxAttempts : null,
+        message: typeof event.payload.message === 'string' ? event.payload.message.trim() : '',
+      }
+      continue
+    }
+    if (!active) continue
+    if (event.kind === 'text_delta') {
+      const delta = event.payload.delta
+      if (typeof delta === 'string' && delta !== '') active = null
+      continue
+    }
+    if (event.kind === 'message_completed' && event.payload.stopReason !== 'error') {
+      const text =
+        typeof event.payload.finalText === 'string'
+          ? event.payload.finalText
+          : typeof event.payload.text === 'string'
+            ? event.payload.text
+            : ''
+      if (text.trim() !== '') active = null
+    }
+  }
+  return active
+}
+
 function useRunDetail(
   sessionId: string | undefined,
   running: boolean,
@@ -2361,6 +2410,41 @@ export default function ChatPage() {
     for (const run of live.current?.runs ?? []) map.set(run.id, run.status)
     return map
   }, [live.current?.runs])
+  /**
+   * The provider errors stored on failed runs, so a failure stays visible
+   * after reload or switching conversations instead of only while the live
+   * failure card is in memory.
+   */
+  const runErrors = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const run of live.current?.runs ?? []) {
+      if (run.status !== 'failed') continue
+      const message = typeof run.error === 'string' ? run.error.trim() : ''
+      if (message !== '') map[run.id] = message
+    }
+    return map
+  }, [live.current?.runs])
+  /** Stored failure cards, minus the run whose live failure card is already shown. */
+  const persistedRunErrors = useMemo(() => {
+    const failure = live.turnFailure
+    if (!failure) return runErrors
+    let liveRunId = failure.runId ?? ''
+    if (!liveRunId) {
+      const match = [...(live.current?.runs ?? [])]
+        .reverse()
+        .find(
+          (run) =>
+            run.status === 'failed' &&
+            typeof run.error === 'string' &&
+            run.error.trim() === failure.message.trim(),
+        )
+      liveRunId = match?.id ?? ''
+    }
+    if (!liveRunId || !(liveRunId in runErrors)) return runErrors
+    const rest = { ...runErrors }
+    delete rest[liveRunId]
+    return rest
+  }, [runErrors, live.turnFailure, live.current?.runs])
   // The stored answer for each run, read once per detail update instead of
   // rescanning every message on every streamed token.
   const answersByRun = useMemo(() => {
@@ -2450,7 +2534,7 @@ export default function ChatPage() {
         // A turn still streaming is drawn by the live bubble; a second copy
         // here would show the same cards twice.
         streamingRunIds.has(runId) ||
-        (partsWithAnswer[runId]?.length ?? 0) === 0
+        ((partsWithAnswer[runId]?.length ?? 0) === 0 && !persistedRunErrors[runId])
       ) {
         continue
       }
@@ -2470,7 +2554,7 @@ export default function ChatPage() {
       })
     }
     return rows
-  }, [visibleMessages, partsWithAnswer, streamingRunIds])
+  }, [visibleMessages, partsWithAnswer, streamingRunIds, persistedRunErrors])
 
   // Keep an empty tail at the end of the column whose height is exactly the
   // room the newest question needs to reach the top of the viewport. With that
@@ -3997,6 +4081,7 @@ export default function ChatPage() {
                       disclosure={liveDisclosure}
                       sources={live.rail?.sources.length ?? 0}
                       stopReason={runId ? stopReasons[runId] : undefined}
+                      runFailure={runId ? persistedRunErrors[runId] : undefined}
                       files={runId ? filesByRun[runId] : undefined}
                       usage={runId ? usageByRun[runId] : undefined}
                       showUsage={showUsage}
@@ -4350,6 +4435,7 @@ const TranscriptRow = memo(function TranscriptRow({
   disclosure,
   sources,
   stopReason,
+  runFailure,
   files,
   usage,
   showUsage,
@@ -4370,6 +4456,8 @@ const TranscriptRow = memo(function TranscriptRow({
   disclosure: DisclosureApi
   sources: number
   stopReason?: string
+  /** The stored provider error when this run failed; rendered as a card. */
+  runFailure?: string
   files?: { path: string; relative: string; bytes: number }[]
   usage?: TurnUsage
   showUsage: boolean
@@ -4524,6 +4612,7 @@ const TranscriptRow = memo(function TranscriptRow({
             {note}
           </p>
         ) : null}
+        {runFailure ? <FailureCard testId="chat-run-failure" message={runFailure} /> : null}
       </div>
       {/* The count stays under the answer after the turn is written; it used
           to exist only in the streaming bubble and vanished the moment the
@@ -6856,6 +6945,42 @@ export function ContextChips({ meta }: { meta?: Record<string, unknown> }) {
   )
 }
 
+/** One provider/run failure card. Live and stored failures share it so the
+ * message reads the same before and after a reload. */
+function FailureCard({
+  testId,
+  message,
+  onRetry,
+}: {
+  testId: string
+  message: string
+  onRetry?: () => void
+}) {
+  const { t } = useI18n()
+  const detail = message.trim() || t('chat.live.failure')
+  return (
+    <section
+      className="chat-state-card chat-tone-danger"
+      role="alert"
+      aria-label={t('chat.live.failure')}
+      data-testid={testId}
+    >
+      <span className="chat-state-icon">
+        <Icon name="alert" size={14} />
+      </span>
+      <div className="chat-state-copy">
+        <b>{t('chat.live.failure')}</b>
+        <span>{detail}</span>
+      </div>
+      {onRetry ? (
+        <button type="button" className="chat-btn chat-btn-sm" onClick={onRetry}>
+          {t('chat.live.retry')}
+        </button>
+      ) : null}
+    </section>
+  )
+}
+
 /**
  * The live turn's timeline, rendered with the prototype's thinking / tool /
  * confirmation / state vocabulary. Every stage is derived from an event the
@@ -6962,6 +7087,13 @@ function LiveTurnTimeline({
     }
   }
 
+  const retrying = running ? activeAutoRetry(events) : null
+  const retryTitle = retrying
+    ? retrying.attempt !== null && retrying.maxAttempts !== null
+      ? t('chat.live.retrying', { attempt: retrying.attempt, max: retrying.maxAttempts })
+      : t('chat.live.retryingPlain')
+    : ''
+
   // Summed, not "the last usage event": a turn with tool calls is several model
   // requests, and each one is billed. The previous code read `inputTokens` and
   // fell back to `totalTokens` (so input looked plausible) while no runtime
@@ -7008,6 +7140,22 @@ function LiveTurnTimeline({
               </span>
             </div>
           ) : null}
+          {retrying ? (
+            <section
+              className="chat-state-card chat-tone-warn"
+              role="status"
+              aria-label={retryTitle}
+              data-testid="chat-live-retry"
+            >
+              <span className="chat-state-icon">
+                <Icon name="alert" size={14} />
+              </span>
+              <div className="chat-state-copy">
+                <b>{retryTitle}</b>
+                {retrying.message ? <span>{retrying.message}</span> : null}
+              </div>
+            </section>
+          ) : null}
           <div className="chat-msg-meta">
             <span>
               {elapsed < 60
@@ -7030,23 +7178,7 @@ function LiveTurnTimeline({
           the question, so pressing "allow" would look like a dead button. */}
       {pending && running ? <ApprovalCard request={pending} onDecision={onApprove} /> : null}
       {failure ? (
-        <section
-          className="chat-state-card chat-tone-danger"
-          role="alert"
-          aria-label={t('chat.live.failure')}
-          data-testid="chat-live-failure"
-        >
-          <span className="chat-state-icon">
-            <Icon name="alert" size={14} />
-          </span>
-          <div className="chat-state-copy">
-            <b>{t('chat.live.failure')}</b>
-            <span>{failure.message}</span>
-          </div>
-          <button type="button" className="chat-btn chat-btn-sm" onClick={onRetry}>
-            {t('chat.live.retry')}
-          </button>
-        </section>
+        <FailureCard testId="chat-live-failure" message={failure.message} onRetry={onRetry} />
       ) : null}
     </>
   )

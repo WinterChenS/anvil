@@ -215,6 +215,10 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.live.errorTitle` | 会话读取失败 | Could not load sessions |
 | `chat.live.noModel` | 尚未启用模型 | No model enabled |
 | `chat.live.modelQueued` | 已选择新模型，当前回合结束后自动切换 | New model selected: it switches automatically when this turn ends. |
+| `chat.live.retry` | 重试 | Retry |
+| `chat.live.failure` | 本轮未能完成 | The turn did not finish |
+| `chat.live.retrying` | 模型请求失败，正在重试（{attempt}/{max}） | The model request failed — retrying ({attempt}/{max}) |
+| `chat.live.retryingPlain` | 模型请求失败，正在重试… | The model request failed — retrying… |
 | `chat.model.none` | 未选择模型 | No model selected |
 | `chat.sampleBanner` | 原型样例数据 · 仅用于设计对照，不是真实状态 | Prototype sample data · design reference only, not a real state |
 | `chat.badge.clarification` | 1 项待澄清 | 1 clarification |

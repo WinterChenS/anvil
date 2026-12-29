@@ -83,6 +83,32 @@ export type TurnFailureKind = 'failed' | 'error'
 export interface TurnFailure {
   kind: TurnFailureKind
   message: string
+  /**
+   * The ledger run this failure belongs to. Keeps the live card and the
+   * stored failure card from both rendering for the same run.
+   */
+  runId?: string
+}
+
+/** Failure carried by a terminal ledger row, or null when it ended cleanly or by a stop. */
+function terminalFailureOf(event: SessionEvent | null): TurnFailure | null {
+  if (!event) return null
+  const payload = (event.payload ?? {}) as Record<string, unknown>
+  const status = typeof payload.status === 'string' ? payload.status : 'completed'
+  if (status !== 'failed') return null
+  const raw = typeof payload.error === 'string' ? payload.error.trim() : ''
+  return {
+    kind: 'failed',
+    message: raw !== '' ? raw : 'the turn failed',
+    ...(event.runId ? { runId: event.runId } : {}),
+  }
+}
+
+/** Whether a terminal ledger row records a user/runtime stop rather than a failure. */
+function terminalIsStopped(event: SessionEvent | null): boolean {
+  if (!event) return false
+  const payload = (event.payload ?? {}) as Record<string, unknown>
+  return event.kind === 'aborted' || payload.status === 'aborted'
 }
 
 export type ChatStatus = 'unavailable' | 'loading' | 'ready' | 'error'
@@ -1150,12 +1176,16 @@ export function buildTurnParts(
       // re-streams the whole answer with different chunk boundaries. Keeping
       // both weaves the answer into itself — the duplicated-transcript bug.
       // Drop everything the failed attempt produced and start the retry clean.
-      // The event is recorded in the ledger as `unknown` with this marker so a
-      // replayed session is repaired the same way as a live stream.
-      reasoning = ''
-      reasoningKey = ''
-      answer = ''
-      answerKey = ''
+      // The end-of-retry success event belongs to the answer that was just
+      // streamed, so it must NOT wipe that answer.
+      const phase = typeof event.payload.phase === 'string' ? event.payload.phase : 'start'
+      const retrySucceeded = phase === 'end' && event.payload.success === true
+      if (!retrySucceeded) {
+        reasoning = ''
+        reasoningKey = ''
+        answer = ''
+        answerKey = ''
+      }
       continue
     }
   }
@@ -2036,14 +2066,7 @@ export function useChatSession({
       // write into the view they moved to.
       if (!ownsView()) return
 
-      const payload = (terminal?.payload ?? {}) as Record<string, unknown>
-      const status = typeof payload.status === 'string' ? payload.status : 'completed'
-      let failure: TurnFailure | null = null
-      if (status === 'failed') {
-        failure = { kind: 'failed', message: String(payload.error ?? 'the turn failed') }
-      } else if (status === 'aborted') {
-        failure = { kind: 'failed', message: 'the turn was stopped' }
-      }
+      let failure: TurnFailure | null = terminalFailureOf(terminal)
 
       let finishedModel = ''
       try {
@@ -2052,6 +2075,22 @@ export function useChatSession({
         // Cache the finished ledger even if the reader is elsewhere, so a
         // later switch shows the answer immediately rather than a stale copy.
         writeDetail(sessionId, detail)
+        if (failure) {
+          const current = failure
+          const failedRun = detail.runs.find(
+            (item) => item.id === (terminal?.runId ?? current.runId),
+          )
+          const runError = typeof failedRun?.error === 'string' ? failedRun.error.trim() : ''
+          const message =
+            runError !== '' && (current.message === 'the turn failed' || current.message.trim() === '')
+              ? runError
+              : current.message
+          failure = {
+            ...current,
+            message,
+            ...(failedRun?.id ? { runId: failedRun.id } : {}),
+          }
+        }
         const nextRunning = detail.runs.find((item) => item.status === 'running')
         if (nextRunning) {
           // Another run (a worker wake or a scheduled fire) started before
@@ -2365,6 +2404,9 @@ export function useChatSession({
       // page used to keep its live bubble and disable the composer until the
       // reader switched conversations. Race the command against the event.
       let releaseTerminal: (() => void) | null = null
+      // Held in an array: the poll writes it from an async closure, and a bare
+      // `let` was narrowed to `null` across that boundary by the type checker.
+      const terminalEvents: SessionEvent[] = []
       const terminal = new Promise<void>((resolve) => {
         releaseTerminal = resolve
       })
@@ -2384,12 +2426,14 @@ export function useChatSession({
                 // The turn's parts and approval cards come from the same
                 // stream; keeping the batch lets the page render them without
                 // a second read and without re-deriving text.
-                const finished = fresh.some(
-                  (event) =>
-                    event.kind === 'turn_completed' || event.kind === 'aborted',
-                )
-                appendTimeline(sessionId, fresh, !finished)
-                if (finished) {
+                const finishedEvent =
+                  fresh.find(
+                    (event) =>
+                      event.kind === 'turn_completed' || event.kind === 'aborted',
+                  ) ?? null
+                appendTimeline(sessionId, fresh, finishedEvent === null)
+                if (finishedEvent) {
+                  terminalEvents[0] = terminalEvents[0] ?? finishedEvent
                   releaseTerminal?.()
                 }
               }
@@ -2455,6 +2499,7 @@ export function useChatSession({
       )
       let failure: string | null = null
       let outcome: TurnFailure | null = null
+      let turnRunId = ''
       // A stop is not a failed turn: the reader asked for the partial work to
       // stay on screen. The runtime keeps the text it already produced and so
       // must this page.
@@ -2470,16 +2515,37 @@ export function useChatSession({
           sendPromise,
           terminal.then(() => null),
         ])
+        const ended = terminalEvents[0] ?? null
+        turnRunId = report?.runId || ended?.runId || activeRunId.current || ''
+        const fromTerminal = terminalFailureOf(ended)
         if (report?.status === 'failed') {
-          failure = report.error ?? 'the turn failed'
-          outcome = { kind: 'failed', message: failure }
+          failure = report.error ?? fromTerminal?.message ?? 'the turn failed'
+          outcome = {
+            kind: 'failed',
+            message: failure,
+            ...(report.runId || ended?.runId
+              ? { runId: report.runId || (ended?.runId ?? '') }
+              : {}),
+          }
         } else if (report?.status === 'aborted') {
+          stopped = true
+        } else if (fromTerminal) {
+          // The terminal ledger row won the race (or the send response lost
+          // its payload): its provider error is still the turn's failure.
+          failure = fromTerminal.message
+          outcome = fromTerminal
+        } else if (terminalIsStopped(ended)) {
           stopped = true
         }
       } catch (cause) {
         failure = describeSessionError(cause)
-        outcome = { kind: 'error', message: failure }
+        outcome = {
+          kind: 'error',
+          message: failure,
+          ...(terminalEvents[0]?.runId ? { runId: terminalEvents[0].runId } : {}),
+        }
       } finally {
+        if (!turnRunId) turnRunId = terminalEvents[0]?.runId || activeRunId.current || ''
         stop = true
         warmStop = true
         // These auxiliary reads only ever paint the live view while their stop
@@ -2506,6 +2572,26 @@ export function useChatSession({
         finalModel = detail.session.model
         // Keep the cache current even while another conversation is on screen.
         writeDetail(sessionId, detail)
+        // Last line of defence: if neither the send report nor the terminal
+        // row named the error, the failed run stored in the ledger does.
+        const failedRun = turnRunId
+          ? detail.runs.find((item) => item.id === turnRunId && item.status === 'failed')
+          : undefined
+        if (!stopped && failedRun) {
+          const runError = typeof failedRun.error === 'string' ? failedRun.error.trim() : ''
+          if (
+            runError !== '' &&
+            (!outcome || outcome.message.trim() === '' || outcome.message === 'the turn failed')
+          ) {
+            failure = runError
+            outcome = { kind: 'failed', message: runError, runId: failedRun.id }
+          } else if (!outcome) {
+            failure = runError || 'the turn failed'
+            outcome = { kind: 'failed', message: failure, runId: failedRun.id }
+          } else {
+            outcome = { ...outcome, runId: outcome.runId ?? failedRun.id }
+          }
+        }
         const nextRunning = detail.runs.find((item) => item.status === 'running')
         if (nextRunning) {
           // A worker wake or a scheduled fire claimed the session before this
@@ -2604,16 +2690,7 @@ export function useChatSession({
         setTurnEvents([])
         setRunningSession((value) => (value === sessionId ? null : value))
         setTurnStartedAt(null)
-        const payload = (terminal.payload ?? {}) as Record<string, unknown>
-        const status = typeof payload.status === 'string' ? payload.status : 'completed'
-        if (status === 'failed') {
-          setTurnFailure({
-            kind: 'failed',
-            message: String(payload.error ?? 'the turn failed'),
-          })
-        } else if (status === 'aborted') {
-          setTurnFailure({ kind: 'failed', message: 'the turn was stopped' })
-        }
+        setTurnFailure(terminalFailureOf(terminal))
         void latestSessionSeq(sessionId)
           .then((latest) => {
             if (mounted.current && typeof latest === 'number' && Number.isFinite(latest)) {

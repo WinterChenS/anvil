@@ -760,6 +760,13 @@ impl SessionAdapter for PiAdapter {
         // token arrives, and the only record of the reason is `auto_retry_start`.
         // Keep that message for the failure text when the run ends.
         let mut retry_error: Option<String> = None;
+        // A retry cycle that ended unsuccessfully (`auto_retry_end`).
+        let mut retry_final_error: Option<String> = None;
+        // The final assistant turn's own stop reason. Pi reports a provider
+        // failure (429, 5xx, refused credentials) as an assistant message with
+        // `stopReason: "error"` and still exits 0 after `agent_settled`; without
+        // tracking it here the turn looked completed with no answer.
+        let mut turn_error: Option<String> = None;
         let mut settled = false;
 
         while !settled {
@@ -824,12 +831,60 @@ impl SessionAdapter for PiAdapter {
                         }
                         continue;
                     }
-                    // Recorded for the failure text; it does not move the
-                    // silence deadline.
-                    if value.get("type").and_then(Value::as_str) == Some("auto_retry_start")
-                        && let Some(message) = value.get("errorMessage").and_then(Value::as_str)
-                    {
-                        retry_error = Some(message.to_string());
+                    // Retry and final-turn state. Recorded for the failure text;
+                    // none of these move the silence deadline.
+                    match value.get("type").and_then(Value::as_str) {
+                        Some("auto_retry_start") => {
+                            retry_final_error = None;
+                            if let Some(message) = value
+                                .get("errorMessage")
+                                .and_then(Value::as_str)
+                                .and_then(provider_error_text)
+                            {
+                                retry_error = Some(message);
+                            }
+                        }
+                        Some("auto_retry_end") => {
+                            let success = value
+                                .get("success")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if success {
+                                retry_final_error = None;
+                                turn_error = None;
+                            } else {
+                                retry_final_error = value
+                                    .get("finalError")
+                                    .and_then(Value::as_str)
+                                    .and_then(provider_error_text)
+                                    .or_else(|| retry_error.clone())
+                                    .or_else(|| Some(DEFAULT_PROVIDER_ERROR.to_string()));
+                            }
+                        }
+                        Some("turn_end") => {
+                            let message = value.get("message");
+                            let stop = message
+                                .and_then(|message| message.get("stopReason"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if stop == "error" {
+                                turn_error = Some(
+                                    message
+                                        .and_then(|message| message.get("errorMessage"))
+                                        .and_then(Value::as_str)
+                                        .and_then(provider_error_text)
+                                        .or_else(|| retry_error.clone())
+                                        .or_else(|| retry_final_error.clone())
+                                        .unwrap_or_else(|| DEFAULT_PROVIDER_ERROR.to_string()),
+                                );
+                            } else {
+                                // A later clean turn (including the answer a retry
+                                // produced) supersedes an earlier failed attempt.
+                                turn_error = None;
+                                retry_final_error = None;
+                            }
+                        }
+                        _ => {}
                     }
                     // An extension asked the user something. pi blocks until the
                     // answer is written back, so the request has to reach the
@@ -965,6 +1020,10 @@ impl SessionAdapter for PiAdapter {
             .lock()
             .map(|text| text.trim().to_string())
             .unwrap_or_default();
+        // The provider error the final assistant turn ended with, if any. A
+        // successful retry cleared it; a failed one keeps the provider's own
+        // message rather than the bare process exit.
+        let provider_error = turn_error.clone().or_else(|| retry_final_error.clone());
 
         if let Some(failure) = failure {
             return Ok(RunOutcome {
@@ -981,13 +1040,27 @@ impl SessionAdapter for PiAdapter {
                 text,
                 // The exit code alone says nothing actionable; the provider's own
                 // message is what the page can show.
-                error: Some(retry_error.clone().unwrap_or_else(|| {
-                    if stderr_tail.is_empty() {
-                        format!("pi exited with {status}")
-                    } else {
-                        last_line(&stderr_tail)
-                    }
-                })),
+                error: Some(
+                    provider_error
+                        .clone()
+                        .or_else(|| retry_error.clone())
+                        .unwrap_or_else(|| {
+                            if stderr_tail.is_empty() {
+                                format!("pi exited with {status}")
+                            } else {
+                                last_line(&stderr_tail)
+                            }
+                        }),
+                ),
+                usage,
+                native_id: None,
+            });
+        }
+        if let Some(error) = provider_error {
+            return Ok(RunOutcome {
+                status: RunStatus::Failed,
+                text,
+                error: Some(error),
                 usage,
                 native_id: None,
             });
@@ -1440,6 +1513,46 @@ fn last_line(text: &str) -> String {
         .unwrap_or_else(|| "pi exited without a message".to_string())
 }
 
+/// Longest provider error shown or stored. A gateway can echo a whole HTML
+/// error page; the page needs the first readable sentence, not the dump.
+const MAX_PROVIDER_ERROR_CHARS: usize = 600;
+
+/// Non-empty fallback when pi says the turn failed without giving a reason.
+const DEFAULT_PROVIDER_ERROR: &str = "the model returned an error";
+
+/// Provider error text as the page should show it: single-line, bounded and
+/// without credentials. A 429/5xx message is kept verbatim so the reader can
+/// tell what happened.
+fn provider_error_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let masked = crate::audit::mask_text(trimmed);
+    let mut words: Vec<&str> = Vec::new();
+    let mut previous_was_bearer = false;
+    for word in masked.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        let looks_like_key = (previous_was_bearer && word.len() > 8)
+            || (word.len() > 12
+                && ["sk-", "pk-", "gsk-", "xai-"]
+                    .iter()
+                    .any(|prefix| lower.starts_with(prefix)));
+        words.push(if looks_like_key { "[redacted]" } else { word });
+        previous_was_bearer = lower == "bearer" || lower == "authorization";
+    }
+    let collapsed = words.join(" ");
+    let bounded: String = collapsed.chars().take(MAX_PROVIDER_ERROR_CHARS).collect();
+    if bounded.trim().is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() > MAX_PROVIDER_ERROR_CHARS {
+        Some(format!("{bounded}…"))
+    } else {
+        Some(bounded)
+    }
+}
+
 fn parse_line(line: &str) -> Option<Value> {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
@@ -1689,10 +1802,20 @@ fn translate_with_capabilities(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            events.push(AdapterEvent::new(
-                EventKind::MessageCompleted,
-                serde_json::json!({ "text": text, "finalText": text, "stopReason": stop, "rawStopReason": raw }),
-            ));
+            let error_message = message
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .and_then(provider_error_text);
+            let mut payload = serde_json::json!({
+                "text": text,
+                "finalText": text,
+                "stopReason": stop,
+                "rawStopReason": raw,
+            });
+            if let Some(error_message) = error_message {
+                payload["errorMessage"] = Value::String(error_message);
+            }
+            events.push(AdapterEvent::new(EventKind::MessageCompleted, payload));
             if !usage.is_null() {
                 events.push(AdapterEvent::new(
                     EventKind::Usage,
@@ -1860,9 +1983,33 @@ fn translate_with_capabilities(
             EventKind::Unknown,
             serde_json::json!({
                 "type": "auto_retry",
+                "phase": "start",
                 "attempt": value.get("attempt").cloned().unwrap_or(Value::Null),
                 "maxAttempts": value.get("maxAttempts").cloned().unwrap_or(Value::Null),
-                "message": value.get("errorMessage").cloned().unwrap_or(Value::Null),
+                "message": value
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .and_then(provider_error_text)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
+            }),
+        )),
+        // The end of one retry cycle: success hides the retry notice, failure
+        // carries pi's final error. Both used to collapse into an opaque
+        // unknown event and lose the fields.
+        "auto_retry_end" => events.push(AdapterEvent::new(
+            EventKind::Unknown,
+            serde_json::json!({
+                "type": "auto_retry",
+                "phase": "end",
+                "success": value.get("success").and_then(Value::as_bool).unwrap_or(false),
+                "attempt": value.get("attempt").cloned().unwrap_or(Value::Null),
+                "finalError": value
+                    .get("finalError")
+                    .and_then(Value::as_str)
+                    .and_then(provider_error_text)
+                    .map(Value::String)
+                    .unwrap_or(Value::Null),
             }),
         )),
         "" => {}
@@ -2703,11 +2850,202 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::Unknown);
         assert_eq!(events[0].payload["type"], "auto_retry");
+        assert_eq!(events[0].payload["phase"], "start");
         assert_eq!(
             events[0].payload["message"],
             "502: sign in with a browser instead"
         );
         assert_eq!(events[0].payload["maxAttempts"], 3);
+    }
+
+    #[test]
+    fn a_provider_retry_end_keeps_its_phase_result_and_final_error() {
+        let failed = translate(&serde_json::json!({
+            "type": "auto_retry_end",
+            "success": false,
+            "attempt": 3,
+            "finalError": "429 Too Many Requests: rate limit exceeded"
+        }));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].kind, EventKind::Unknown);
+        assert_eq!(failed[0].payload["type"], "auto_retry");
+        assert_eq!(failed[0].payload["phase"], "end");
+        assert_eq!(failed[0].payload["success"], false);
+        assert_eq!(failed[0].payload["attempt"], 3);
+        assert_eq!(
+            failed[0].payload["finalError"],
+            "429 Too Many Requests: rate limit exceeded"
+        );
+
+        let succeeded = translate(&serde_json::json!({
+            "type": "auto_retry_end",
+            "success": true,
+            "attempt": 1
+        }));
+        assert_eq!(succeeded[0].payload["phase"], "end");
+        assert_eq!(succeeded[0].payload["success"], true);
+        assert!(succeeded[0].payload["finalError"].is_null());
+    }
+
+    #[test]
+    fn turn_end_error_keeps_the_provider_message_without_secrets() {
+        let events = translate(&serde_json::json!({
+            "type": "turn_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": "429 Too Many Requests: api_key=sk-live-secretvalue123"
+            }
+        }));
+        let done = events
+            .iter()
+            .find(|event| event.kind == EventKind::MessageCompleted)
+            .expect("message completed");
+        assert_eq!(done.payload["stopReason"], "error");
+        let message = done.payload["errorMessage"].as_str().expect("errorMessage");
+        assert!(message.contains("429 Too Many Requests"), "{message}");
+        assert!(!message.contains("sk-live-secretvalue123"), "{message}");
+    }
+
+    #[cfg(unix)]
+    fn scripted_pi(
+        name: &str,
+        lines: &[&str],
+    ) -> (PiAdapter, SessionContext, OpenedSession, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "anvil-pi-fake-{name}-{}-{}",
+            std::process::id(),
+            crate::clock::unix_millis()
+        ));
+        let state_dir = root.join("state");
+        let cwd = state_dir.join("sess-1");
+        std::fs::create_dir_all(&cwd).expect("session dir");
+        let script = root.join("pi-fake.sh");
+        let mut body = String::from("#!/bin/sh\nread line\ncat <<'PI_EVENTS'\n");
+        for line in lines {
+            body.push_str(line);
+            body.push('\n');
+        }
+        body.push_str("PI_EVENTS\nexit 0\n");
+        std::fs::write(&script, body).expect("write fake pi");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake pi");
+        let adapter = PiAdapter::new(Some(script));
+        let context = SessionContext {
+            state_dir,
+            run_timeout: Some(Duration::from_secs(15)),
+        };
+        let opened = OpenedSession {
+            runtime_id: ID.to_string(),
+            native_id: "sess-1".into(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            ..OpenedSession::default()
+        };
+        (adapter, context, opened, root)
+    }
+
+    #[cfg(unix)]
+    fn run_scripted_pi(name: &str, lines: &[&str]) -> (RunOutcome, Vec<AdapterEvent>) {
+        let (adapter, context, opened, root) = scripted_pi(name, lines);
+        let turn = Turn::text("hi");
+        let cancel = Cancel::new();
+        let mut captured = Vec::new();
+        let outcome = {
+            let mut sink = |event: AdapterEvent| captured.push(event);
+            adapter
+                .send_turn(&context, &opened, &turn, &cancel, &mut sink)
+                .expect("scripted pi run")
+        };
+        let _ = std::fs::remove_dir_all(&root);
+        (outcome, captured)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_final_provider_error_fails_the_turn_even_when_pi_exits_zero() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 Too Many Requests: retry later"}}"#,
+            r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"errorMessage":"429 Too Many Requests: retry later"}"#,
+            r#"{"type":"auto_retry_end","success":false,"attempt":3,"finalError":"429 Too Many Requests: retry later"}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let (outcome, captured) = run_scripted_pi("final-error", &lines);
+        assert_eq!(outcome.status, RunStatus::Failed, "{outcome:?}");
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("429 Too Many Requests"), "{error}");
+        assert!(outcome.text.is_empty(), "{:?}", outcome.text);
+        let retries: Vec<&AdapterEvent> = captured
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::Unknown && event.payload["type"] == "auto_retry"
+            })
+            .collect();
+        assert_eq!(retries.len(), 2);
+        assert_eq!(retries[0].payload["phase"], "start");
+        assert_eq!(retries[0].payload["message"], "429 Too Many Requests: retry later");
+        assert_eq!(retries[1].payload["phase"], "end");
+        assert_eq!(retries[1].payload["success"], false);
+        assert_eq!(retries[1].payload["finalError"], "429 Too Many Requests: retry later");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_retry_returns_completed_with_the_final_text() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 Too Many Requests"}}"#,
+            r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":3,"errorMessage":"429 Too Many Requests"}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}],"stopReason":"stop","usage":{"totalTokens":9}}}"#,
+            r#"{"type":"auto_retry_end","success":true,"attempt":1}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let (outcome, captured) = run_scripted_pi("retry-success", &lines);
+        assert_eq!(outcome.status, RunStatus::Completed, "{outcome:?}");
+        assert_eq!(outcome.text, "final answer");
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(outcome.usage.is_some());
+        let retry_end = captured
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::Unknown
+                    && event.payload["type"] == "auto_retry"
+                    && event.payload["phase"] == "end"
+            })
+            .expect("auto_retry end event");
+        assert_eq!(retry_end.payload["success"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_final_error_without_its_own_message_uses_the_retry_reason() {
+        let lines = [
+            r#"{"type":"auto_retry_start","attempt":1,"maxAttempts":2,"errorMessage":"503 service unavailable"}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"error"}}"#,
+            r#"{"type":"auto_retry_end","success":false,"attempt":2,"finalError":"503 service unavailable"}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let (outcome, _captured) = run_scripted_pi("fallback-error", &lines);
+        assert_eq!(outcome.status, RunStatus::Failed, "{outcome:?}");
+        assert_eq!(outcome.error.as_deref(), Some("503 service unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_truncated_turn_still_completes() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"half"}],"stopReason":"length","rawStopReason":"max_tokens","usage":{"totalTokens":7}}}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let (outcome, captured) = run_scripted_pi("truncated", &lines);
+        assert_eq!(outcome.status, RunStatus::Completed, "{outcome:?}");
+        assert_eq!(outcome.text, "half");
+        assert!(outcome.error.is_none());
+        let done = captured
+            .iter()
+            .find(|event| event.kind == EventKind::MessageCompleted)
+            .expect("message completed");
+        assert_eq!(done.payload["stopReason"], "length");
     }
 
     #[test]

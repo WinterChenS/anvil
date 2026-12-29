@@ -137,4 +137,32 @@ describe('streaming through a pi auto-retry', () => {
     expect(parts[0]).toMatchObject({ kind: 'thinking', text: '重试后的思路' })
     expect(parts[1]).toMatchObject({ kind: 'text', text: '答案' })
   })
+
+  // pi emits auto_retry_end after the retried answer has already streamed.
+  // Clearing on the success end event would wipe the answer it just produced.
+  it('keeps the retried answer when auto_retry_end reports success', () => {
+    const events = [
+      delta(1, '第一次的半截'),
+      ev(2, 'unknown', {
+        type: 'auto_retry',
+        phase: 'start',
+        attempt: 1,
+        maxAttempts: 3,
+        message: '429 Too Many Requests',
+      }),
+      delta(3, '重试后的完整答案'),
+      ev(4, 'unknown', {
+        type: 'auto_retry',
+        phase: 'end',
+        success: true,
+        attempt: 1,
+        finalError: null,
+      }),
+    ]
+    const text = buildTurnParts(events, 'r')
+      .filter((part) => part.kind === 'text')
+      .map((part) => (part.kind === 'text' ? part.text : ''))
+      .join('')
+    expect(text).toBe('重试后的完整答案')
+  })
 })
