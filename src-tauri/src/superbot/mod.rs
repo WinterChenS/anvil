@@ -3038,7 +3038,8 @@ impl Superbot {
                 return true;
             }
         }
-        let body = pi::strip_code_fence(text.trim());
+        let normalized = pi::normalize_model_output(text);
+        let body = pi::strip_code_fence(normalized.trim());
         let value: Value = match serde_json::from_str(body) {
             Ok(value) => value,
             Err(error) => {

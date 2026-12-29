@@ -184,6 +184,13 @@ impl ScriptedReasoner {
             .push_back(Script::Text(Ok(value.to_string())));
     }
 
+    fn push_text(&self, text: impl Into<String>) {
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(Script::Text(Ok(text.into())));
+    }
+
     fn push_blocked(
         &self,
         entered: mpsc::Sender<()>,
@@ -5878,5 +5885,372 @@ fn steering_prompt_uses_sanitized_credential_copy_not_plaintext() {
     );
     assert_eq!(role_texts(&snapshot, "assistant"), vec!["已按补充的安全信息继续登录。"]);
     assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    harness.cleanup();
+}
+
+// ───────────────────────── DSML tool-call fallback (MODEL-DSML-01) ─────────────────────────
+
+const DSML_MARK: &str = "\u{FF5C}DSML\u{FF5C}";
+
+fn dsml_calls_markup(root: &str, invokes: &[String]) -> String {
+    format!(
+        "<{DSML_MARK} {root}>\n{}\n</{DSML_MARK} {root}>",
+        invokes.join("\n")
+    )
+}
+
+fn dsml_invoke_markup(name: &str, params: &str) -> String {
+    format!("<{DSML_MARK} invoke name=\"{name}\">\n{params}\n</{DSML_MARK} invoke>")
+}
+
+fn dsml_param_markup(name: &str, string: Option<bool>, value: &str) -> String {
+    let attr = match string {
+        Some(true) => " string=\"true\"",
+        Some(false) => " string=\"false\"",
+        None => "",
+    };
+    format!("<{DSML_MARK} parameter name=\"{name}\"{attr}>{value}</{DSML_MARK} parameter>")
+}
+
+fn assert_no_dsml_leak(label: &str, serialized: &str) {
+    for needle in [DSML_MARK, "<invoke", "<parameter", "DSML"] {
+        assert!(
+            !serialized.contains(needle),
+            "{label} leaked {needle}: {serialized}"
+        );
+    }
+}
+
+#[test]
+fn dsml_pseudo_tool_call_executes_direct_browser_open_without_system_error() {
+    let harness = make("dsml-pseudo-open");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let url = "http://127.0.0.1:64792/login?next=/logs";
+    let arguments = json!({ "url": url });
+    let sample = format!(
+        "\n\n<{DSML_MARK} calls>\n<{DSML_MARK} invoke name=\"tool_calls\">\n<{DSML_MARK} parameter name=\"arguments\" string=\"false\">{arguments}</{DSML_MARK} parameter>\n<{DSML_MARK} parameter name=\"name\" string=\"true\">browser.open</{DSML_MARK} parameter>\n</{DSML_MARK} invoke>\n</{DSML_MARK} calls>"
+    );
+    harness.reasoner.push_text(sample);
+    harness.reasoner.push(json!({
+        "reply": "已打开登录页面。",
+        "operations": []
+    }));
+
+    harness.send("打开测试页面");
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "browser.open");
+    assert_eq!(calls[0].1, arguments);
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "DSML tool call must not trigger invalid retry");
+    assert!(!requests[1].prompt.contains(DSML_MARK), "{}", requests[1].prompt);
+    assert!(!requests[1].prompt.contains("【格式提醒】"), "{}", requests[1].prompt);
+
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已打开登录页面。")
+    );
+    let events = events(&harness.data_dir);
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_call")).count(),
+        1
+    );
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_result")).count(),
+        1
+    );
+    let audit = audits(&harness.data_dir);
+    assert!(audit.iter().any(|entry| entry["tool"] == json!("browser.open")));
+    assert_no_dsml_leak("events", &serde_json::to_string(&events).unwrap());
+    assert_no_dsml_leak("audit", &serde_json::to_string(&audit).unwrap());
+    assert_no_dsml_leak("snapshot", &serde_json::to_string(&snapshot).unwrap());
+    harness.cleanup();
+}
+
+#[test]
+fn dsml_standard_multi_invoke_runs_browser_tools_with_typed_arguments() {
+    let harness = make("dsml-standard-multi");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let open = dsml_invoke_markup(
+        "browser.open",
+        &format!(
+            "{}\n{}",
+            dsml_param_markup("url", None, "https://example.test/login"),
+            dsml_param_markup("callId", Some(true), "open-1"),
+        ),
+    );
+    let observe = dsml_invoke_markup(
+        "browser.observe",
+        &format!(
+            "{}\n{}\n{}",
+            dsml_param_markup("maxElements", Some(false), "25"),
+            dsml_param_markup("includeRefs", Some(false), "true"),
+            dsml_param_markup("sessionId", Some(true), "default"),
+        ),
+    );
+    harness
+        .reasoner
+        .push_text(dsml_calls_markup("tool_calls", &[open, observe]));
+    harness.reasoner.push(json!({
+        "reply": "已打开并观察页面。",
+        "operations": []
+    }));
+
+    harness.send("打开并观察页面");
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "browser.open");
+    assert_eq!(calls[0].1, json!({ "url": "https://example.test/login" }));
+    assert_eq!(calls[1].0, "browser.observe");
+    assert_eq!(
+        calls[1].1,
+        json!({ "maxElements": 25, "includeRefs": true, "sessionId": "default" })
+    );
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[1].prompt.contains(DSML_MARK), "{}", requests[1].prompt);
+    assert!(requests[1].prompt.contains("已打开页面"), "{}", requests[1].prompt);
+    assert!(requests[1].prompt.contains("页面已打开（登录页）"), "{}", requests[1].prompt);
+
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已打开并观察页面。")
+    );
+    let events = events(&harness.data_dir);
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_call")).count(),
+        2
+    );
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_result")).count(),
+        2
+    );
+    let audit = audits(&harness.data_dir);
+    for tool in ["browser.open", "browser.observe"] {
+        assert!(audit.iter().any(|entry| entry["tool"] == json!(tool)), "missing audit for {tool}");
+    }
+    assert_no_dsml_leak("events", &serde_json::to_string(&events).unwrap());
+    assert_no_dsml_leak("audit", &serde_json::to_string(&audit).unwrap());
+    assert_no_dsml_leak("snapshot", &serde_json::to_string(&snapshot).unwrap());
+    harness.cleanup();
+}
+
+#[test]
+fn dsml_browser_operator_call_is_rejected_with_direct_guidance() {
+    let harness = make("dsml-operator-disabled");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let operator = dsml_invoke_markup(
+        "browser.operator.start",
+        &dsml_param_markup("goal", Some(true), "old operator path"),
+    );
+    harness
+        .reasoner
+        .push_text(dsml_calls_markup("calls", &[operator]));
+    harness.reasoner.push(json!({
+        "reply": "已改用直接浏览器工具。",
+        "operations": []
+    }));
+
+    harness.send("测试旧 operator 入口");
+
+    assert!(
+        fake.calls().is_empty(),
+        "disabled browser.operator.* must never reach the backend: {:?}",
+        fake.calls()
+    );
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    let prompt = &requests[1].prompt;
+    assert!(prompt.contains("browser.operator.* 已停用"), "{prompt}");
+    assert!(prompt.contains("browser.open / browser.observe / browser.text"), "{prompt}");
+    assert!(!prompt.contains(DSML_MARK), "{prompt}");
+
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已改用直接浏览器工具。")
+    );
+    let events = events(&harness.data_dir);
+    assert!(events.iter().any(|event| event["kind"] == json!("tool_result")));
+    assert_no_dsml_leak("events", &serde_json::to_string(&events).unwrap());
+    assert_no_dsml_leak("audit", &serde_json::to_string(&audits(&harness.data_dir)).unwrap());
+    assert_no_dsml_leak("snapshot", &serde_json::to_string(&snapshot).unwrap());
+    harness.cleanup();
+}
+
+#[test]
+fn dsml_malformed_output_fails_closed_and_uses_existing_retry_path() {
+    let harness = make("dsml-malformed-retry");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let malformed = format!(
+        "<{DSML_MARK} calls>\n<{DSML_MARK} invoke name=\"browser.open\">\n<{DSML_MARK} parameter name=\"url\" string=\"true\">https://example.test/unclosed</{DSML_MARK} parameter>\n</{DSML_MARK} invoke>"
+    );
+    harness.reasoner.push_text(malformed);
+    harness.reasoner.push(json!({
+        "reply": "已按 JSON 格式重新回复。",
+        "operations": []
+    }));
+
+    harness.send("打开页面");
+
+    assert!(
+        fake.calls().is_empty(),
+        "malformed DSML must never execute tools: {:?}",
+        fake.calls()
+    );
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "malformed DSML uses the single invalid retry");
+    assert!(requests[1].prompt.contains("【格式提醒】"), "{}", requests[1].prompt);
+    assert!(!requests[1].prompt.contains(DSML_MARK), "{}", requests[1].prompt);
+    assert!(!requests[1].prompt.contains("unclosed"), "{}", requests[1].prompt);
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已按 JSON 格式重新回复。")
+    );
+    assert!(events(&harness.data_dir).is_empty());
+    harness.cleanup();
+}
+
+#[test]
+fn dsml_unregistered_tool_and_secret_arguments_reach_normal_guards_and_redaction() {
+    let harness = make("dsml-normal-guards");
+    let secret = "{{SECRET_c78n7o7h}}";
+    let unknown = dsml_invoke_markup("tools.unknown", "");
+    let write = dsml_invoke_markup(
+        "workspace.write",
+        &format!(
+            "{}\n{}",
+            dsml_param_markup("path", Some(true), "dsml-secret.md"),
+            dsml_param_markup("content", Some(true), secret),
+        ),
+    );
+    harness
+        .reasoner
+        .push_text(dsml_calls_markup("calls", &[unknown, write]));
+    harness.reasoner.push(json!({
+        "reply": "已读取真实工具结果并完成。",
+        "operations": []
+    }));
+
+    harness.send("测试工具安全校验");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    let prompt = &requests[1].prompt;
+    assert!(prompt.contains("工具调用无效"), "{prompt}");
+    assert!(prompt.contains("unknown tool"), "{prompt}");
+    assert!(!prompt.contains(secret), "secret leaked into model prompt: {prompt}");
+    assert!(!prompt.contains(DSML_MARK), "{prompt}");
+    let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
+    assert_eq!(workspace.read_file("dsml-secret.md").expect("file"), secret);
+
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已读取真实工具结果并完成。")
+    );
+    let events = events(&harness.data_dir);
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_call")).count(),
+        2
+    );
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_result")).count(),
+        2
+    );
+    let audit = audits(&harness.data_dir);
+    assert!(audit.iter().any(|entry| entry["tool"] == json!("workspace.write")));
+    assert!(audit.iter().any(|entry| entry["tool"] == json!("tools.unknown")));
+    let events_json = serde_json::to_string(&events).unwrap();
+    let audit_json = serde_json::to_string(&audit).unwrap();
+    let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+    assert!(!events_json.contains(secret), "secret leaked into events: {events_json}");
+    assert!(!audit_json.contains(secret), "secret leaked into audit: {audit_json}");
+    assert!(!snapshot_json.contains(secret), "secret leaked into snapshot: {snapshot_json}");
+    assert_no_dsml_leak("events", &events_json);
+    assert_no_dsml_leak("audit", &audit_json);
+    assert_no_dsml_leak("snapshot", &snapshot_json);
+    harness.cleanup();
+}
+
+#[test]
+fn dsml_multi_invoke_with_steering_keeps_real_result_and_replies() {
+    let harness = make("dsml-steer");
+    let fake = FakeBrowser::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fake.block_next_call(entered_tx, release_rx);
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let open = dsml_invoke_markup(
+        "browser.open",
+        &dsml_param_markup("url", Some(true), "https://example.test/first"),
+    );
+    let observe = dsml_invoke_markup(
+        "browser.observe",
+        &dsml_param_markup("maxElements", Some(false), "25"),
+    );
+    harness
+        .reasoner
+        .push_text(dsml_calls_markup("calls", &[open, observe]));
+    harness.reasoner.push(json!({
+        "reply": "已停止继续操作，保留了打开页面的真实结果。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "打开页面并观察" }), START)
+        .expect("send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("slow browser tool entered");
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "先别继续了，停一下" }), START + 1)
+        .expect("send steering");
+    release_tx.send(()).expect("release tool");
+    wait_idle(&harness.superbot, START);
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "stale second DSML invoke must be skipped: {calls:?}");
+    assert_eq!(calls[0].0, "browser.open");
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    let next_prompt = &requests[1].prompt;
+    assert!(next_prompt.contains("【工具调用与结果】"), "{next_prompt}");
+    assert!(next_prompt.contains("已打开页面"), "{next_prompt}");
+    assert!(next_prompt.contains("【用户补充（Steering）】"), "{next_prompt}");
+    assert!(next_prompt.contains("先别继续了，停一下"), "{next_prompt}");
+    assert!(!next_prompt.contains(DSML_MARK), "{next_prompt}");
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已停止继续操作，保留了打开页面的真实结果。")
+    );
     harness.cleanup();
 }

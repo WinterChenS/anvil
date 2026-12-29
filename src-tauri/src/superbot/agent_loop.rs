@@ -548,7 +548,7 @@ fn reason_call(
         prompt,
         attachments: images.to_vec(),
     }) {
-        Ok(text) => Some(text),
+        Ok(text) => Some(pi::normalize_model_output(&text)),
         Err(error) => {
             superbot.append_message(
                 "system",

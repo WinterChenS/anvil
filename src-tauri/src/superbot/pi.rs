@@ -34,10 +34,11 @@ pub(crate) const PI_TIMEOUT_MS: u64 = 120_000;
 /// Appended once to the same coordinator prompt when the first output does
 /// not satisfy the top-level JSON envelope. It only restates the output
 /// contract; no invalid text, state or user content is echoed back.
-pub(crate) const PLAN_RETRY_REMINDER: &str = "\n\n【格式提醒】上一次输出不是合法的单个 JSON 对象。请只输出一个合法 JSON 对象，不要输出 Markdown、代码块或额外解释：reply 必须是字符串，operations 必须是数组（最多 8 个），tool_calls 必须是可选数组（最多 8 个，每项只含字符串 name、对象 arguments 和可选字符串 callId），例如 {\"reply\":\"给用户的简短摘要\",\"tool_calls\":[],\"operations\":[]}。";
+pub(crate) const PLAN_RETRY_REMINDER: &str = "\n\n【格式提醒】上一次输出不是合法的单个 JSON 对象。请只输出一个合法 JSON 对象，不要输出 Markdown、代码块或额外解释：reply 必须是字符串，operations 必须是数组（最多 8 个），tool_calls 必须是可选数组（最多 8 个，每项只含字符串 name、对象 arguments 和可选字符串 callId），例如 {\"reply\":\"给用户的简短摘要\",\"tool_calls\":[],\"operations\":[]}。禁止输出 DSML/XML 标记或任何原生函数调用标签（如 <invoke>、<parameter>、以 DSML 标记开头的标签）；工具调用只能写在 JSON 的 tool_calls 里。";
 
 /// System prompt for the main coordinator, passed as `--system-prompt`.
 pub(crate) const SYSTEM_PROMPT: &str = r#"你是 Anvil 的「Anvi」主协调器。你只输出一个 JSON 对象，不包含 Markdown、代码块或内部思考。
+禁止 DSML/XML 标记：不要输出任何原生函数调用标签（如 <invoke>、<parameter>、以 DSML 标记开头的标签）或 XML/HTML 标签；所有工具调用只能写成 JSON 的 tool_calls。
 格式：{"reply":"用自然、温暖、像真人助理一样的简体中文对用户说的话，可为空","tool_calls":[{"name":"工具名","arguments":{...},"callId":"可选"}],"operations":[...]}。
 tool_calls 是可选数组（最多 8 个），每项只允许 name（字符串，必须是下方工具目录里的工具名）、arguments（JSON 对象）和可选 callId（字符串）；不需要调用工具时省略 tool_calls 或给空数组。有 tool_calls 的回合只是请求宿主执行，宿主会把真实 tool_result 回填到下一轮；reply 只在没有 tool_calls 的最终回合显示给用户。
 
@@ -552,7 +553,8 @@ pub(crate) fn plan_envelope_valid(text: &str) -> bool {
 /// an object with only `name` (known tool-name syntax), object `arguments` and
 /// optional non-empty string `callId`. At most [`MAX_TOOL_CALLS`] entries.
 pub(crate) fn parse_tool_calls(text: &str) -> Result<Vec<ToolCallRequested>, String> {
-    let body = strip_code_fence(text.trim());
+    let normalized = normalize_model_output(text);
+    let body = strip_code_fence(normalized.trim());
     let value: Value = serde_json::from_str(body)
         .map_err(|error| format!("superbot: 模型输出不是有效 JSON：{error}"))?;
     let object = value
@@ -623,11 +625,560 @@ fn parse_tool_calls_items(items: &[Value]) -> Result<Vec<ToolCallRequested>, Str
     Ok(calls)
 }
 
+/// Maximum raw bytes of a DeepSeek DSML tool-call block before normalization.
+const DSML_MAX_RAW_BYTES: usize = 64 * 1024;
+/// Maximum characters carried by one DSML parameter value.
+const DSML_MAX_PARAM_CHARS: usize = 12_000;
+/// Maximum bytes of one DSML tag header (name plus attributes).
+const DSML_MAX_TAG_BYTES: usize = 4_096;
+
+/// Normalize DeepSeek DSML tool-call markup into the canonical coordinator
+/// JSON envelope before validation/execution. Pure and bounded: JSON output
+/// and any text that is not a complete, recognizable DSML call block are
+/// returned unchanged, so malformed markup still fails the existing envelope
+/// check and single retry path. Tool names, arguments, schema, policy,
+/// approval and audit guards stay entirely in the existing tool pipeline.
+pub(crate) fn normalize_model_output(text: &str) -> String {
+    match parse_dsml_tool_calls(text) {
+        Some(Ok(calls)) => {
+            let entries: Vec<Value> = calls
+                .iter()
+                .map(|call| {
+                    let mut entry = serde_json::Map::new();
+                    entry.insert("name".to_owned(), Value::String(call.name.clone()));
+                    entry.insert("arguments".to_owned(), call.arguments.clone());
+                    if let Some(call_id) = &call.call_id {
+                        entry.insert("callId".to_owned(), Value::String(call_id.clone()));
+                    }
+                    Value::Object(entry)
+                })
+                .collect();
+            let envelope = serde_json::json!({
+                "reply": "",
+                "tool_calls": entries,
+            });
+            envelope.to_string()
+        }
+        _ => text.to_string(),
+    }
+}
+
+/// Parse a complete DeepSeek DSML tool-call block. Returns `None` when the
+/// text is not DSML at all, `Some(Ok(calls))` for a well-formed block, and
+/// `Some(Err(reason))` for recognizable but malformed/oversized DSML. Error
+/// text never echoes the raw markup or parameter values.
+pub(crate) fn parse_dsml_tool_calls(
+    text: &str,
+) -> Option<Result<Vec<ToolCallRequested>, String>> {
+    let trimmed = text.trim();
+    if !looks_like_dsml_start(trimmed) {
+        return None;
+    }
+    if trimmed.len() > DSML_MAX_RAW_BYTES {
+        return Some(Err("superbot: DSML 工具调用无效：原始输出超过 64KB 上限".to_owned()));
+    }
+    Some(parse_dsml_root(trimmed))
+}
+
+fn parse_dsml_root(input: &str) -> Result<Vec<ToolCallRequested>, String> {
+    let root = parse_dsml_tag(input, 0).map_err(format_dsml_tag_error)?;
+    if root.closing || !matches!(root.name.as_str(), "calls" | "tool_calls") {
+        return Err("superbot: DSML 工具调用无效：根标签必须是 calls 或 tool_calls".to_owned());
+    }
+    if !root.attrs.is_empty() {
+        return Err("superbot: DSML 工具调用无效：根标签不接受属性".to_owned());
+    }
+    let mut cursor = root.end;
+    let mut entries: Vec<Value> = Vec::new();
+    loop {
+        cursor = skip_whitespace(input, cursor);
+        if cursor >= input.len() {
+            return Err("superbot: DSML 工具调用无效：根标签未闭合".to_owned());
+        }
+        let tag = parse_dsml_tag(input, cursor).map_err(format_dsml_tag_error)?;
+        if tag.closing {
+            if tag.name != root.name {
+                return Err("superbot: DSML 工具调用无效：结束标签不匹配".to_owned());
+            }
+            let trailing = input[tag.end..].trim();
+            if !trailing.is_empty() {
+                return Err("superbot: DSML 工具调用无效：工具调用块后存在额外内容".to_owned());
+            }
+            break;
+        }
+        if tag.name != "invoke" {
+            return Err("superbot: DSML 工具调用无效：根标签内只允许 invoke".to_owned());
+        }
+        if entries.len() >= MAX_TOOL_CALLS {
+            return Err(format!("superbot: tool_calls 超过上限 {MAX_TOOL_CALLS}"));
+        }
+        let (entry, next) = parse_dsml_invoke(input, tag)?;
+        entries.push(entry);
+        cursor = next;
+    }
+    if entries.is_empty() {
+        return Err("superbot: DSML 工具调用无效：没有 invoke 调用".to_owned());
+    }
+    parse_tool_calls_items(&entries)
+}
+
+fn parse_dsml_invoke(input: &str, invoke: DsmlTag) -> Result<(Value, usize), String> {
+    let invoke_name = invoke
+        .attrs
+        .iter()
+        .find(|(key, _)| key == "name")
+        .map(|(_, value)| value.trim().to_owned())
+        .ok_or_else(|| "superbot: DSML 工具调用无效：invoke 缺少 name".to_owned())?;
+    if invoke_name.is_empty() || invoke_name.len() > 128 {
+        return Err("superbot: DSML 工具调用无效：invoke name 无效".to_owned());
+    }
+    let mut cursor = invoke.end;
+    let mut parameters: Vec<DsmlParameter> = Vec::new();
+    loop {
+        cursor = skip_whitespace(input, cursor);
+        if cursor >= input.len() {
+            return Err("superbot: DSML 工具调用无效：invoke 未闭合".to_owned());
+        }
+        let tag = parse_dsml_tag(input, cursor).map_err(format_dsml_tag_error)?;
+        if tag.closing {
+            if tag.name != "invoke" {
+                return Err("superbot: DSML 工具调用无效：invoke 结束标签不匹配".to_owned());
+            }
+            cursor = tag.end;
+            break;
+        }
+        if tag.name != "parameter" {
+            return Err("superbot: DSML 工具调用无效：invoke 内只允许 parameter".to_owned());
+        }
+        let (parameter, next) = parse_dsml_parameter(input, tag)?;
+        if parameters.iter().any(|item| item.name == parameter.name) {
+            return Err("superbot: DSML 工具调用无效：parameter 名称重复".to_owned());
+        }
+        parameters.push(parameter);
+        cursor = next;
+    }
+    let entry = if invoke_name == "tool_calls" {
+        dsml_pseudo_tool_entry(&parameters)?
+    } else {
+        dsml_standard_tool_entry(&invoke_name, &parameters)?
+    };
+    Ok((entry, cursor))
+}
+
+struct DsmlParameter {
+    name: String,
+    value: String,
+    string: Option<bool>,
+}
+
+fn parse_dsml_parameter(
+    input: &str,
+    tag: DsmlTag,
+) -> Result<(DsmlParameter, usize), String> {
+    let mut name: Option<String> = None;
+    let mut string: Option<bool> = None;
+    for (key, value) in &tag.attrs {
+        match key.as_str() {
+            "name" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || !trimmed
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+                {
+                    return Err("superbot: DSML 工具调用无效：parameter name 无效".to_owned());
+                }
+                name = Some(trimmed.to_owned());
+            }
+            "string" => {
+                let lowered = value.trim().to_ascii_lowercase();
+                string = Some(match lowered.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(
+                            "superbot: DSML 工具调用无效：parameter string 属性无效".to_owned(),
+                        );
+                    }
+                });
+            }
+            _ => {
+                return Err("superbot: DSML 工具调用无效：parameter 含不支持属性".to_owned());
+            }
+        }
+    }
+    let name = name.ok_or_else(|| "superbot: DSML 工具调用无效：parameter 缺少 name".to_owned())?;
+    let mut cursor = tag.end;
+    let mut close: Option<(usize, usize)> = None;
+    while let Some(relative) = input[cursor..].find("</") {
+        let index = cursor + relative;
+        match parse_dsml_tag(input, index) {
+            Ok(close_tag) if close_tag.closing && close_tag.name == "parameter" => {
+                close = Some((index, close_tag.end));
+                break;
+            }
+            Ok(close_tag) if close_tag.closing => {
+                return Err("superbot: DSML 工具调用无效：parameter 未闭合".to_owned());
+            }
+            Ok(_) => {
+                return Err("superbot: DSML 工具调用无效：parameter 内不允许嵌套标签".to_owned());
+            }
+            Err(DsmlTagError::NotDsml) => {
+                cursor = index + 2;
+            }
+            Err(DsmlTagError::Invalid(_)) if looks_like_dsml_start(&input[index..]) => {
+                return Err("superbot: DSML 工具调用无效：parameter 结束标签畸形".to_owned());
+            }
+            Err(DsmlTagError::Invalid(_)) => {
+                cursor = index + 2;
+            }
+        }
+    }
+    let Some((value_end, next)) = close else {
+        return Err("superbot: DSML 工具调用无效：parameter 未闭合".to_owned());
+    };
+    let raw = &input[tag.end..value_end];
+    if raw.chars().count() > DSML_MAX_PARAM_CHARS {
+        return Err(format!(
+            "superbot: DSML 工具调用无效：parameter 值超过 {DSML_MAX_PARAM_CHARS} 字符上限"
+        ));
+    }
+    if contains_dsml_marker(raw) {
+        return Err("superbot: DSML 工具调用无效：parameter 内不允许嵌套 DSML 标记".to_owned());
+    }
+    Ok((
+        DsmlParameter {
+            name,
+            value: raw.to_owned(),
+            string,
+        },
+        next,
+    ))
+}
+
+fn dsml_pseudo_tool_entry(parameters: &[DsmlParameter]) -> Result<Value, String> {
+    let mut tool_name: Option<String> = None;
+    let mut arguments: Option<Value> = None;
+    let mut call_id: Option<String> = None;
+    for parameter in parameters {
+        match parameter.name.as_str() {
+            "name" => {
+                if parameter.string == Some(false) {
+                    return Err("superbot: DSML 工具调用无效：pseudo-tool name 必须是字符串".to_owned());
+                }
+                let trimmed = parameter.value.trim();
+                if trimmed.is_empty() {
+                    return Err("superbot: DSML 工具调用无效：pseudo-tool name 为空".to_owned());
+                }
+                tool_name = Some(trimmed.to_owned());
+            }
+            "arguments" => {
+                arguments = Some(parse_dsml_pseudo_arguments(&parameter.value)?);
+            }
+            "callId" => {
+                call_id = Some(dsml_call_id(&parameter.value)?);
+            }
+            _ => {
+                return Err(
+                    "superbot: DSML 工具调用无效：pseudo-tool 只允许 name/arguments/callId"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let tool_name = tool_name
+        .ok_or_else(|| "superbot: DSML 工具调用无效：pseudo-tool 缺少 name".to_owned())?;
+    let arguments = arguments
+        .ok_or_else(|| "superbot: DSML 工具调用无效：pseudo-tool 缺少 arguments".to_owned())?;
+    Ok(dsml_tool_entry(tool_name, arguments, call_id))
+}
+
+fn parse_dsml_pseudo_arguments(raw: &str) -> Result<Value, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("superbot: DSML 工具调用无效：pseudo-tool arguments 为空".to_owned());
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|_| "superbot: DSML 工具调用无效：pseudo-tool arguments 不是有效 JSON".to_owned())?;
+    let object = match value {
+        Value::Object(map) => map,
+        Value::String(inner) => {
+            let inner = inner.trim();
+            if inner.is_empty() {
+                return Err("superbot: DSML 工具调用无效：pseudo-tool arguments 为空".to_owned());
+            }
+            match serde_json::from_str::<Value>(inner) {
+                Ok(Value::Object(map)) => map,
+                _ => {
+                    return Err(
+                        "superbot: DSML 工具调用无效：pseudo-tool arguments 必须是 JSON 对象"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        _ => {
+            return Err(
+                "superbot: DSML 工具调用无效：pseudo-tool arguments 必须是 JSON 对象".to_owned(),
+            );
+        }
+    };
+    Ok(Value::Object(object))
+}
+
+fn dsml_standard_tool_entry(
+    invoke_name: &str,
+    parameters: &[DsmlParameter],
+) -> Result<Value, String> {
+    let mut arguments = serde_json::Map::new();
+    let mut call_id: Option<String> = None;
+    for parameter in parameters {
+        if parameter.name == "callId" {
+            call_id = Some(dsml_call_id_param(parameter)?);
+            continue;
+        }
+        let value = match parameter.string {
+            Some(false) => {
+                let trimmed = parameter.value.trim();
+                serde_json::from_str::<Value>(trimmed)
+                    .unwrap_or_else(|_| Value::String(trimmed.to_owned()))
+            }
+            _ => Value::String(parameter.value.clone()),
+        };
+        arguments.insert(parameter.name.clone(), value);
+    }
+    Ok(dsml_tool_entry(
+        invoke_name.to_owned(),
+        Value::Object(arguments),
+        call_id,
+    ))
+}
+
+fn dsml_tool_entry(name: String, arguments: Value, call_id: Option<String>) -> Value {
+    let mut entry = serde_json::Map::new();
+    entry.insert("name".to_owned(), Value::String(name));
+    entry.insert("arguments".to_owned(), arguments);
+    if let Some(call_id) = call_id {
+        entry.insert("callId".to_owned(), Value::String(call_id));
+    }
+    Value::Object(entry)
+}
+
+fn dsml_call_id_param(parameter: &DsmlParameter) -> Result<String, String> {
+    let raw = match parameter.string {
+        Some(false) => match serde_json::from_str::<Value>(parameter.value.trim()) {
+            Ok(Value::String(text)) => text,
+            _ => return Err("superbot: DSML 工具调用无效：callId 必须是字符串".to_owned()),
+        },
+        _ => parameter.value.clone(),
+    };
+    dsml_call_id(&raw)
+}
+
+fn dsml_call_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || anvil_agent::redact::has_control_chars(trimmed)
+    {
+        return Err(
+            "superbot: DSML 工具调用无效：callId 必须是非空、无控制字符且不超过 128 字节的字符串"
+                .to_owned(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn skip_whitespace(input: &str, mut at: usize) -> usize {
+    while at < input.len() {
+        let Some(ch) = input[at..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        at += ch.len_utf8();
+    }
+    at
+}
+
+fn looks_like_dsml_start(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix('<') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('/').unwrap_or(rest).trim_start();
+    dsml_marker_end(rest).is_some()
+}
+
+fn contains_dsml_marker(text: &str) -> bool {
+    text.char_indices()
+        .any(|(index, ch)| (ch == '\u{FF5C}' || ch == '|') && dsml_marker_end(&text[index..]).is_some())
+}
+
+/// Length of a `｜DSML｜` marker prefix (fullwidth or ASCII bars, any case).
+fn dsml_marker_end(input: &str) -> Option<usize> {
+    let (bar_len, rest) = if let Some(rest) = input.strip_prefix('\u{FF5C}') {
+        (3, rest)
+    } else if let Some(rest) = input.strip_prefix('|') {
+        (1, rest)
+    } else {
+        return None;
+    };
+    if rest.len() < 4 || !rest.as_bytes()[..4].eq_ignore_ascii_case(b"DSML") {
+        return None;
+    }
+    let after = &rest[4..];
+    let end_bar = if after.starts_with('\u{FF5C}') {
+        3
+    } else if after.starts_with('|') {
+        1
+    } else {
+        return None;
+    };
+    Some(bar_len + 4 + end_bar)
+}
+
+enum DsmlTagError {
+    NotDsml,
+    Invalid(&'static str),
+}
+
+struct DsmlTag {
+    closing: bool,
+    name: String,
+    attrs: Vec<(String, String)>,
+    end: usize,
+}
+
+fn format_dsml_tag_error(error: DsmlTagError) -> String {
+    match error {
+        DsmlTagError::NotDsml => "superbot: DSML 工具调用无效：无法识别标签".to_owned(),
+        DsmlTagError::Invalid(reason) => format!("superbot: DSML 工具调用无效：{reason}"),
+    }
+}
+
+fn parse_dsml_tag(input: &str, at: usize) -> Result<DsmlTag, DsmlTagError> {
+    if !input[at..].starts_with('<') {
+        return Err(DsmlTagError::NotDsml);
+    }
+    let start = at + 1;
+    let limit = (start + DSML_MAX_TAG_BYTES).min(input.len());
+    let bytes = input.as_bytes();
+    let mut index = start;
+    let mut quote: Option<u8> = None;
+    let mut close = None;
+    while index < limit {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == active {
+                quote = None;
+            }
+        } else if byte == b'"' || byte == b'\'' {
+            quote = Some(byte);
+        } else if byte == b'>' {
+            close = Some(index);
+            break;
+        } else if byte == b'<' {
+            return Err(DsmlTagError::Invalid("标签内出现 '<'"));
+        }
+        index += 1;
+    }
+    let Some(close) = close else {
+        return Err(DsmlTagError::Invalid("标签未闭合"));
+    };
+    let mut content = &input[start..close];
+    let closing = if let Some(rest) = content.strip_prefix('/') {
+        content = rest;
+        true
+    } else {
+        false
+    };
+    let content = content.trim_start();
+    let Some(marker_len) = dsml_marker_end(content) else {
+        return Err(DsmlTagError::NotDsml);
+    };
+    let rest = content[marker_len..].trim_start();
+    let name_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        .count();
+    if name_len == 0 {
+        return Err(DsmlTagError::Invalid("标签缺少名称"));
+    }
+    let name = rest[..name_len].to_ascii_lowercase();
+    let rest = &rest[name_len..];
+    if closing {
+        if !rest.trim().is_empty() {
+            return Err(DsmlTagError::Invalid("结束标签不允许属性"));
+        }
+        return Ok(DsmlTag {
+            closing,
+            name,
+            attrs: Vec::new(),
+            end: close + 1,
+        });
+    }
+    let attrs = parse_dsml_attrs(rest)?;
+    Ok(DsmlTag {
+        closing,
+        name,
+        attrs,
+        end: close + 1,
+    })
+}
+
+fn parse_dsml_attrs(mut rest: &str) -> Result<Vec<(String, String)>, DsmlTagError> {
+    let mut attrs: Vec<(String, String)> = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(attrs);
+        }
+        if rest.starts_with('/') {
+            return Err(DsmlTagError::Invalid("不支持自闭合标签"));
+        }
+        let key_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+            .count();
+        if key_len == 0 {
+            return Err(DsmlTagError::Invalid("属性名无效"));
+        }
+        let key = rest[..key_len].to_ascii_lowercase();
+        rest = rest[key_len..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            return Err(DsmlTagError::Invalid("属性缺少 '='"));
+        };
+        rest = after_eq.trim_start();
+        let quote = rest
+            .as_bytes()
+            .first()
+            .copied()
+            .filter(|byte| *byte == b'"' || *byte == b'\'')
+            .ok_or(DsmlTagError::Invalid("属性值必须使用引号"))?;
+        rest = &rest[1..];
+        let Some(end) = rest.find(quote as char) else {
+            return Err(DsmlTagError::Invalid("属性值引号未闭合"));
+        };
+        let value = &rest[..end];
+        if value.contains('<') || value.contains('>') {
+            return Err(DsmlTagError::Invalid("属性值包含非法字符"));
+        }
+        if attrs.iter().any(|(existing, _)| existing == &key) {
+            return Err(DsmlTagError::Invalid("属性重复"));
+        }
+        attrs.push((key, value.to_owned()));
+        rest = &rest[end + 1..];
+    }
+}
+
 /// Validate and parse the model's single JSON object. Unknown operations,
 /// malformed shapes and more than [`MAX_OPERATIONS`] entries reject the whole
 /// plan so nothing partially executes.
 pub(crate) fn parse_plan(text: &str) -> Result<Plan, String> {
-    let trimmed = text.trim();
+    let normalized = normalize_model_output(text);
+    let trimmed = normalized.trim();
     let body = strip_code_fence(trimmed);
     let value: Value = serde_json::from_str(body)
         .map_err(|error| format!("superbot: 模型输出不是有效 JSON：{error}"))?;
@@ -1033,7 +1584,409 @@ mod tests {
     fn retry_reminder_mentions_tool_calls_envelope() {
         assert!(PLAN_RETRY_REMINDER.contains("tool_calls"));
         assert!(PLAN_RETRY_REMINDER.contains("最多 8 个"));
+        assert!(PLAN_RETRY_REMINDER.contains("禁止输出 DSML/XML 标记"));
         assert!(SYSTEM_PROMPT.contains("tool_calls"));
         assert!(SYSTEM_PROMPT.contains("【Anvi 工具】"));
+        assert!(SYSTEM_PROMPT.contains("禁止 DSML/XML 标记"));
+    }
+
+    const DSML_MARK: &str = "\u{FF5C}DSML\u{FF5C}";
+
+    fn dsml_calls_block(root: &str, invokes: &[String]) -> String {
+        format!(
+            "<{DSML_MARK} {root}>\n{}\n</{DSML_MARK} {root}>",
+            invokes.join("\n")
+        )
+    }
+
+    fn dsml_invoke_block(name: &str, params: &str) -> String {
+        format!("<{DSML_MARK} invoke name=\"{name}\">\n{params}\n</{DSML_MARK} invoke>")
+    }
+
+    fn dsml_param_block(name: &str, string: Option<bool>, value: &str) -> String {
+        let attr = match string {
+            Some(true) => " string=\"true\"",
+            Some(false) => " string=\"false\"",
+            None => "",
+        };
+        format!("<{DSML_MARK} parameter name=\"{name}\"{attr}>{value}</{DSML_MARK} parameter>")
+    }
+
+    #[test]
+    fn dsml_captured_pseudo_tool_call_normalizes_to_browser_open() {
+        let url = "http://127.0.0.1:64792/login?next=/logs";
+        let arguments = json!({ "url": url });
+        let sample = format!(
+            "\n\n<{DSML_MARK} calls>\n<{DSML_MARK} invoke name=\"tool_calls\">\n<{DSML_MARK} parameter name=\"arguments\" string=\"false\">{arguments}</{DSML_MARK} parameter>\n<{DSML_MARK} parameter name=\"name\" string=\"true\">browser.open</{DSML_MARK} parameter>\n</{DSML_MARK} invoke>\n</{DSML_MARK} calls>"
+        );
+
+        let parsed = match parse_dsml_tool_calls(&sample) {
+            Some(Ok(calls)) => calls,
+            _ => panic!("captured DSML sample must parse"),
+        };
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "browser.open");
+        assert_eq!(parsed[0].call_id, None);
+        assert_eq!(parsed[0].arguments, arguments);
+
+        let normalized = normalize_model_output(&sample);
+        assert!(!normalized.contains(DSML_MARK), "DSML markup must not survive normalization");
+        assert!(plan_envelope_valid(&normalized), "normalized envelope must be valid");
+        let value: Value = serde_json::from_str(&normalized).expect("normalized JSON");
+        assert_eq!(value["reply"], json!(""));
+        assert_eq!(
+            value["tool_calls"],
+            json!([{ "name": "browser.open", "arguments": arguments }])
+        );
+
+        let calls = parse_tool_calls(&sample).expect("parse_tool_calls normalizes DSML");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "browser.open");
+        assert_eq!(calls[0].arguments, arguments);
+        let plan = parse_plan(&sample).expect("parse_plan normalizes DSML");
+        assert_eq!(plan.reply, "");
+        assert_eq!(plan.tool_calls.len(), 1);
+        assert_eq!(plan.tool_calls[0].arguments, arguments);
+    }
+
+    #[test]
+    fn dsml_standard_invokes_support_types_multi_params_call_id_and_tag_variants() {
+        let observe = dsml_invoke_block(
+            "browser.observe",
+            &format!(
+                "{}\n{}\n{}\n{}",
+                dsml_param_block("maxElements", Some(false), "25"),
+                dsml_param_block("includeRefs", Some(false), "true"),
+                dsml_param_block("sessionId", None, "default"),
+                dsml_param_block("callId", Some(true), "obs-1"),
+            ),
+        );
+        let open = dsml_invoke_block(
+            "browser.open",
+            &format!(
+                "{}\n{}",
+                dsml_param_block("url", Some(true), "https://example.test/login"),
+                dsml_param_block("raw", Some(false), "2026-01-01"),
+            ),
+        );
+        let variants = [
+            dsml_calls_block("calls", &[observe.clone(), open.clone()]),
+            dsml_calls_block("tool_calls", &[observe.clone(), open.clone()]),
+            format!(
+                "<{DSML_MARK} tool_calls>\n{observe}\n{open}\n</{DSML_MARK} tool_calls>"
+            ),
+        ];
+        for text in &variants {
+            let calls = parse_tool_calls(text).expect("standard DSML must parse");
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].name, "browser.observe");
+            assert_eq!(calls[0].call_id.as_deref(), Some("obs-1"));
+            assert_eq!(
+                calls[0].arguments,
+                json!({ "maxElements": 25, "includeRefs": true, "sessionId": "default" })
+            );
+            assert!(calls[0].arguments.get("callId").is_none());
+            assert_eq!(calls[1].name, "browser.open");
+            assert_eq!(calls[1].call_id, None);
+            assert_eq!(
+                calls[1].arguments,
+                json!({ "url": "https://example.test/login", "raw": "2026-01-01" })
+            );
+        }
+
+        let padded = format!(
+            "  <{DSML_MARK} calls >\n<{DSML_MARK} invoke  name = 'browser.open' >\n<{DSML_MARK} parameter name='url' string='true' >https://example.test/padded</{DSML_MARK} parameter >\n</{DSML_MARK} invoke >\n</{DSML_MARK} calls>  "
+        );
+        let calls = parse_tool_calls(&padded).expect("whitespace and single-quoted attrs");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "browser.open");
+        assert_eq!(
+            calls[0].arguments,
+            json!({ "url": "https://example.test/padded" })
+        );
+    }
+
+    #[test]
+    fn dsml_pseudo_tool_call_accepts_json_string_arguments_and_call_id() {
+        let inner = json!({ "url": "https://example.test/escaped" }).to_string();
+        let quoted = json!(inner).to_string();
+        let text = dsml_calls_block(
+            "calls",
+            &[dsml_invoke_block(
+                "tool_calls",
+                &format!(
+                    "{}\n{}\n{}",
+                    dsml_param_block("arguments", Some(true), &quoted),
+                    dsml_param_block("name", Some(true), "browser.open"),
+                    dsml_param_block("callId", Some(true), "call-7"),
+                ),
+            )],
+        );
+        let calls = parse_tool_calls(&text).expect("pseudo JSON string arguments");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "browser.open");
+        assert_eq!(calls[0].call_id.as_deref(), Some("call-7"));
+        assert_eq!(
+            calls[0].arguments,
+            json!({ "url": "https://example.test/escaped" })
+        );
+    }
+
+    #[test]
+    fn dsml_normalization_leaves_json_and_plain_text_unchanged() {
+        let compact = json!({
+            "reply": "ok",
+            "tool_calls": [{ "name": "browser.open", "arguments": { "url": "https://example.test" } }]
+        }).to_string();
+        let fenced = format!("```json\n{compact}\n```");
+        let dsml_in_reply = format!(
+            "  {{\n  \"reply\": \"<{DSML_MARK} calls>\",\n  \"operations\": []\n}}  "
+        );
+        let fenced_dsml = format!(
+            "```\n<{DSML_MARK} calls>\n</{DSML_MARK} calls>\n```"
+        );
+        for text in [
+            compact.clone(),
+            fenced,
+            dsml_in_reply,
+            fenced_dsml,
+            "plain text reply".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(normalize_model_output(&text), text);
+            assert!(parse_dsml_tool_calls(&text).is_none());
+        }
+        assert!(parse_tool_calls(&compact).is_ok());
+    }
+
+    #[test]
+    fn dsml_malformed_unclosed_oversized_and_invalid_arguments_fail_closed_without_echo() {
+        let secret = "DSML-SECRET-9f3a";
+        let valid_invoke = dsml_invoke_block(
+            "browser.open",
+            &dsml_param_block("url", Some(true), "https://example.test"),
+        );
+        let nested_marker = format!("x <{DSML_MARK} calls> {},", secret);
+        let invalid_args = format!("{{\"url\": \"{secret}\"");
+        let cases = vec![
+            (
+                "unclosed root",
+                format!("<{DSML_MARK} calls>\n{valid_invoke}"),
+            ),
+            (
+                "unclosed invoke",
+                format!(
+                    "<{DSML_MARK} calls>\n<{DSML_MARK} invoke name=\"browser.open\">\n<{DSML_MARK} parameter name=\"url\" string=\"true\">https://example.test</{DSML_MARK} parameter>"
+                ),
+            ),
+            (
+                "mismatched root close",
+                format!(
+                    "<{DSML_MARK} calls>\n{valid_invoke}\n</{DSML_MARK} tool_calls>"
+                ),
+            ),
+            (
+                "trailing text",
+                format!(
+                    "<{DSML_MARK} calls>\n{valid_invoke}\n</{DSML_MARK} calls>\nnote"
+                ),
+            ),
+            (
+                "wrong root",
+                format!("<{DSML_MARK} tool>\n{valid_invoke}\n</{DSML_MARK} tool>"),
+            ),
+            (
+                "empty root",
+                format!("<{DSML_MARK} calls>\n</{DSML_MARK} calls>"),
+            ),
+            (
+                "duplicate parameter",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "browser.open",
+                        &format!(
+                            "{}\n{}",
+                            dsml_param_block("url", Some(true), "https://a.test"),
+                            dsml_param_block("url", Some(true), "https://b.test"),
+                        ),
+                    )],
+                ),
+            ),
+            (
+                "nested DSML marker",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "browser.open",
+                        &format!(
+                            "<{DSML_MARK} parameter name=\"url\" string=\"true\">{nested_marker}</{DSML_MARK} parameter>"
+                        ),
+                    )],
+                ),
+            ),
+            (
+                "pseudo invalid JSON arguments",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "tool_calls",
+                        &format!(
+                            "{}\n{}",
+                            dsml_param_block("arguments", Some(false), &invalid_args),
+                            dsml_param_block("name", Some(true), "browser.open"),
+                        ),
+                    )],
+                ),
+            ),
+            (
+                "pseudo array arguments",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "tool_calls",
+                        &format!(
+                            "{}\n{}",
+                            dsml_param_block("arguments", Some(false), "[1, 2]"),
+                            dsml_param_block("name", Some(true), "browser.open"),
+                        ),
+                    )],
+                ),
+            ),
+            (
+                "pseudo missing arguments",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "tool_calls",
+                        &dsml_param_block("name", Some(true), "browser.open"),
+                    )],
+                ),
+            ),
+            (
+                "pseudo empty arguments",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "tool_calls",
+                        &format!(
+                            "{}\n{}",
+                            dsml_param_block("arguments", Some(false), "  "),
+                            dsml_param_block("name", Some(true), "browser.open"),
+                        ),
+                    )],
+                ),
+            ),
+            (
+                "duplicated root blocks",
+                format!(
+                    "{}\n{}",
+                    dsml_calls_block(
+                        "calls",
+                        &[dsml_invoke_block(
+                            "browser.open",
+                            &dsml_param_block("url", Some(true), "https://a.test"),
+                        )],
+                    ),
+                    dsml_calls_block(
+                        "calls",
+                        &[dsml_invoke_block(
+                            "browser.open",
+                            &dsml_param_block("url", Some(true), "https://b.test"),
+                        )],
+                    ),
+                ),
+            ),
+            (
+                "invalid string attribute",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "browser.open",
+                        &format!(
+                            "<{DSML_MARK} parameter name=\"url\" string=\"maybe\">https://example.test</{DSML_MARK} parameter>"
+                        ),
+                    )],
+                ),
+            ),
+            (
+                "invalid tool name syntax",
+                dsml_calls_block(
+                    "calls",
+                    &[dsml_invoke_block(
+                        "Browser.Open",
+                        &dsml_param_block("url", Some(true), "https://example.test"),
+                    )],
+                ),
+            ),
+        ];
+        for (label, text) in cases {
+            let error = match parse_dsml_tool_calls(&text) {
+                Some(Err(error)) => error,
+                _ => panic!("{label} must fail closed"),
+            };
+            assert!(!error.contains(DSML_MARK), "{label} leaked markup: {error}");
+            assert!(!error.contains(secret), "{label} leaked secret: {error}");
+            assert_eq!(normalize_model_output(&text), text, "{label} must stay unnormalized");
+            assert!(!plan_envelope_valid(&normalize_model_output(&text)), "{label} must fail envelope");
+            assert!(parse_tool_calls(&text).is_err(), "{label} must fail parse_tool_calls");
+            assert!(parse_plan(&text).is_err(), "{label} must fail parse_plan");
+        }
+        assert!(parse_dsml_tool_calls("not dsml").is_none());
+    }
+
+    #[test]
+    fn dsml_bounds_accept_limit_and_reject_overflow() {
+        let max_invokes: Vec<String> = (0..MAX_TOOL_CALLS)
+            .map(|index| {
+                dsml_invoke_block(
+                    "browser.open",
+                    &dsml_param_block(
+                        "url",
+                        Some(true),
+                        &format!("https://example.test/{index}"),
+                    ),
+                )
+            })
+            .collect();
+        let at_call_limit = dsml_calls_block("calls", &max_invokes);
+        assert_eq!(
+            parse_tool_calls(&at_call_limit).expect("max calls").len(),
+            MAX_TOOL_CALLS
+        );
+
+        let mut too_many = max_invokes.clone();
+        too_many.push(dsml_invoke_block(
+            "browser.open",
+            &dsml_param_block("url", Some(true), "https://example.test/overflow"),
+        ));
+        let over_calls = dsml_calls_block("calls", &too_many);
+        assert!(parse_dsml_tool_calls(&over_calls).is_some_and(|result| result.is_err()));
+
+        let max_value = "a".repeat(DSML_MAX_PARAM_CHARS);
+        let at_param_limit = dsml_calls_block(
+            "calls",
+            &[dsml_invoke_block(
+                "browser.open",
+                &dsml_param_block("url", Some(true), &max_value),
+            )],
+        );
+        assert!(parse_dsml_tool_calls(&at_param_limit).is_some_and(|result| result.is_ok()));
+
+        let over_value = "a".repeat(DSML_MAX_PARAM_CHARS + 1);
+        let over_param_limit = dsml_calls_block(
+            "calls",
+            &[dsml_invoke_block(
+                "browser.open",
+                &dsml_param_block("url", Some(true), &over_value),
+            )],
+        );
+        assert!(parse_dsml_tool_calls(&over_param_limit).is_some_and(|result| result.is_err()));
+
+        let over_raw = format!(
+            "<{DSML_MARK} calls>\n{}\n</{DSML_MARK} calls>",
+            "x".repeat(DSML_MAX_RAW_BYTES)
+        );
+        assert!(parse_dsml_tool_calls(&over_raw).is_some_and(|result| result.is_err()));
     }
 }

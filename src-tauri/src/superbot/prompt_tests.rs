@@ -1010,3 +1010,22 @@ fn prompts_guide_external_paths_through_host_approval_cards() {
     superbot.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prompts_forbid_dsml_and_xml_tool_call_markup() {
+    for (label, prompt) in [
+        ("system", pi::SYSTEM_PROMPT),
+        ("retry", pi::PLAN_RETRY_REMINDER),
+    ] {
+        for expected in ["DSML", "XML", "<invoke>", "<parameter>", "tool_calls"] {
+            assert!(
+                prompt.contains(expected),
+                "{label} prompt must forbid DSML/XML markup: {expected}"
+            );
+        }
+    }
+    assert!(pi::SYSTEM_PROMPT.contains("禁止 DSML/XML 标记"));
+    assert!(pi::SYSTEM_PROMPT.contains("所有工具调用只能写成 JSON 的 tool_calls"));
+    assert!(pi::PLAN_RETRY_REMINDER.contains("禁止输出 DSML/XML 标记"));
+    assert!(pi::PLAN_RETRY_REMINDER.contains("工具调用只能写在 JSON 的 tool_calls 里"));
+}
