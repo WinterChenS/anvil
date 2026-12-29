@@ -512,6 +512,11 @@ fn observation_text(observation: &Observation) -> String {
         observation.title, observation.text_summary, observation.focused
     );
     for entry in &observation.refs {
+        // Hidden/offscreen snapshot rows are not visible page state; a hidden
+        // OTP/sensitive label must not block saved-login fill planning.
+        if !entry.visible {
+            continue;
+        }
         text.push(' ');
         text.push_str(&entry.name);
         text.push(' ');

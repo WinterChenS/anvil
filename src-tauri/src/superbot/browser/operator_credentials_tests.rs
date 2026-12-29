@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use super::Limits;
 use super::observation::{Observation, RefEntry};
 use super::operator_credentials::{
     MAX_SAVED_CREDENTIAL_CIPHERTEXT_BYTES, SavedCredential, SavedCredentialRejection,
@@ -1048,6 +1049,75 @@ fn identity_mapping_rejects_ambiguity_unknown_keys_and_early_safety_blocks() {
     for secret in [ACCOUNT_SECRET, EMAIL_SECRET, PASSWORD_SECRET, OTP_SECRET] {
         assert!(!debug.contains(secret), "debug leaked sentinel");
     }
+}
+
+#[test]
+fn hidden_command_and_filter_snapshot_inputs_do_not_block_saved_account_phone_fill() {
+    let dir = scratch("hidden-inputs-fill");
+    let db = db_path(&dir);
+    seed_fields(
+        &db,
+        SITE,
+        &[("account", ACCOUNT_SECRET), ("password", PASSWORD_SECRET)],
+    );
+    // Real-site-shaped login snapshot: visible phone/password fields plus
+    // hidden command/filter, hidden confirm-password and hidden OTP inputs.
+    let reply = json!({
+        "ok": true,
+        "post_state": {
+            "url": "https://accounts.example.test/#/signin",
+            "title": "登录",
+            "textSummary": "账号登录",
+            "documentId": "doc-1",
+            "snapshotId": "snap-1"
+        },
+        "value": [
+            {"ref":"@1","tag":"input","role":"textbox","name":"账号 / 手机号","text":"","type":"tel","visible":true},
+            {"ref":"@2","tag":"input","role":"textbox","name":"登录密码","text":"","type":"password","visible":true},
+            {"ref":"@3","tag":"button","role":"button","name":"登 录","text":"登 录","type":"submit","visible":true},
+            {"ref":"@4","tag":"input","role":"textbox","name":"command...","text":"command...","type":"text","visible":false},
+            {"ref":"@5","tag":"input","role":"textbox","name":"filter...","text":"filter...","type":"text","visible":false},
+            {"ref":"@6","tag":"input","role":"textbox","name":"确认密码","text":"","type":"password","visible":false},
+            {"ref":"@7","tag":"input","role":"textbox","name":"短信验证码","text":"","type":"text","visible":false}
+        ]
+    });
+    let observation = Observation::from_reply(&reply, &Limits::default());
+    assert!(observation.has_password);
+    assert!(!observation.has_verification_field());
+    let saved = SavedCredential::for_observation(Some(&db), &observation).expect("exact saved");
+    let fills = saved
+        .fill_refs_for_observation(&observation)
+        .expect("visible phone/password fields map saved account and password");
+    assert_eq!(
+        fills
+            .iter()
+            .map(|fill| (fill.key.as_str(), fill.ref_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("phone", "@1"), ("password", "@2")]
+    );
+    assert_eq!(fills[0].field_type, "tel");
+    assert!(!fills[0].secret && fills[0].required);
+    assert_eq!(fills[1].field_type, "password");
+    assert!(fills[1].secret && fills[1].required);
+    assert!(
+        fills[0].value == ACCOUNT_SECRET,
+        "saved account alias maps to the visible phone slot"
+    );
+    assert!(fills[1].value == PASSWORD_SECRET);
+    assert!(
+        fills
+            .iter()
+            .all(|fill| !matches!(fill.ref_id.as_str(), "@4" | "@5" | "@6" | "@7")),
+        "hidden refs must never be fill targets"
+    );
+    let hidden_press = validate_model_login_action(&press_step("@6", "Enter"), &observation)
+        .expect_err("hidden password input must reject press Enter/Return");
+    assert!(hidden_press.contains("press"), "{hidden_press}");
+    let request = observation.credential_request("cred-1", 1).expect("request");
+    let fields = request["fields"].as_array().expect("fields");
+    assert_eq!(fields.len(), 2);
+    let request_json = request.to_string();
+    assert!(!request_json.contains("command") && !request_json.contains("filter"));
 }
 
 #[test]

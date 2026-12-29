@@ -2401,6 +2401,7 @@ const SAVED_SITE: &str = "https://accounts.example.test";
 const SAVED_EMAIL_SENTINEL: &str = "SYNTHETIC-EMAIL-LOGIN-SENTINEL-111";
 const SAVED_PASSWORD_SENTINEL: &str = "SYNTHETIC-PASSWORD-LOGIN-SENTINEL-222";
 const SAVED_OTP_SENTINEL: &str = "SYNTHETIC-OTP-LOGIN-SENTINEL-333";
+const SAVED_ACCOUNT_SENTINEL: &str = "SYNTHETIC-ACCOUNT-LOGIN-SENTINEL-444";
 
 fn seed_saved_credential(dir: &Path, site: &str, fields: &[(&str, &str)]) -> PathBuf {
     let db = dir.join("data").join("catalog.sqlite");
@@ -2451,6 +2452,31 @@ fn saved_observation(
     observation
 }
 
+fn hidden_command_filter_login_observation() -> Observation {
+    Observation::from_reply(
+        &json!({
+            "ok": true,
+            "post_state": {
+                "url": "https://accounts.example.test/#/signin",
+                "title": "登录",
+                "textSummary": "账号登录",
+                "documentId": "doc-hidden",
+                "snapshotId": "snap-hidden"
+            },
+            "value": [
+                {"ref":"@1","tag":"input","role":"textbox","name":"账号 / 手机号","text":"","type":"tel","visible":true},
+                {"ref":"@2","tag":"input","role":"textbox","name":"登录密码","text":"","type":"password","visible":true},
+                {"ref":"@3","tag":"button","role":"button","name":"登 录","text":"登 录","type":"submit","visible":true},
+                {"ref":"@4","tag":"input","role":"textbox","name":"command...","text":"command...","type":"text","visible":false},
+                {"ref":"@5","tag":"input","role":"textbox","name":"filter...","text":"filter...","type":"text","visible":false},
+                {"ref":"@6","tag":"input","role":"textbox","name":"确认密码","text":"","type":"password","visible":false},
+                {"ref":"@7","tag":"input","role":"textbox","name":"短信验证码","text":"","type":"text","visible":false}
+            ]
+        }),
+        &Limits::default(),
+    )
+}
+
 fn saved_login_base() -> Observation {
     saved_observation(
         "https://accounts.example.test/signin?token=URLSECRET",
@@ -2473,6 +2499,7 @@ fn assert_no_sentinels(label: &str, haystack: &str) {
         SAVED_EMAIL_SENTINEL,
         SAVED_PASSWORD_SENTINEL,
         SAVED_OTP_SENTINEL,
+        SAVED_ACCOUNT_SENTINEL,
     ] {
         assert!(!haystack.contains(secret), "{label} leaked {secret}: {haystack}");
     }
@@ -2659,6 +2686,59 @@ fn saved_login_prepare_fills_once_returns_observation_with_notice_and_no_click()
             core.credential_request(),
             core.credential_update_request()
         ),
+    );
+}
+
+#[test]
+fn saved_login_prepare_ignores_hidden_command_and_filter_snapshot_inputs() {
+    let scratch = scratch_dir("saved-hidden-inputs");
+    let db = seed_saved_credential(
+        &scratch,
+        SAVED_SITE,
+        &[
+            ("account", SAVED_ACCOUNT_SENTINEL),
+            ("password", SAVED_PASSWORD_SENTINEL),
+        ],
+    );
+    let fake = FakeHost::new();
+    fake.set_observation(hidden_command_filter_login_observation());
+    let mut core = saved_core(&fake, &db);
+    let response = call(&mut core, "snapshot", json!({}));
+    assert_eq!(response.0, 200);
+    assert_eq!(response.1["ok"], json!(true), "{:?}", response.1);
+    assert!(!is_handoff(&response), "{:?}", response.1);
+    assert!(core.forced_handoff().is_none());
+
+    let executed = fake.executed();
+    assert_eq!(
+        executed.iter().map(|step| step.method.as_str()).collect::<Vec<_>>(),
+        vec!["fill", "fill"],
+        "only visible phone/password fields are auto-filled"
+    );
+    assert_eq!(executed[0].tab_id, OWNED);
+    assert_eq!(
+        executed[0].params,
+        json!({ "ref": "@1", "value": SAVED_ACCOUNT_SENTINEL })
+    );
+    assert_eq!(executed[1].tab_id, OWNED);
+    assert_eq!(
+        executed[1].params,
+        json!({ "ref": "@2", "value": SAVED_PASSWORD_SENTINEL })
+    );
+    assert!(
+        executed.iter().all(|step| {
+            let reference = step.params.get("ref").and_then(Value::as_str).unwrap_or("");
+            matches!(reference, "@1" | "@2")
+        }),
+        "hidden command/filter/confirm/otp refs must never be fill targets: {executed:?}"
+    );
+
+    let text = text_of(&response);
+    assert!(text.contains(SAVED_LOGIN_PREPARED_NOTICE), "{text}");
+    assert_no_sentinels("saved hidden inputs", &text);
+    assert!(
+        core.credential_request().is_none(),
+        "saved credential present: no credential card"
     );
 }
 

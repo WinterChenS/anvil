@@ -211,6 +211,12 @@ fn unique_credential_key(base: &str, used: &mut HashSet<String>) -> String {
 }
 
 fn credential_field_from_ref(entry: &RefEntry) -> Option<CredentialFieldDraft> {
+    // Hidden/offscreen snapshot rows are not visible page state. SPA leftovers
+    // and offscreen command/filter inputs must never become credential slots,
+    // verification fields or login fill targets.
+    if !entry.visible {
+        return None;
+    }
     let kind = entry.kind.to_ascii_lowercase();
     let tag = entry.tag.to_ascii_lowercase();
     let role = entry.role.to_ascii_lowercase();
@@ -317,7 +323,7 @@ fn credential_field_from_ref(entry: &RefEntry) -> Option<CredentialFieldDraft> {
     })
 }
 
-/// 宿主结构性判定：该引用是否是可作为登录账号/密码字段的输入控件（不含
+/// 宿主结构性判定：该可见引用是否是可作为登录账号/密码字段的输入控件（不含
 /// 验证码/普通备注字段），供模型驱动的 login press Enter 结构校验复用。
 pub(crate) fn is_login_input_ref(entry: &RefEntry) -> bool {
     credential_field_from_ref(entry).is_some_and(|draft| {
@@ -492,6 +498,9 @@ impl Observation {
         let mut fields: Vec<CredentialFieldSlot> = Vec::new();
         let mut used_keys: HashSet<String> = HashSet::new();
         for entry in &self.refs {
+            if !entry.visible {
+                continue;
+            }
             if fields.len() >= MAX_CREDENTIAL_FIELDS {
                 break;
             }
@@ -548,13 +557,16 @@ impl Observation {
         fields
     }
 
-    /// 观察中是否存在验证码/二次验证类输入字段（宿主自动登录资格判定）。
+    /// 观察中是否存在可见的验证码/二次验证类输入字段（宿主自动登录资格判定）。
     pub(crate) fn has_verification_field(&self) -> bool {
-        self.refs.iter().any(|entry| {
-            credential_field_from_ref(entry).is_some_and(|draft| {
-                matches!(draft.kind, "otp" | "code")
+        self.refs
+            .iter()
+            .filter(|entry| entry.visible)
+            .any(|entry| {
+                credential_field_from_ref(entry).is_some_and(|draft| {
+                    matches!(draft.kind, "otp" | "code")
+                })
             })
-        })
     }
 
     /// 确定性的登录凭证请求构造器：只在观察同时带密码输入框且页面地址是
@@ -951,5 +963,87 @@ mod tests {
             &Limits::default(),
         );
         assert!(!hidden_captcha.has_captcha);
+    }
+
+    #[test]
+    fn hidden_command_and_filter_snapshot_inputs_do_not_become_credential_fields() {
+        // Real login pages can keep hidden/offscreen command/filter inputs in
+        // the DOM; the runtime reports them with `visible:false`. They must
+        // never enter credential field planning, verification detection or
+        // login-input structural checks.
+        let reply = json!({
+            "ok": true,
+            "post_state": {
+                "url": "https://accounts.example.test/#/signin",
+                "title": "登录",
+                "textSummary": "账号登录",
+                "documentId": "doc-1",
+                "snapshotId": "snap-1"
+            },
+            "value": [
+                {"ref":"@1","tag":"input","role":"textbox","name":"账号 / 手机号","text":"","type":"tel","visible":true},
+                {"ref":"@2","tag":"input","role":"textbox","name":"登录密码","text":"","type":"password","visible":true},
+                {"ref":"@3","tag":"button","role":"button","name":"登 录","text":"登 录","type":"submit","visible":true},
+                {"ref":"@4","tag":"input","role":"textbox","name":"command...","text":"command...","type":"text","visible":false},
+                {"ref":"@5","tag":"input","role":"textbox","name":"filter...","text":"filter...","type":"text","visible":false},
+                {"ref":"@6","tag":"input","role":"textbox","name":"确认密码","text":"","type":"password","visible":false},
+                {"ref":"@7","tag":"input","role":"textbox","name":"短信验证码","text":"","type":"text","visible":false}
+            ]
+        });
+        let observation = Observation::from_reply(&reply, &Limits::default());
+        assert!(observation.has_password);
+        let slots = observation.credential_field_slots();
+        assert_eq!(
+            slots.iter().map(|slot| slot.key.as_str()).collect::<Vec<_>>(),
+            vec!["phone", "password"],
+            "hidden command/filter/password/otp inputs must not add slots"
+        );
+        assert_eq!(slots[0].field_type, "tel");
+        assert_eq!(slots[0].label, "账号 / 手机号");
+        assert_eq!(slots[0].ref_id.as_deref(), Some("@1"));
+        assert_eq!(slots[1].field_type, "password");
+        assert_eq!(slots[1].label, "登录密码");
+        assert_eq!(slots[1].ref_id.as_deref(), Some("@2"));
+        assert!(slots[1].secret && slots[1].required);
+        let visible_refs = slots
+            .iter()
+            .filter_map(|slot| slot.ref_id.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(visible_refs, vec!["@1", "@2"]);
+
+        let request = observation
+            .credential_request("cred-1", 1_700_000_000_000)
+            .expect("credential request");
+        let fields = request["fields"].as_array().expect("fields");
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0]["key"], json!("phone"));
+        assert_eq!(fields[0]["type"], json!("tel"));
+        assert_eq!(fields[0]["label"], json!("账号 / 手机号"));
+        assert_eq!(fields[1]["key"], json!("password"));
+        assert_eq!(fields[1]["type"], json!("password"));
+        assert_eq!(fields[1]["label"], json!("登录密码"));
+        let serialized = request.to_string();
+        assert!(!serialized.contains("command"));
+        assert!(!serialized.contains("filter"));
+        assert!(!serialized.contains("field-2"));
+
+        assert!(
+            !observation.has_verification_field(),
+            "hidden OTP field must not trigger verification detection"
+        );
+        for hidden in &observation.refs[3..] {
+            assert!(!hidden.visible);
+            assert!(
+                !is_login_input_ref(hidden),
+                "hidden ref {} must not be a login input",
+                hidden.id
+            );
+        }
+        assert!(is_login_input_ref(&observation.refs[0]));
+        assert!(is_login_input_ref(&observation.refs[1]));
+        assert!(
+            !is_login_input_ref(&observation.refs[2]),
+            "submit button is not a login input"
+        );
     }
 }
