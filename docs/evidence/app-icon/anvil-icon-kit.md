@@ -143,3 +143,14 @@ The `createUpdaterArtifacts:false` override is the existing local-build pattern 
 - **Visual/system cache checks NOT_RUN** on all platforms (upgrade-over-old install, icon cache refresh, deep/light system themes).
 - Frontend untouched, so frontend tests were not rerun; existing `frontend/dist` was used for the macOS build.
 - The local `vendor/onnxruntime/lib/libonnxruntime.dylib` placeholder was already 0 bytes in this worktree and was included as-is by the existing bundle config; it was not changed and the DMG was used only for icon/bundle checks.
+
+## 8. Integration branch verification and final DMG (coordinator)
+
+- Cherry-picked `3c9bb87` as `ea63d50` on `integration/pi-superbot-candidate` (base `b2f867c`).
+- Rust workspace full run: `CARGO_TARGET_DIR=/Volumes/work/anvil-target-integration RUSTUP_AUTO_INSTALL=0 cargo test --locked --offline --workspace --no-fail-fast` → exit 0, **1791 passed / 0 failed / 52 ignored** (`/tmp/icon-rust.log`); `git diff --check` clean.
+- Rebuilt from the integration worktree with the existing workflow:
+  - `/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg` (97.82 MiB), SHA-256 `c29bd85bbc6c18a5b1e99b3b67b81cfd8fbbe25ac00db09e7e2c645a43d99a5f`.
+  - `hdiutil verify` VALID; `codesign --verify --deep --strict` valid on disk / satisfies Designated Requirement (ad-hoc, arm64, not notarized); bundle id `app.anvil.desktop`, version `0.1.53`, `CFBundleIconFile=icon.icns`, minimum macOS `10.15`.
+  - DMG `Anvil.app/Contents/Resources/icon.icns` and `.VolumeIcon.icns` both SHA-256 `0d3d6a6d759ff10497364d23962e6a09d684e2837c38197efce6019037145e00` = new `src-tauri/icons/icon.icns`; `iconutil` decodes 10 representations; `sips` reports 1024×1024; bundled Pi 1.11.0 / Node v24.16.0.
+  - Visually inspected new icon artwork (`src-tauri/icons/256x256.png`): dark blue rounded plate, white Anvil robot/A mark, orange spark/credential triangle; transparent corners.
+- Platform real-machine verification status unchanged: macOS arm64 bundle verified; Dock/Finder/Launchpad/menu-bar visual screenshots and Windows/Linux real installers remain NOT_RUN (only static asset/config validation on this macOS host).
