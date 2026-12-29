@@ -691,14 +691,17 @@ fn prepare_list_models(
 }
 
 fn prepare_search_sessions(map: &Map<String, Value>) -> Result<Draft, String> {
-    let query = required_text(map, "query", 200)?;
+    // A missing or blank keyword is a valid request for the recent list; only
+    // a nonempty query searches title, preview and message text.
+    let query = optional_text(map, "query", 200)?.unwrap_or_default();
     let limit = optional_limit(map, "limit", 10, 1, 20)?;
+    let summary = if query.is_empty() {
+        format!("只读列出最近会话，最多 {limit} 条。")
+    } else {
+        format!("只读检索历史会话，关键字“{}”，最多 {limit} 条。", truncate(&query, 60))
+    };
     let args = json!({ "query": query, "limit": limit });
-    Ok(draft(
-        args,
-        json!({ "action": "search_sessions" }),
-        format!("只读检索历史会话，关键字“{}”，最多 {limit} 条。", truncate(&query, 60)),
-    ))
+    Ok(draft(args, json!({ "action": "search_sessions" }), summary))
 }
 
 fn prepare_read_session(session: &SessionState, map: &Map<String, Value>) -> Result<Draft, String> {
@@ -1365,19 +1368,28 @@ fn execute_search_sessions(
     session: &SessionState,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let query = required_text(args, "query", 200)?;
+    let query = optional_text(args, "query", 200)?.unwrap_or_default();
     let limit = optional_limit(args, "limit", 10, 1, 20)?;
+    let search = if query.is_empty() {
+        None
+    } else {
+        Some(query.clone())
+    };
     let page = session.with_reader(|store| {
         store
             .sessions(&SessionQuery {
-                search: Some(query.clone()),
+                search,
                 limit: Some(limit),
                 ..Default::default()
             })
             .map_err(|error| error.to_wire().to_string())
     })?;
     let total = page.total;
-    let mut summary = format!("会话检索：匹配 {total} 条");
+    let mut summary = if query.is_empty() {
+        format!("最近会话：共 {total} 条")
+    } else {
+        format!("会话检索：匹配 {total} 条")
+    };
     if !page.sessions.is_empty() {
         let entries: Vec<String> = page
             .sessions

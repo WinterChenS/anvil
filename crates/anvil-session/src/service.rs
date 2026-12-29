@@ -2862,17 +2862,21 @@ mod tests {
         );
         let detail = service.detail(&branch.id).expect("detail");
         assert_eq!(detail.messages.len(), 4);
+        assert_eq!(detail.session.message_count, 4, "fork count follows messages");
         assert_eq!(detail.messages[0].role, Role::User);
         assert_eq!(detail.messages[3].role, Role::Assistant);
         // The parent is untouched by the branch's traffic.
-        assert_eq!(
-            service.detail(&session.id).expect("parent").messages.len(),
-            2
-        );
+        let parent = service.detail(&session.id).expect("parent");
+        assert_eq!(parent.messages.len(), 2);
+        assert_eq!(parent.session.message_count, 2);
 
         // Only the first turn carries the seed; a second turn relies on the
         // runtime's own resumed context.
         let second = service.send(&branch.id, "and again").expect("send");
+        assert_eq!(
+            service.detail(&branch.id).expect("branch again").session.message_count,
+            6
+        );
         assert_eq!(
             second.message.map(|message| message.text),
             Some("echo:and again".to_string())

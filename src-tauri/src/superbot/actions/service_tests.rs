@@ -438,15 +438,29 @@ fn unknown_actions_and_invalid_arguments_are_rejected_before_minting() {
     assert!(prepare(&state, "list_bots", &json!({ "approved": true }), now).is_err());
     assert!(prepare(&state, "list_bots", &json!({ "role": "admin" }), now).is_err());
 
-    // Search requires a keyword and is bounded.
+    // Search is bounded; a missing or blank keyword asks for the recent list.
     for args in [
-        json!({}),
-        json!({ "query": "   " }),
         json!({ "query": "x".repeat(201) }),
         json!({ "query": "ok", "limit": 21 }),
         json!({ "query": "ok", "limit": 0 }),
+        json!({ "query": "ok", "approved": true }),
     ] {
         assert!(prepare(&state, "search_sessions", &args, now).is_err(), "{args}");
+    }
+    for blank in [
+        json!({}),
+        json!({ "query": "   " }),
+        json!({ "query": null }),
+        json!({ "limit": 3 }),
+    ] {
+        let prepared = prepare(&state, "search_sessions", &blank, now)
+            .expect("blank query prepares");
+        assert_eq!(prepared["requiresApproval"], json!(false));
+        assert!(
+            prepared["preview"].as_str().unwrap().contains("最近会话"),
+            "{blank}: {}",
+            prepared["preview"]
+        );
     }
 
     for args in [
@@ -1512,6 +1526,38 @@ fn session_creation_reads_and_history_are_bounded_and_redacted() {
     assert!(summary.contains("会话检索：匹配 2 条"), "{summary}");
     assert!(summary.contains("显示 1 条"), "{summary}");
     assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
+
+    // Missing or blank query lists recent sessions instead of failing at prepare.
+    for blank in [
+        json!({}),
+        json!({ "query": "   " }),
+        json!({ "query": null }),
+        json!({ "limit": 2, "query": "" }),
+    ] {
+        let prepared = prepare(&state, "search_sessions", &blank, now)
+            .expect("blank search prepares");
+        assert_eq!(prepared["requiresApproval"], json!(false));
+        assert!(
+            prepared["preview"].as_str().unwrap().contains("最近会话"),
+            "{blank}: {}",
+            prepared["preview"]
+        );
+        let executed = execute(&state, &ext, &prepared, false, now).expect("blank search");
+        assert_eq!(executed["action"], json!("search_sessions"));
+        let rows = executed["sessions"].as_array().expect("recent sessions");
+        let limit = blank.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+        assert!(rows.len() <= limit, "recent list must be bounded: {blank}");
+        assert_eq!(executed["total"], json!(6));
+        assert_eq!(executed["truncated"], json!(limit < 6));
+        let summary = executed["summary"].as_str().expect("recent summary");
+        assert!(summary.contains("最近会话：共 6 条"), "{summary}");
+        assert!(summary.chars().count() <= 600, "summary bound exceeded: {summary}");
+        if limit < 6 {
+            assert_eq!(rows.len(), 2);
+            assert!(summary.contains("显示 2 条"), "{summary}");
+            assert!(summary.contains('…'), "{summary}");
+        }
+    }
 
     // Bot/model listings report matched totals, remain bounded and never leak
     // prompts, writable directories or endpoints.
@@ -3341,6 +3387,25 @@ fn capability_catalog_lists_every_action_and_no_privileged_surface() {
             assert_eq!(entry["permission"], json!("readonly"), "{name}");
         }
     }
+    // A blank session search is a valid recent list; the keyword stays optional
+    // and bounded at 200 characters.
+    let session_search = actions
+        .iter()
+        .find(|entry| entry["name"] == json!("search_sessions"))
+        .expect("search_sessions entry");
+    assert!(session_search["parameters"].get("required").is_none(), "{session_search}");
+    assert_eq!(
+        session_search["parameters"]["properties"]["query"]["maxLength"],
+        json!(200)
+    );
+    assert!(
+        session_search["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("query 为空时列出最近会话"),
+        "{session_search}"
+    );
+
     let registry =
         anvil_agent::ToolRegistry::with_builtin_catalog().expect("builtin tool catalog");
     let memory_search = registry.get("memory.search").expect("memory.search spec");

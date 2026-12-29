@@ -157,6 +157,7 @@ impl Store {
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
+        let fts_existed = table_exists(&connection, "messages_fts")?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
@@ -179,7 +180,8 @@ impl Store {
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                preview TEXT NOT NULL DEFAULT ''
+                preview TEXT NOT NULL DEFAULT '',
+                message_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -215,6 +217,14 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS sessions_order ON sessions (pinned DESC, updated_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS messages_order ON messages (session_id, seq);
+            -- Trigram index over message text only. External content keeps the
+            -- ledger as the source of truth; triggers below mirror every insert,
+            -- delete and update, and opening an old ledger backfills it once.
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                text,
+                content='messages',
+                tokenize='trigram'
+            );
             CREATE TABLE IF NOT EXISTS projects (
                 path TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -244,6 +254,12 @@ impl Store {
                 value TEXT NOT NULL
             );",
         )?;
+        if !fts_existed {
+            // Existing ledgers carry messages but no search index yet.
+            connection.execute_batch(
+                "INSERT INTO messages_fts (rowid, text) SELECT rowid, text FROM messages",
+            )?;
+        }
         // Databases written before the branch columns existed are still valid
         // history; add the columns instead of refusing to open them.
         ensure_column(
@@ -270,8 +286,29 @@ impl Store {
         ] {
             ensure_column(&connection, "sessions", column, declaration)?;
         }
+        // Existing ledgers predate the denormalized message count. Add the
+        // column and backfill it once; the triggers below maintain it afterwards.
+        let count_column_missing = !column_exists(&connection, "sessions", "message_count")?;
+        ensure_column(
+            &connection,
+            "sessions",
+            "message_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        if count_column_missing {
+            connection.execute_batch(
+                "UPDATE sessions SET message_count = (
+                    SELECT COUNT(*) FROM messages m WHERE m.session_id = sessions.id
+                 )",
+            )?;
+        }
         connection.execute_batch(
             "CREATE INDEX IF NOT EXISTS sessions_project ON sessions (project_path, updated_at DESC);
+             -- The history list filters archived rows and orders by pinned,
+             -- updated_at and id; one composite index covers the page and the
+             -- total count without a table scan.
+             CREATE INDEX IF NOT EXISTS sessions_archive_order
+                 ON sessions (archived, pinned DESC, updated_at DESC, id DESC);
              -- Observability reads filter events by kind and time, aggregate one
              -- run's events by kind, and list recent runs by start time. The
              -- workbench's recent-artifact read asks for one session's latest
@@ -281,7 +318,36 @@ impl Store {
              CREATE INDEX IF NOT EXISTS events_kind_at ON events (kind, at);
              CREATE INDEX IF NOT EXISTS events_run_kind ON events (run_id, kind);
              CREATE INDEX IF NOT EXISTS events_session_kind ON events (session_id, kind, seq);
-             CREATE INDEX IF NOT EXISTS runs_started ON runs (started_at DESC);",
+             CREATE INDEX IF NOT EXISTS runs_started ON runs (started_at DESC);
+             -- De-normalized message counts and the trigram search index are
+             -- maintained by triggers so every write path stays in sync:
+             -- appends, compaction's delete+insert, forks and session deletes.
+             -- delete_session removes messages explicitly so the index is cleaned
+             -- even on a SQLite build where the foreign-key cascade skips triggers.
+             CREATE TRIGGER IF NOT EXISTS messages_count_insert AFTER INSERT ON messages BEGIN
+                 UPDATE sessions SET message_count = message_count + 1 WHERE id = NEW.session_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_count_delete AFTER DELETE ON messages BEGIN
+                 UPDATE sessions SET message_count = message_count - 1 WHERE id = OLD.session_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_count_update
+             AFTER UPDATE OF session_id ON messages BEGIN
+                 UPDATE sessions SET message_count = message_count - 1 WHERE id = OLD.session_id;
+                 UPDATE sessions SET message_count = message_count + 1 WHERE id = NEW.session_id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+                 INSERT INTO messages_fts (rowid, text) VALUES (NEW.rowid, NEW.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+                 INSERT INTO messages_fts (messages_fts, rowid, text)
+                 VALUES ('delete', OLD.rowid, OLD.text);
+             END;
+             CREATE TRIGGER IF NOT EXISTS messages_fts_update
+             AFTER UPDATE OF text ON messages BEGIN
+                 INSERT INTO messages_fts (messages_fts, rowid, text)
+                 VALUES ('delete', OLD.rowid, OLD.text);
+                 INSERT INTO messages_fts (rowid, text) VALUES (NEW.rowid, NEW.text);
+             END;",
         )?;
         Ok(Self { connection })
     }
@@ -497,6 +563,12 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
+        // Delete the transcript explicitly instead of relying on the foreign
+        // key cascade, so the maintenance triggers always clean the FTS index.
+        transaction.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![id],
+        )?;
         let changed = transaction.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
         if changed == 0 {
             return Err(Error::NotFound(format!("session {id:?}")));
@@ -1046,8 +1118,23 @@ impl Store {
     /// which is total, so pages never overlap or skip.
     pub fn sessions(&self, query: &SessionQuery) -> Result<SessionPage> {
         let query = query.normalized();
+        let use_fts = query
+            .search
+            .as_deref()
+            .and_then(fts_search_phrase)
+            .is_some();
+        match self.session_page(&query, use_fts) {
+            Ok(page) => Ok(page),
+            // A search that the trigram query cannot answer falls back to the
+            // original LIKE scan so results stay correct.
+            Err(_error) if use_fts => self.session_page(&query, false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn session_page(&self, query: &SessionQuery, use_fts: bool) -> Result<SessionPage> {
         let limit = query.page_size();
-        let (where_clause, args) = session_filters(&query);
+        let (where_clause, args) = session_filters(query, use_fts);
 
         let sql = format!(
             "{SESSION_SELECT}{where_clause} ORDER BY s.pinned DESC, s.updated_at DESC, s.id DESC LIMIT {}",
@@ -1066,7 +1153,7 @@ impl Store {
             None
         };
 
-        let total = self.count_sessions(&query)?;
+        let total = self.count_sessions(query, use_fts)?;
         Ok(SessionPage {
             sessions,
             next_cursor,
@@ -1074,8 +1161,8 @@ impl Store {
         })
     }
 
-    fn count_sessions(&self, query: &SessionQuery) -> Result<i64> {
-        let (where_clause, args) = session_filters(query);
+    fn count_sessions(&self, query: &SessionQuery, use_fts: bool) -> Result<i64> {
+        let (where_clause, args) = session_filters(query, use_fts);
         let sql = format!("SELECT COUNT(*) FROM sessions s{where_clause}");
         let total: i64 =
             self.connection
@@ -1531,8 +1618,7 @@ impl Store {
 
 const SESSION_SELECT: &str = "SELECT s.id, s.runtime_id, s.title, s.status, s.native_id, s.model,
         s.project_path, s.parent_id, s.branch_at, s.allow_tools, s.tools, s.pinned, s.archived,
-        s.created_at, s.updated_at, s.preview, s.agent_id, s.thinking,
-        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
+        s.created_at, s.updated_at, s.preview, s.agent_id, s.thinking, s.message_count
      FROM sessions s";
 
 fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
@@ -1569,7 +1655,7 @@ fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
 ///
 /// The cursor is a row identity, not an offset: paging by offset over a list
 /// that the running turn keeps updating would skip or repeat rows.
-fn session_filters(query: &SessionQuery) -> (String, Vec<rusqlite::types::Value>) {
+fn session_filters(query: &SessionQuery, use_fts: bool) -> (String, Vec<rusqlite::types::Value>) {
     let mut clauses: Vec<String> = Vec::new();
     let mut args: Vec<rusqlite::types::Value> = Vec::new();
 
@@ -1585,13 +1671,31 @@ fn session_filters(query: &SessionQuery) -> (String, Vec<rusqlite::types::Value>
         clauses.push("s.archived = 0".to_string());
     }
     if let Some(search) = query.search.as_deref() {
-        clauses.push(format!(
-            "(s.title LIKE ?{0} OR s.preview LIKE ?{0} OR EXISTS (
-                SELECT 1 FROM messages m
-                WHERE m.session_id = s.id AND m.text LIKE ?{0}))",
-            args.len() + 1
-        ));
-        args.push(format!("%{search}%").into());
+        let like_index = args.len() + 1;
+        let like = format!("%{search}%");
+        let phrase = if use_fts {
+            fts_search_phrase(search)
+        } else {
+            None
+        };
+        if let Some(phrase) = phrase {
+            let phrase_index = like_index + 1;
+            clauses.push(format!(
+                "(s.title LIKE ?{like_index} OR s.preview LIKE ?{like_index} OR s.id IN (
+                    SELECT m.session_id FROM messages_fts
+                    JOIN messages m ON m.rowid = messages_fts.rowid
+                    WHERE messages_fts MATCH ?{phrase_index}))"
+            ));
+            args.push(like.into());
+            args.push(phrase.into());
+        } else {
+            clauses.push(format!(
+                "(s.title LIKE ?{like_index} OR s.preview LIKE ?{like_index} OR EXISTS (
+                    SELECT 1 FROM messages m
+                    WHERE m.session_id = s.id AND m.text LIKE ?{like_index}))"
+            ));
+            args.push(like.into());
+        }
     }
     if let Some(cursor) = query.cursor.as_deref().and_then(split_cursor) {
         let position = args.len() + 1;
@@ -1621,6 +1725,25 @@ fn project_name(path: &str) -> String {
         .to_string()
 }
 
+/// Whether a column exists on an existing table.
+fn column_exists(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(existing.iter().any(|name| name == column))
+}
+
+/// Whether a table or virtual table already exists.
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
+    let exists: i64 = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
 /// Add a column to an existing table when it is missing.
 fn ensure_column(
     connection: &Connection,
@@ -1628,17 +1751,25 @@ fn ensure_column(
     column: &str,
     declaration: &str,
 ) -> Result<()> {
-    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
-    let existing = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if existing.iter().any(|name| name == column) {
+    if column_exists(connection, table, column)? {
         return Ok(());
     }
     connection.execute_batch(&format!(
         "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
     ))?;
     Ok(())
+}
+
+/// A safely quoted FTS5 phrase for a query the trigram index can answer.
+///
+/// Trigram tokens are three Unicode characters, so shorter terms fall back to
+/// `LIKE`. Quotes are doubled so the term is always a literal phrase, never FTS
+/// query syntax; the caller also falls back to `LIKE` if SQLite rejects it.
+fn fts_search_phrase(search: &str) -> Option<String> {
+    if search.chars().count() < 3 || search.contains('\0') {
+        return None;
+    }
+    Some(format!("\"{}\"", search.replace('"', "\"\"")))
 }
 
 fn split_cursor(cursor: &str) -> Option<String> {
@@ -2524,5 +2655,670 @@ mod memory_conclusion_tests {
             .expect("long")
             .expect("memory");
         assert_eq!(memory.text.chars().count(), 600);
+    }
+}
+
+#[cfg(test)]
+mod history_search_tests {
+    use super::*;
+
+    const AT: &str = "2026-11-20T00:00:00Z";
+
+    fn open_session(store: &mut Store, id: &str, title: &str, project: &str, at: &str) {
+        store
+            .create_session(&NewSession {
+                id,
+                runtime_id: "pi",
+                title,
+                model: "auto/fast",
+                project_path: project,
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: false,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at,
+            })
+            .expect("create session");
+    }
+
+    fn append(store: &mut Store, id: &str, role: Role, text: &str, at: &str) {
+        store
+            .append_message(id, None, role, text, at, None)
+            .expect("append message");
+    }
+
+    fn message(session_id: &str, seq: i64, role: Role, text: &str, at: &str) -> Message {
+        Message {
+            id: format!("{session_id}:m{seq}"),
+            session_id: session_id.to_string(),
+            run_id: None,
+            role,
+            text: text.to_string(),
+            seq,
+            created_at: at.to_string(),
+            meta: None,
+        }
+    }
+
+    fn search_page(
+        store: &Store,
+        term: &str,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        include_archived: bool,
+    ) -> SessionPage {
+        store
+            .sessions(&SessionQuery {
+                search: Some(term.to_string()),
+                limit,
+                cursor: cursor.map(str::to_string),
+                include_archived,
+                ..SessionQuery::default()
+            })
+            .expect("search sessions")
+    }
+
+    fn ids(page: &SessionPage) -> Vec<String> {
+        page.sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn message_count_tracks_create_append_compaction_and_delete() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "s1", "Alpha", "", AT);
+        assert_eq!(store.session("s1").expect("s1").message_count, 0);
+
+        append(&mut store, "s1", Role::User, "one", "2026-11-20T00:00:01Z");
+        append(
+            &mut store,
+            "s1",
+            Role::Assistant,
+            "two",
+            "2026-11-20T00:00:02Z",
+        );
+        assert_eq!(store.session("s1").expect("s1").message_count, 2);
+
+        let compacted = vec![
+            message("s1", 1, Role::User, "one", "2026-11-20T00:00:01Z"),
+            message("s1", 2, Role::Assistant, "two", "2026-11-20T00:00:02Z"),
+            message("s1", 3, Role::Assistant, "three", "2026-11-20T00:00:03Z"),
+        ];
+        store.replace_messages("s1", &compacted).expect("compact");
+        assert_eq!(store.session("s1").expect("s1").message_count, 3);
+        assert_eq!(store.messages("s1").expect("messages").len(), 3);
+
+        let shrunk = vec![message(
+            "s1",
+            1,
+            Role::Assistant,
+            "summary",
+            "2026-11-20T00:00:04Z",
+        )];
+        store.replace_messages("s1", &shrunk).expect("shrink");
+        assert_eq!(store.session("s1").expect("s1").message_count, 1);
+
+        store.delete_session("s1").expect("delete");
+        assert!(matches!(store.session("s1"), Err(Error::NotFound(_))));
+        assert!(store.messages("s1").expect("messages").is_empty());
+    }
+
+    #[test]
+    fn old_ledger_migrates_message_counts_trigram_index_and_triggers() {
+        let root = std::env::temp_dir().join(format!(
+            "anvil-history-migration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("scratch dir");
+        let db = root.join("ledger.sqlite");
+        {
+            let connection = Connection::open(&db).expect("old ledger");
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode = DELETE;
+                     CREATE TABLE sessions (
+                        id TEXT PRIMARY KEY,
+                        runtime_id TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        native_id TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        project_path TEXT NOT NULL DEFAULT '',
+                        parent_id TEXT NOT NULL DEFAULT '',
+                        branch_at INTEGER NOT NULL DEFAULT 0,
+                        allow_tools INTEGER NOT NULL DEFAULT 0,
+                        tools TEXT NOT NULL DEFAULT '',
+                        agent_id TEXT NOT NULL DEFAULT '',
+                        thinking TEXT NOT NULL DEFAULT '',
+                        system_prompt TEXT NOT NULL DEFAULT '',
+                        append_prompt TEXT NOT NULL DEFAULT '',
+                        skills TEXT NOT NULL DEFAULT '',
+                        pinned INTEGER NOT NULL DEFAULT 0,
+                        archived INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        preview TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE messages (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        run_id TEXT,
+                        role TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        created_at TEXT NOT NULL,
+                        meta TEXT,
+                        UNIQUE (session_id, seq),
+                        FOREIGN KEY (session_id) REFERENCES sessions (id) ON DELETE CASCADE
+                    );
+                    CREATE INDEX messages_order ON messages (session_id, seq);
+                    INSERT INTO sessions (id, runtime_id, title, status, created_at, updated_at)
+                    VALUES
+                        ('s1', 'pi', 'Alpha', 'idle', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'),
+                        ('s2', 'pi', 'Beta', 'idle', '2026-11-01T00:00:01Z', '2026-11-01T00:00:01Z'),
+                        ('s3', 'pi', 'Gamma', 'idle', '2026-11-01T00:00:02Z', '2026-11-01T00:00:02Z');
+                    INSERT INTO messages (id, session_id, role, text, seq, created_at)
+                    VALUES
+                        ('s1:m1', 's1', 'user', 'legacy-needle one', 1, '2026-11-01T00:00:00Z'),
+                        ('s1:m2', 's1', 'assistant', 'plain answer', 2, '2026-11-01T00:00:00Z'),
+                        ('s1:m3', 's1', 'user', 'last question', 3, '2026-11-01T00:00:00Z'),
+                        ('s2:m1', 's2', 'user', 'legacy-needle two', 1, '2026-11-01T00:00:01Z');",
+                )
+                .expect("old schema");
+        }
+
+        {
+            let store = Store::open(&db).expect("migrated store");
+            assert_eq!(store.session("s1").expect("s1").message_count, 3);
+            assert_eq!(store.session("s2").expect("s2").message_count, 1);
+            assert_eq!(store.session("s3").expect("s3").message_count, 0);
+
+            let page = search_page(&store, "legacy-needle", None, None, false);
+            assert_eq!(page.total, 2);
+            assert_eq!(ids(&page), vec!["s2".to_string(), "s1".to_string()]);
+
+            // Opening created the index and maintenance triggers too.
+            let index: i64 = store
+                .raw()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'sessions_archive_order'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("index");
+            assert_eq!(index, 1);
+        }
+
+        // Reopening must not double-count or re-index anything.
+        {
+            let mut store = Store::open(&db).expect("reopened store");
+            assert_eq!(store.session("s1").expect("s1").message_count, 3);
+            assert_eq!(store.session("s2").expect("s2").message_count, 1);
+            let page = search_page(&store, "legacy-needle", None, None, false);
+            assert_eq!(page.total, 2);
+            assert_eq!(ids(&page), vec!["s2".to_string(), "s1".to_string()]);
+
+            append(
+                &mut store,
+                "s3",
+                Role::User,
+                "reopen-fresh-needle",
+                "2026-11-02T00:00:00Z",
+            );
+            assert_eq!(store.session("s3").expect("s3").message_count, 1);
+            let fresh = search_page(&store, "reopen-fresh-needle", None, None, false);
+            assert_eq!(ids(&fresh), vec!["s3".to_string()]);
+            store
+                .raw()
+                .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+                .expect("fts integrity");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trigram_search_matches_chinese_english_case_quotes_and_punctuation() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "en", "English", "", AT);
+        append(
+            &mut store,
+            "en",
+            Role::User,
+            "The Migration Plan uses PostgreSQL 16 and FTS5.",
+            "2026-11-20T00:00:01Z",
+        );
+        open_session(&mut store, "zh", "Chinese", "", AT);
+        append(
+            &mut store,
+            "zh",
+            Role::User,
+            "请帮我检查历史会话检索性能与迁移计划。",
+            "2026-11-20T00:00:02Z",
+        );
+        open_session(&mut store, "punct", "Punctuation", "", AT);
+        append(
+            &mut store,
+            "punct",
+            Role::User,
+            "Build C++ (beta) \"quoted\" 100%_done parser",
+            "2026-11-20T00:00:03Z",
+        );
+
+        for (term, expected) in [
+            ("PostgreSQL", "en"),
+            ("postgresql", "en"),
+            ("Migration Plan", "en"),
+            ("历史会话检索", "zh"),
+            ("迁移计划", "zh"),
+            ("C++", "punct"),
+            ("\"quoted\"", "punct"),
+            ("100%_done", "punct"),
+            ("beta", "punct"),
+        ] {
+            let page = search_page(&store, term, None, None, false);
+            assert_eq!(ids(&page), vec![expected.to_string()], "term {term:?}");
+            assert_eq!(page.total, 1, "term {term:?}");
+        }
+
+        // FTS syntax and SQL metacharacters stay literal, bound parameters.
+        for harmless in ["\"\"\"", "(%x", "%%%x", "'); DROP TABLE messages; --", "a\"b"] {
+            let page = search_page(&store, harmless, None, None, false);
+            assert!(page.sessions.is_empty(), "term {harmless:?}: {:?}", ids(&page));
+        }
+        let intact = store
+            .raw()
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get::<_, i64>(0))
+            .expect("messages table intact");
+        assert_eq!(intact, 3);
+    }
+
+    #[test]
+    fn search_falls_back_to_like_when_the_fts_table_is_missing() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "s1", "Alpha", "", AT);
+        append(
+            &mut store,
+            "s1",
+            Role::User,
+            "fallback-needle text",
+            "2026-11-20T00:00:01Z",
+        );
+        store
+            .raw()
+            .execute_batch("DROP TABLE messages_fts")
+            .expect("drop fts");
+        let page = search_page(&store, "fallback-needle", None, None, false);
+        assert_eq!(ids(&page), vec!["s1".to_string()]);
+        assert_eq!(page.total, 1);
+    }
+
+    #[test]
+    fn short_search_terms_fall_back_to_like() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "zh", "S1", "", AT);
+        append(
+            &mut store,
+            "zh",
+            Role::User,
+            "你好世界",
+            "2026-11-20T00:00:01Z",
+        );
+        open_session(&mut store, "punct", "S2", "", AT);
+        append(
+            &mut store,
+            "punct",
+            Role::User,
+            "Build C++ parser",
+            "2026-11-20T00:00:02Z",
+        );
+        open_session(&mut store, "ascii", "S3", "", AT);
+        append(
+            &mut store,
+            "ascii",
+            Role::User,
+            "Alpha Beta Gamma",
+            "2026-11-20T00:00:03Z",
+        );
+
+        for (term, expected) in [("你好", "zh"), ("C+", "punct"), ("Al", "ascii")] {
+            let page = search_page(&store, term, None, None, false);
+            assert_eq!(ids(&page), vec![expected.to_string()], "term {term:?}");
+            assert_eq!(page.total, 1, "term {term:?}");
+        }
+        assert!(search_page(&store, "ZZ", None, None, false)
+            .sessions
+            .is_empty());
+    }
+
+    #[test]
+    fn search_matches_title_preview_and_message_text() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "title-hit", "Quarterly roadmap review", "", AT);
+        open_session(&mut store, "preview-hit", "T2", "", AT);
+        append(
+            &mut store,
+            "preview-hit",
+            Role::Assistant,
+            "preview mentions roadmap right here",
+            "2026-11-20T00:00:02Z",
+        );
+        open_session(&mut store, "message-hit", "T3", "", AT);
+        append(
+            &mut store,
+            "message-hit",
+            Role::User,
+            "message mentions roadmap in the body",
+            "2026-11-20T00:00:03Z",
+        );
+
+        let page = search_page(&store, "roadmap", None, None, false);
+        assert_eq!(page.total, 3);
+        let mut found = ids(&page);
+        found.sort();
+        assert_eq!(found, vec!["message-hit", "preview-hit", "title-hit"]);
+    }
+
+    #[test]
+    fn empty_search_lists_recent_sessions_in_order() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "old", "Old", "", "2026-11-20T00:00:01Z");
+        open_session(&mut store, "new", "New", "", "2026-11-20T00:00:03Z");
+        open_session(&mut store, "pinned", "Pinned", "", "2026-11-20T00:00:00Z");
+        store
+            .set_pinned("pinned", true, "2026-11-20T00:00:00Z")
+            .expect("pin");
+        open_session(&mut store, "archived", "Archived", "", "2026-11-20T00:00:04Z");
+        store
+            .set_archived("archived", true, "2026-11-20T00:00:04Z")
+            .expect("archive");
+
+        let recent = store
+            .sessions(&SessionQuery::default())
+            .expect("recent list");
+        assert_eq!(recent.total, 3);
+        assert_eq!(
+            ids(&recent),
+            vec!["pinned".to_string(), "new".to_string(), "old".to_string()]
+        );
+
+        let blank = search_page(&store, "   ", None, None, false);
+        assert_eq!(blank.total, 3);
+        assert_eq!(ids(&blank), ids(&recent));
+
+        let everything = store
+            .sessions(&SessionQuery {
+                include_archived: true,
+                ..SessionQuery::default()
+            })
+            .expect("with archived");
+        assert_eq!(everything.total, 4);
+        assert_eq!(
+            ids(&everything),
+            vec![
+                "pinned".to_string(),
+                "archived".to_string(),
+                "new".to_string(),
+                "old".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn search_total_and_cursor_paging_stay_exact_with_fts() {
+        let mut store = Store::open_in_memory().expect("store");
+        for index in 1..=5 {
+            let id = format!("m{index}");
+            let at = format!("2026-11-20T00:00:0{index}Z");
+            open_session(&mut store, &id, &format!("Session {index}"), "", &at);
+            append(
+                &mut store,
+                &id,
+                Role::User,
+                &format!("shared-term-2026 message in {id}"),
+                &at,
+            );
+        }
+        store
+            .set_pinned("m3", true, "2026-11-20T00:00:03Z")
+            .expect("pin");
+        open_session(&mut store, "m6", "Session 6", "", "2026-11-20T00:00:06Z");
+        append(
+            &mut store,
+            "m6",
+            Role::User,
+            "shared-term-2026 message in m6",
+            "2026-11-20T00:00:06Z",
+        );
+        store
+            .set_archived("m6", true, "2026-11-20T00:00:06Z")
+            .expect("archive");
+        open_session(&mut store, "n1", "Other", "", "2026-11-20T00:00:07Z");
+        append(
+            &mut store,
+            "n1",
+            Role::User,
+            "unrelated text",
+            "2026-11-20T00:00:07Z",
+        );
+
+        let first = search_page(&store, "shared-term-2026", Some(2), None, false);
+        assert_eq!(first.total, 5);
+        assert_eq!(ids(&first), vec!["m3".to_string(), "m5".to_string()]);
+        let cursor = first.next_cursor.expect("first cursor");
+
+        let second = search_page(
+            &store,
+            "shared-term-2026",
+            Some(2),
+            Some(&cursor),
+            false,
+        );
+        // The cursor is part of the count predicate, matching the old query:
+        // total on a later page counts rows still ahead of the cursor.
+        assert_eq!(second.total, 3);
+        assert_eq!(ids(&second), vec!["m4".to_string(), "m2".to_string()]);
+        let cursor = second.next_cursor.expect("second cursor");
+
+        let third = search_page(
+            &store,
+            "shared-term-2026",
+            Some(2),
+            Some(&cursor),
+            false,
+        );
+        assert_eq!(third.total, 1);
+        assert_eq!(ids(&third), vec!["m1".to_string()]);
+        assert!(third.next_cursor.is_none());
+
+        let with_archived = search_page(&store, "shared-term-2026", None, None, true);
+        assert_eq!(with_archived.total, 6);
+        assert_eq!(
+            ids(&with_archived),
+            vec![
+                "m3".to_string(),
+                "m6".to_string(),
+                "m5".to_string(),
+                "m4".to_string(),
+                "m2".to_string(),
+                "m1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn fts_and_counts_follow_replace_delete_and_text_update() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "s1", "Alpha", "", AT);
+        append(
+            &mut store,
+            "s1",
+            Role::User,
+            "original-needle",
+            "2026-11-20T00:00:01Z",
+        );
+        assert_eq!(
+            ids(&search_page(&store, "original-needle", None, None, false)),
+            vec!["s1".to_string()]
+        );
+
+        store
+            .replace_messages(
+                "s1",
+                &[message(
+                    "s1",
+                    1,
+                    Role::Assistant,
+                    "compacted-needle",
+                    "2026-11-20T00:00:02Z",
+                )],
+            )
+            .expect("replace");
+        assert_eq!(store.session("s1").expect("s1").message_count, 1);
+        assert!(search_page(&store, "original-needle", None, None, false)
+            .sessions
+            .is_empty());
+        assert_eq!(
+            ids(&search_page(&store, "compacted-needle", None, None, false)),
+            vec!["s1".to_string()]
+        );
+
+        store
+            .raw()
+            .execute(
+                "UPDATE messages SET text = ?1 WHERE session_id = 's1'",
+                params!["updated-needle"],
+            )
+            .expect("update text");
+        assert!(search_page(&store, "compacted-needle", None, None, false)
+            .sessions
+            .is_empty());
+        assert_eq!(
+            ids(&search_page(&store, "updated-needle", None, None, false)),
+            vec!["s1".to_string()]
+        );
+        assert_eq!(store.session("s1").expect("s1").message_count, 1);
+
+        store.delete_session("s1").expect("delete");
+        assert!(search_page(&store, "updated-needle", None, None, false)
+            .sessions
+            .is_empty());
+        store
+            .raw()
+            .execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')")
+            .expect("fts integrity after delete");
+
+        open_session(&mut store, "s2", "Beta", "", AT);
+        append(
+            &mut store,
+            "s2",
+            Role::User,
+            "fresh-text",
+            "2026-11-20T00:00:03Z",
+        );
+        assert!(search_page(&store, "updated-needle", None, None, false)
+            .sessions
+            .is_empty());
+        assert_eq!(
+            ids(&search_page(&store, "fresh-text", None, None, false)),
+            vec!["s2".to_string()]
+        );
+    }
+
+    #[test]
+    fn projects_are_unchanged_by_the_history_optimizations() {
+        let mut store = Store::open_in_memory().expect("store");
+        open_session(&mut store, "s1", "Alpha", "D:/work/alpha", "2026-11-20T00:00:01Z");
+        open_session(&mut store, "s2", "Beta", "D:/work/alpha", "2026-11-20T00:00:02Z");
+        store
+            .set_archived("s2", true, "2026-11-20T00:00:02Z")
+            .expect("archive");
+        open_session(&mut store, "s3", "Gamma", "D:/work/beta", "2026-11-20T00:00:03Z");
+        append(
+            &mut store,
+            "s1",
+            Role::User,
+            "project searchable text",
+            "2026-11-20T00:00:04Z",
+        );
+
+        let projects = store.projects().expect("projects");
+        assert_eq!(projects.len(), 2);
+        let alpha = projects
+            .iter()
+            .find(|project| project.path == "D:/work/alpha")
+            .expect("alpha");
+        assert_eq!(alpha.session_count, 1);
+        assert_eq!(alpha.last_updated, "2026-11-20T00:00:04Z");
+        let beta = projects
+            .iter()
+            .find(|project| project.path == "D:/work/beta")
+            .expect("beta");
+        assert_eq!(beta.session_count, 1);
+        assert_eq!(beta.last_updated, "2026-11-20T00:00:03Z");
+    }
+
+    #[test]
+    fn history_list_and_count_query_plans_use_the_archive_order_index() {
+        let store = Store::open_in_memory().expect("store");
+        let query = SessionQuery::default().normalized();
+        let (where_clause, args) = session_filters(&query, false);
+
+        let list_sql = format!(
+            "EXPLAIN QUERY PLAN {SESSION_SELECT}{where_clause} ORDER BY s.pinned DESC, s.updated_at DESC, s.id DESC LIMIT 51"
+        );
+        let list_plan = plan_details(&store, &list_sql, args.clone());
+        assert!(
+            list_plan
+                .iter()
+                .any(|detail| detail.contains("sessions_archive_order")),
+            "list plan: {list_plan:?}"
+        );
+
+        let count_sql = format!("EXPLAIN QUERY PLAN SELECT COUNT(*) FROM sessions s{where_clause}");
+        let count_plan = plan_details(&store, &count_sql, args);
+        assert!(
+            count_plan
+                .iter()
+                .any(|detail| detail.contains("COVERING INDEX sessions_archive_order")),
+            "count plan: {count_plan:?}"
+        );
+
+        let search_query = SessionQuery {
+            search: Some("long-term-query".to_string()),
+            ..SessionQuery::default()
+        }
+        .normalized();
+        let (search_where, search_args) = session_filters(&search_query, true);
+        let search_sql = format!(
+            "EXPLAIN QUERY PLAN {SESSION_SELECT}{search_where} ORDER BY s.pinned DESC, s.updated_at DESC, s.id DESC LIMIT 51"
+        );
+        let search_plan = plan_details(&store, &search_sql, search_args);
+        assert!(
+            search_plan
+                .iter()
+                .any(|detail| detail.contains("messages_fts")),
+            "search plan: {search_plan:?}"
+        );
+    }
+
+    fn plan_details(
+        store: &Store,
+        sql: &str,
+        args: Vec<rusqlite::types::Value>,
+    ) -> Vec<String> {
+        let mut statement = store.raw().prepare(sql).expect("explain");
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(args), |row| row.get::<_, String>(3))
+            .expect("plan rows");
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect plan")
     }
 }

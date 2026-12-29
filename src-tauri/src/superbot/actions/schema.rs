@@ -64,7 +64,7 @@ pub(super) const ACTIONS: &[ActionDef] = &[
     },
     ActionDef {
         name: "search_sessions",
-        description: "按关键字检索历史会话（有界只读列表，匹配标题、摘要与消息文本）。",
+        description: "按关键字检索历史会话（有界只读列表，匹配标题、摘要与消息文本）；query 为空时列出最近会话。",
         category: "history",
         permission: "readonly",
         requires_approval: false,
@@ -238,9 +238,11 @@ fn parameters_for(name: &str) -> Value {
         }),
         "search_sessions" => json!({
             "type": "object", "additionalProperties": false,
-            "required": ["query"],
             "properties": {
-                "query": { "type": "string", "maxLength": 200 },
+                "query": {
+                    "type": "string", "maxLength": 200,
+                    "description": "关键字；为空或省略时列出最近会话"
+                },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 20 }
             }
         }),
