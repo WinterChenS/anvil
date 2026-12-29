@@ -1,26 +1,32 @@
 // Current Anvi busy operation → its quiet placeholder emoji.
 //
-// The host snapshot is the only source: live tasks (queued/running/
-// awaiting_approval) are ranked deterministically, then the chosen task's kind
-// and title/detail text pick one emoji category. No clock, randomness or
-// process wording drives the emoji; the three dots behind it are static CSS
-// spans animated in superbot.css and carry no process text.
+// The host snapshot is the only source: the optional `busyOperation` field is
+// the live operation family reported by the main agent loop (direct tools and
+// model calls, no legacy task rows needed) and wins when present. Older hosts
+// omit it; then live tasks (queued/running/awaiting_approval) are ranked
+// deterministically and the chosen task's kind and title/detail text pick one
+// emoji category. No clock, randomness or process wording drives the emoji;
+// the three dots behind it are static CSS spans animated in superbot.css and
+// carry no process text.
 
 import type { SuperbotSnapshot, SuperbotTask } from './client'
 
-export type BusyOperation =
-  | 'thinking'
-  | 'search'
-  | 'browser'
-  | 'subagent'
-  | 'read'
-  | 'write'
-  | 'tool'
-  | 'schedule'
-  | 'memory'
-  | 'channel'
-  | 'approval'
-  | 'meeting'
+export const BUSY_OPERATIONS = [
+  'thinking',
+  'search',
+  'browser',
+  'subagent',
+  'read',
+  'write',
+  'tool',
+  'schedule',
+  'memory',
+  'channel',
+  'approval',
+  'meeting',
+] as const
+
+export type BusyOperation = (typeof BUSY_OPERATIONS)[number]
 
 /** The single emoji each operation shows while a turn is busy. */
 export const BUSY_OPERATION_EMOJI: Record<BusyOperation, string> = {
@@ -135,13 +141,30 @@ function classifyTask(task: SuperbotTask): BusyOperation {
   return 'tool'
 }
 
-/** The operation the busy placeholder reflects, derived only from host tasks. */
-export function busyOperation(snapshot: Pick<SuperbotSnapshot, 'tasks'>): BusyOperation {
+function isBusyOperation(value: unknown): value is BusyOperation {
+  return (
+    typeof value === 'string' &&
+    (BUSY_OPERATIONS as readonly string[]).includes(value)
+  )
+}
+
+/**
+ * The operation the busy placeholder reflects. The host-reported live
+ * `busyOperation` wins (it tracks direct model/tool calls even when no legacy
+ * task row exists); a missing or unknown value falls back to the deterministic
+ * legacy task classification, then plain thinking.
+ */
+export function busyOperation(
+  snapshot: Pick<SuperbotSnapshot, 'tasks' | 'busyOperation'>,
+): BusyOperation {
+  if (isBusyOperation(snapshot.busyOperation)) return snapshot.busyOperation
   const task = selectedLiveTask(snapshot.tasks)
   return task ? classifyTask(task) : 'thinking'
 }
 
 /** The single placeholder emoji for the current host busy operation. */
-export function busyOperationEmoji(snapshot: Pick<SuperbotSnapshot, 'tasks'>): string {
+export function busyOperationEmoji(
+  snapshot: Pick<SuperbotSnapshot, 'tasks' | 'busyOperation'>,
+): string {
   return BUSY_OPERATION_EMOJI[busyOperation(snapshot)]
 }

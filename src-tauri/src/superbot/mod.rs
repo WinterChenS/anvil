@@ -312,6 +312,44 @@ struct ApprovalRecord {
     tool_approval: Option<Arc<tool_backend::ToolApprovalState>>,
 }
 
+/// Session-only family of the work the main Anvi turn is doing right now.
+/// Drives the dynamic busy emoji in the trusted UI snapshot as optional
+/// `busyOperation`; never persisted to `state.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BusyOperation {
+    Thinking,
+    Search,
+    Browser,
+    Subagent,
+    Read,
+    Write,
+    Tool,
+    Schedule,
+    Memory,
+    Channel,
+    Approval,
+    Meeting,
+}
+
+impl BusyOperation {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Thinking => "thinking",
+            Self::Search => "search",
+            Self::Browser => "browser",
+            Self::Subagent => "subagent",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Tool => "tool",
+            Self::Schedule => "schedule",
+            Self::Memory => "memory",
+            Self::Channel => "channel",
+            Self::Approval => "approval",
+            Self::Meeting => "meeting",
+        }
+    }
+}
+
 struct Inner {
     config: Config,
     messages: Vec<Message>,
@@ -333,6 +371,8 @@ struct Inner {
     queue_result: VecDeque<QueuedInput>,
     /// Steering inputs waiting for the current turn's next model boundary.
     pending_steer: VecDeque<SteeringInput>,
+    /// Current main-agent operation family; memory-only, never persisted.
+    busy_operation: Option<BusyOperation>,
     in_reasoning: bool,
     compacting: bool,
     executions_in_flight: usize,
@@ -363,6 +403,7 @@ impl Inner {
             queue_user: VecDeque::new(),
             queue_result: VecDeque::new(),
             pending_steer: VecDeque::new(),
+            busy_operation: None,
             in_reasoning: false,
             compacting: false,
             executions_in_flight: 0,
@@ -670,6 +711,24 @@ impl Superbot {
 
     fn emit(&self) {
         self.backend.emit_changed();
+    }
+
+    /// Record the main agent turn's current operation family (session-only).
+    /// Emits only when the family actually changes so tool loops stay bounded;
+    /// never writes `state.json`.
+    pub(crate) fn set_busy_operation(&self, operation: Option<BusyOperation>) {
+        let changed = {
+            let mut inner = self.lock();
+            if inner.busy_operation == operation {
+                false
+            } else {
+                inner.busy_operation = operation;
+                true
+            }
+        };
+        if changed {
+            self.emit();
+        }
     }
 
     /// Register the host browser-tool backend (ARCH-03/07 adapter seam). The
@@ -1143,6 +1202,7 @@ impl Superbot {
             uncompacted_count,
             context_chars,
             compacting,
+            busy_operation,
         ) = {
             let mut inner = self.lock();
             if expire_approvals(&mut inner, now) {
@@ -1182,6 +1242,7 @@ impl Superbot {
             let compactions = inner.compactions.clone();
             let goals: Vec<Value> = inner.goals.iter().map(goal_snapshot_value).collect();
             let compacting = inner.compacting;
+            let busy_operation = inner.busy_operation;
             let messages = message_snapshot_values(&inner.messages);
             (
                 inner.config.enabled,
@@ -1202,13 +1263,14 @@ impl Superbot {
                 uncompacted_count,
                 context_chars,
                 compacting,
+                busy_operation,
             )
         };
         let estimated_tokens = estimate_tokens_for_chars(context_chars);
         let window_tokens = self.backend.context_window_tokens();
         // Additive workspace/plan summary: existing UI ignores unknown fields.
         let workspace = agent_loop::workspace_summary(self);
-        Ok(json!({
+        let mut snapshot = json!({
             "enabled": enabled,
             "proactive": proactive,
             "proactiveAutoReply": proactive_auto_reply,
@@ -1235,7 +1297,18 @@ impl Superbot {
             },
             "workspace": workspace,
             "capabilities": self.backend.catalog(),
-        }))
+        });
+        // Optional additive field: older hosts omit it and the UI falls back
+        // to legacy task classification. No active main-agent turn -> omitted.
+        if let Some(operation) = busy_operation
+            && let Some(object) = snapshot.as_object_mut()
+        {
+            object.insert(
+                "busyOperation".to_string(),
+                Value::String(operation.as_str().to_string()),
+            );
+        }
+        Ok(snapshot)
     }
 
     /// Apply one UI command and return the latest snapshot.

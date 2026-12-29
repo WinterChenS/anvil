@@ -6,6 +6,7 @@
 // payload is ignored and a fresh snapshot is read instead.
 
 import { invokeHost, listenHost, isTauriHost } from '../../host/tauri'
+import { BUSY_OPERATIONS, type BusyOperation } from './busyOperation'
 
 export const SUPERBOT_CHANGED_EVENT = 'anvil://superbot-changed'
 
@@ -285,6 +286,12 @@ export interface SuperbotSnapshot {
   proactiveAutoReply: boolean
   idleMinutes: number
   busy: boolean
+  /**
+   * Live operation family reported by the host main agent loop while busy
+   * (thinking/tool/search/browser...). Absent on older hosts and whenever no
+   * main agent turn is active; the UI then falls back to legacy task hints.
+   */
+  busyOperation?: BusyOperation
   messages: SuperbotMessage[]
   tasks: SuperbotTask[]
   approvals: SuperbotApproval[]
@@ -810,6 +817,15 @@ function readPendingHistory(value: unknown, index: number): SuperbotPendingHisto
   }
 }
 
+function busyOperationField(raw: Record<string, unknown>): BusyOperation | undefined {
+  const value = raw.busyOperation
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'string' || !(BUSY_OPERATIONS as readonly string[]).includes(value)) {
+    throw invalid(`busyOperation must be one of ${BUSY_OPERATIONS.join(', ')}`)
+  }
+  return value as BusyOperation
+}
+
 /** Validate a host snapshot instead of trusting an unchecked object. */
 export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   const raw = record(value, 'snapshot')
@@ -847,8 +863,11 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
   // Hosts before context reporting are tolerated with safe empty defaults; a
   // present context object is validated strictly field by field.
   const context = raw.context === undefined ? emptySuperbotContext() : readContextState(raw.context)
+  // Hosts before the live busy operation omit the field; anything present
+  // must name one of the known operation families.
+  const busyOperation = busyOperationField(raw)
   if (raw.capabilities === undefined) throw invalid('capabilities is missing')
-  return {
+  const snapshot: SuperbotSnapshot = {
     enabled: booleanField(raw, 'enabled'),
     proactive: booleanField(raw, 'proactive'),
     proactiveAutoReply,
@@ -868,6 +887,8 @@ export function parseSuperbotSnapshot(value: unknown): SuperbotSnapshot {
     context,
     capabilities: raw.capabilities,
   }
+  if (busyOperation !== undefined) snapshot.busyOperation = busyOperation
+  return snapshot
 }
 
 export function hasSuperbotHost(): boolean {

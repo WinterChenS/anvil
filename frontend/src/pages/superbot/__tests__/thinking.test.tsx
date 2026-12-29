@@ -7,6 +7,7 @@ import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import {
   emptySuperbotContext,
+  parseSuperbotSnapshot,
   type SuperbotCommand,
   type SuperbotSnapshot,
   type SuperbotTask,
@@ -359,6 +360,62 @@ describe('busy operation derived from the host snapshot', () => {
     const noStampNewer = liveTask({ id: 'b', title: '动作 search_sessions' })
     expect(busyOperationEmoji({ tasks: [noStampOlder, noStampNewer] })).toBe('🔍')
   })
+
+  it('prefers the host busyOperation field and falls back to legacy tasks', () => {
+    const operations: Array<{ operation: BusyOperation; emoji: string }> = [
+      { operation: 'thinking', emoji: '🤔' },
+      { operation: 'search', emoji: '🔍' },
+      { operation: 'browser', emoji: '🌐' },
+      { operation: 'subagent', emoji: '🤖' },
+      { operation: 'read', emoji: '📖' },
+      { operation: 'write', emoji: '✍️' },
+      { operation: 'tool', emoji: '🛠️' },
+      { operation: 'schedule', emoji: '⏰' },
+      { operation: 'memory', emoji: '🧠' },
+      { operation: 'channel', emoji: '✉️' },
+      { operation: 'approval', emoji: '⏳' },
+      { operation: 'meeting', emoji: '🎙️' },
+    ]
+    for (const item of operations) {
+      expect(busyOperation({ tasks: [], busyOperation: item.operation }), item.operation).toBe(
+        item.operation,
+      )
+      expect(
+        busyOperationEmoji({ tasks: [], busyOperation: item.operation }),
+        item.operation,
+      ).toBe(item.emoji)
+    }
+    // The live host field outranks legacy task hints even when both exist.
+    const browserTask = liveTask({ id: 'b', kind: 'browser', title: '查价' })
+    expect(busyOperation({ tasks: [browserTask], busyOperation: 'search' })).toBe('search')
+    expect(busyOperationEmoji({ tasks: [browserTask], busyOperation: 'search' })).toBe('🔍')
+    // Missing or unknown values fall back to the legacy task classification.
+    expect(busyOperation({ tasks: [browserTask] })).toBe('browser')
+    expect(
+      busyOperation({ tasks: [browserTask], busyOperation: 'unknown' as BusyOperation }),
+    ).toBe('browser')
+    expect(
+      busyOperationEmoji({ tasks: [], busyOperation: 'unknown' as BusyOperation }),
+    ).toBe('🤔')
+  })
+
+  it('parses busyOperation strictly while tolerating older snapshots', () => {
+    const raw = clone(snapshot({ busy: true })) as unknown as Record<string, unknown>
+    delete raw.busyOperation
+    expect(parseSuperbotSnapshot(raw).busyOperation).toBeUndefined()
+    expect(
+      parseSuperbotSnapshot({ ...raw, busyOperation: null }).busyOperation,
+    ).toBeUndefined()
+    expect(
+      parseSuperbotSnapshot({ ...raw, busyOperation: 'browser' }).busyOperation,
+    ).toBe('browser')
+    expect(() =>
+      parseSuperbotSnapshot({ ...raw, busyOperation: 'dancing' }),
+    ).toThrow(/busyOperation/)
+    expect(() =>
+      parseSuperbotSnapshot({ ...raw, busyOperation: 7 }),
+    ).toThrow(/busyOperation/)
+  })
 })
 
 describe('thinking placeholder', () => {
@@ -491,6 +548,120 @@ describe('thinking placeholder', () => {
       expect(thinkingDotSpans(placeholder)).toHaveLength(3)
       expect(placeholder.textContent).not.toMatch(/工具|搜索|思考|调用|thinking|search|tool/i)
     }
+  })
+
+  it('switches the emoji in place from live host operations without remounting the pill', async () => {
+    const host = installHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'browser' }),
+    )
+    renderAt()
+    const initial = await screen.findByTestId('superbot-thinking-placeholder')
+    expect(thinkingEmoji(initial)).toBe('🌐')
+    expect(thinkingDotSpans(initial)).toHaveLength(3)
+    expect(initial).toHaveAttribute('data-phase', 'entering')
+
+    const transitions: Array<{ busyOperation: BusyOperation; emoji: string }> = [
+      { busyOperation: 'search', emoji: '🔍' },
+      { busyOperation: 'tool', emoji: '🛠️' },
+      { busyOperation: 'write', emoji: '✍️' },
+      { busyOperation: 'approval', emoji: '⏳' },
+      { busyOperation: 'thinking', emoji: '🤔' },
+    ]
+    for (const step of transitions) {
+      host.setSnapshot(
+        snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: step.busyOperation }),
+      )
+      await act(async () => {
+        host.triggerChanged()
+      })
+      await waitFor(() =>
+        expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe(
+          step.emoji,
+        ),
+      )
+      const pill = screen.getByTestId('superbot-thinking-placeholder')
+      // Same DOM node: only the emoji text updates, no enter/leave replay.
+      expect(pill).toBe(initial)
+      expect(pill).toHaveAttribute('data-phase', 'entering')
+      expect(thinkingDotSpans(pill)).toHaveLength(3)
+      expect(visibleText(pill)).toBe(step.emoji)
+      expect(pill.textContent).not.toMatch(/工具|搜索|思考|调用|thinking|search|tool/i)
+    }
+
+    // A host field wins over legacy task rows; removing it falls back to tasks.
+    host.setSnapshot(
+      snapshot({
+        busy: true,
+        messages: [USER_MESSAGE],
+        busyOperation: 'search',
+        tasks: [liveTask({ id: 'browser', kind: 'browser', title: '查价' })],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await waitFor(() =>
+      expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('🔍'),
+    )
+    host.setSnapshot(
+      snapshot({
+        busy: true,
+        messages: [USER_MESSAGE],
+        tasks: [liveTask({ id: 'browser', kind: 'browser', title: '查价' })],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await waitFor(() =>
+      expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('🌐'),
+    )
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(initial)
+  })
+
+  it('keeps the follow-up leave/enter replacement while the emoji switches live', async () => {
+    const host = installFollowUpHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'browser' }),
+    )
+    renderAt()
+    const initial = await screen.findByTestId('superbot-thinking-placeholder')
+    expect(thinkingEmoji(initial)).toBe('🌐')
+
+    typeAndSend('先改成搜索')
+    await flushAsync()
+    const leaving = screen.getByTestId('superbot-thinking-placeholder')
+    expect(leaving).toHaveAttribute('data-phase', 'leaving')
+    expect(leaving).toHaveAttribute('data-processing-key', 'u1')
+    host.setSnapshot(
+      snapshot({
+        busy: true,
+        messages: [
+          USER_MESSAGE,
+          { id: 'msg-user-2', role: 'user', text: '先改成搜索', at: 2001 },
+        ],
+        busyOperation: 'search',
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await waitFor(() =>
+      expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('🔍'),
+    )
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(leaving)
+    expect(leaving).toHaveAttribute('data-phase', 'leaving')
+
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+        'data-processing-key',
+        'msg-user-2',
+      ),
+    )
+    const entered = screen.getByTestId('superbot-thinking-placeholder')
+    expect(entered).not.toBe(leaving)
+    expect(entered).toHaveAttribute('data-phase', 'entering')
+    expect(thinkingEmoji(entered)).toBe('🔍')
+    expect(thinkingDotSpans(entered)).toHaveLength(3)
   })
 
   it('hides the placeholder when the next assistant reply arrives or the bot settles', async () => {

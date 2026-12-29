@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use std::collections::HashMap;
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use super::tool_backend::{BrowserToolBackend, SuperbotUiApprovalGate};
 use super::agent_loop::{
     MAX_AGENT_ITERATIONS, MAX_TOOL_CALLS_PER_TURN, TEST_SENSITIVE_TOOL, WORKSPACE_ID, TurnPolicy,
-    agent_lock, call_with_timeout, ensure_agent_runtime,
+    agent_lock, busy_operation_for_tool, call_with_timeout, ensure_agent_runtime,
 };
 use super::*;
 
@@ -42,6 +42,8 @@ struct LoopBackend {
     emits: AtomicUsize,
     chat_running: AtomicBool,
     notify_blocks: Mutex<VecDeque<(mpsc::Sender<()>, Receiver<()>)>>,
+    busy_observer: Mutex<Option<Weak<Superbot>>>,
+    busy_operations: Mutex<Vec<Option<String>>>,
 }
 
 impl LoopBackend {
@@ -58,6 +60,8 @@ impl LoopBackend {
             emits: AtomicUsize::new(0),
             chat_running: AtomicBool::new(false),
             notify_blocks: Mutex::new(VecDeque::new()),
+            busy_observer: Mutex::new(None),
+            busy_operations: Mutex::new(Vec::new()),
         });
         (Arc::clone(&inner) as Arc<dyn Backend>, inner)
     }
@@ -99,6 +103,25 @@ impl Backend for LoopBackend {
 
     fn emit_changed(&self) {
         self.emits.fetch_add(1, Ordering::SeqCst);
+        let observed = {
+            let observer = self.busy_observer.lock().unwrap();
+            observer
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .and_then(|superbot| {
+                    superbot
+                        .inner
+                        .try_lock()
+                        .ok()
+                        .map(|inner| inner.busy_operation.map(BusyOperation::as_str))
+                })
+        };
+        if let Some(operation) = observed {
+            self.busy_operations
+                .lock()
+                .unwrap()
+                .push(operation.map(str::to_string));
+        }
     }
 
     fn bundled_pi(&self) -> Result<Arc<anvil_catalog::runtime::bundled::BundledPi>, String> {
@@ -142,6 +165,14 @@ impl LoopBackend {
             .lock()
             .unwrap()
             .push_back((entered, release));
+    }
+
+    fn observe_busy_operation(&self, superbot: &Arc<Superbot>) {
+        *self.busy_observer.lock().unwrap() = Some(Arc::downgrade(superbot));
+    }
+
+    fn busy_operations(&self) -> Vec<Option<String>> {
+        self.busy_operations.lock().unwrap().clone()
     }
 }
 
@@ -6253,4 +6284,397 @@ fn dsml_multi_invoke_with_steering_keeps_real_result_and_replies() {
         Some("已停止继续操作，保留了打开页面的真实结果。")
     );
     harness.cleanup();
+}
+
+// ───────────────────────── Dynamic busy emoji (BUSY-EMOJI-DYNAMIC-01) ─────────────────────────
+
+fn collapsed_busy_operations(operations: &[Option<String>]) -> Vec<Option<&str>> {
+    let mut collapsed: Vec<Option<&str>> = Vec::new();
+    for operation in operations {
+        let value = operation.as_deref();
+        if collapsed.last() != Some(&value) {
+            collapsed.push(value);
+        }
+    }
+    collapsed
+}
+
+#[test]
+fn busy_operation_for_tool_maps_structural_names_and_query_argument() {
+    let cases: &[(&str, Value, BusyOperation)] = &[
+        ("browser.open", json!({ "url": "https://example.test" }), BusyOperation::Browser),
+        ("browser.observe", json!({}), BusyOperation::Browser),
+        ("browser.text", json!({}), BusyOperation::Browser),
+        ("browser.html", json!({}), BusyOperation::Browser),
+        ("browser.act", json!({ "action": "click", "ref": "r1" }), BusyOperation::Browser),
+        ("browser.close", json!({}), BusyOperation::Browser),
+        ("browser.operator.start", json!({ "goal": "x" }), BusyOperation::Browser),
+        ("ask_user", json!({ "question": "继续吗？" }), BusyOperation::Approval),
+        ("approval.request", json!({}), BusyOperation::Approval),
+        ("agent.spawn", json!({}), BusyOperation::Subagent),
+        ("agent.send", json!({}), BusyOperation::Subagent),
+        ("agent.wait", json!({}), BusyOperation::Subagent),
+        ("agent.stop", json!({}), BusyOperation::Subagent),
+        ("schedule.create", json!({}), BusyOperation::Schedule),
+        ("schedule.list", json!({}), BusyOperation::Schedule),
+        ("schedule.cancel", json!({}), BusyOperation::Schedule),
+        ("workspace.read", json!({ "path": "notes.md" }), BusyOperation::Read),
+        ("workspace.list", json!({}), BusyOperation::Read),
+        ("workspace.list", json!({ "query": "   " }), BusyOperation::Read),
+        ("workspace.list", json!({ "query": "report" }), BusyOperation::Search),
+        ("task.get", json!({ "taskId": "t1" }), BusyOperation::Read),
+        ("task.list", json!({}), BusyOperation::Read),
+        ("plan.get", json!({}), BusyOperation::Read),
+        ("workspace.write", json!({ "path": "a.md", "content": "x" }), BusyOperation::Write),
+        ("plan.update", json!({}), BusyOperation::Write),
+        ("save_memory", json!({}), BusyOperation::Memory),
+        ("memory.save", json!({}), BusyOperation::Memory),
+        ("memory.search", json!({ "query": "notes" }), BusyOperation::Search),
+        ("search_docs", json!({}), BusyOperation::Search),
+        ("find_file", json!({}), BusyOperation::Search),
+        ("query_records", json!({}), BusyOperation::Search),
+        ("grep_files", json!({}), BusyOperation::Search),
+        ("record_meeting", json!({}), BusyOperation::Meeting),
+        ("meeting.start", json!({}), BusyOperation::Meeting),
+        ("audio.record", json!({}), BusyOperation::Meeting),
+        ("send_message", json!({}), BusyOperation::Channel),
+        ("list_channels", json!({}), BusyOperation::Channel),
+        ("channel.post", json!({}), BusyOperation::Channel),
+        ("mail.send", json!({}), BusyOperation::Channel),
+        ("custom.alpha", json!({}), BusyOperation::Tool),
+        ("tools.unknown", json!({}), BusyOperation::Tool),
+        ("widget", json!({}), BusyOperation::Tool),
+    ];
+    for (name, arguments, expected) in cases {
+        assert_eq!(
+            busy_operation_for_tool(name, arguments),
+            *expected,
+            "operation for {name} {arguments}"
+        );
+    }
+    // The reportable names match the frontend allowlist spellings.
+    for operation in [
+        BusyOperation::Thinking,
+        BusyOperation::Search,
+        BusyOperation::Browser,
+        BusyOperation::Subagent,
+        BusyOperation::Read,
+        BusyOperation::Write,
+        BusyOperation::Tool,
+        BusyOperation::Schedule,
+        BusyOperation::Memory,
+        BusyOperation::Channel,
+        BusyOperation::Approval,
+        BusyOperation::Meeting,
+    ] {
+        assert!(!operation.as_str().is_empty());
+    }
+    assert_eq!(BusyOperation::Thinking.as_str(), "thinking");
+    assert_eq!(BusyOperation::Browser.as_str(), "browser");
+    assert_eq!(BusyOperation::Approval.as_str(), "approval");
+}
+
+#[test]
+fn busy_operation_switches_live_for_each_tool_and_clears_after_the_turn() {
+    let harness = make("busy-op-batch");
+    let fake_browser = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake_browser.clone() as Arc<dyn BrowserToolBackend>);
+    let fake_schedule = FakeScheduleService::new();
+    harness.superbot.set_schedule_service(fake_schedule.clone());
+    harness.backend.observe_busy_operation(&harness.superbot);
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "browser.open", "arguments": { "url": "https://example.test" }, "callId": "open-1" },
+            { "name": "memory.search", "arguments": { "query": "回复偏好", "limit": 1 }, "callId": "mem-1" },
+            { "name": "workspace.write", "arguments": { "path": "notes.md", "content": "hello" }, "callId": "write-1" },
+            { "name": "workspace.read", "arguments": { "path": "notes.md" }, "callId": "read-1" },
+            { "name": "agent.wait", "arguments": { "agentId": "anvi-missing", "timeoutMs": 1 }, "callId": "wait-1" },
+            { "name": "schedule.list", "arguments": {}, "callId": "sched-1" },
+            { "name": "ask_user", "arguments": { "question": "要继续吗？", "choices": ["继续", "停止"] }, "callId": "ask-1" },
+            { "name": "custom.alpha", "arguments": {}, "callId": "generic-1" }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "工具批次已完成。",
+        "operations": []
+    }));
+
+    harness.send("执行一组工具");
+
+    let operations = harness.backend.busy_operations();
+    let collapsed = collapsed_busy_operations(&operations);
+    assert_eq!(
+        collapsed,
+        vec![
+            None,
+            Some("thinking"),
+            Some("browser"),
+            Some("thinking"),
+            Some("search"),
+            Some("thinking"),
+            Some("write"),
+            Some("thinking"),
+            Some("read"),
+            Some("thinking"),
+            Some("subagent"),
+            Some("thinking"),
+            Some("schedule"),
+            Some("thinking"),
+            Some("approval"),
+            Some("thinking"),
+            Some("tool"),
+            Some("thinking"),
+            None,
+        ],
+        "expected ordered operation transitions, got {operations:?}"
+    );
+    assert!(
+        harness.backend.emits.load(Ordering::SeqCst) <= 60,
+        "operation changes must stay bounded, got {} emits",
+        harness.backend.emits.load(Ordering::SeqCst)
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert_eq!(fake_browser.calls().len(), 1);
+    assert_eq!(fake_browser.calls()[0].0, "browser.open");
+    let state_text = std::fs::read_to_string(
+        harness.data_dir.join("superbot").join("state.json"),
+    )
+    .expect("state text");
+    assert!(
+        !state_text.contains("busyOperation") && !state_text.contains("busy_operation"),
+        "busy operation must stay session-only: {state_text}"
+    );
+
+    // Restart does not resurrect any operation; snapshots stay compatible.
+    harness.superbot.shutdown();
+    let (backend2, backend2_inner) = LoopBackend::new();
+    let (reasoner2, _requests2) = ScriptedReasoner::new();
+    let reasoner_trait2: Arc<dyn Reasoner> = reasoner2.clone();
+    let restarted = Superbot::new(
+        harness.data_dir.clone(),
+        backend2,
+        reasoner_trait2,
+        START + 1_000,
+    );
+    let restored = restarted.snapshot(START + 1_000).expect("restored snapshot");
+    assert!(restored.get("busyOperation").is_none(), "{restored}");
+    assert!(backend2_inner.busy_operations().is_empty());
+    restarted.shutdown();
+    let _ = std::fs::remove_dir_all(&harness.root);
+}
+
+#[test]
+fn busy_operation_keeps_tool_category_while_blocked_and_returns_to_thinking() {
+    let harness = make("busy-op-blocked-browser");
+    let fake = FakeBrowser::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fake.block_next_call(entered_tx, release_rx);
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let (model_entered_tx, model_entered_rx) = mpsc::channel();
+    let (model_release_tx, model_release_rx) = mpsc::channel();
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "browser.open",
+            "arguments": { "url": "https://example.test" },
+            "callId": "open-1"
+        }]
+    }));
+    harness.reasoner.push_blocked(
+        model_entered_tx,
+        model_release_rx,
+        json!({ "reply": "已按补充要求处理完成。", "operations": [] }),
+    );
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "打开页面" }), START)
+        .expect("send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("slow browser tool entered");
+    let blocked_tool = harness.snapshot();
+    assert_eq!(blocked_tool["busy"], json!(true));
+    assert_eq!(blocked_tool["busyOperation"], json!("browser"), "{blocked_tool}");
+
+    // Steering while the tool is still running never clears or mislabels it.
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "补充：看完就停止" }), START + 1)
+        .expect("send steering");
+    let steered = harness.snapshot();
+    assert_eq!(steered["busy"], json!(true));
+    assert_eq!(steered["busyOperation"], json!("browser"), "{steered}");
+    release_tx.send(()).expect("release browser tool");
+
+    model_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("next model call entered");
+    let between = harness.snapshot();
+    assert_eq!(between["busy"], json!(true));
+    assert_eq!(between["busyOperation"], json!("thinking"), "{between}");
+    model_release_tx.send(()).expect("release next model call");
+    wait_idle(&harness.superbot, START + 2);
+
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert_eq!(fake.calls().len(), 1);
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].prompt.contains("【用户补充（Steering）】"));
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["已按补充要求处理完成。"]
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn busy_operation_shows_approval_while_waiting_then_restores_tool_category() {
+    let harness = make("busy-op-approval");
+    register_test_sensitive_tool(&harness);
+    harness.backend.observe_busy_operation(&harness.superbot);
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": TEST_SENSITIVE_TOOL,
+            "arguments": { "note": "busy emoji approval wait" },
+            "callId": "sens-1"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "审批完成后已写入。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "执行敏感写入" }), START)
+        .expect("send");
+    assert!(
+        wait_until(|| tool_approval_card(&harness).is_some(), 3_000),
+        "approval card did not appear"
+    );
+    let waiting = harness.snapshot();
+    assert_eq!(waiting["busy"], json!(true));
+    assert_eq!(waiting["busyOperation"], json!("approval"), "{waiting}");
+    let card = tool_approval_card(&harness).expect("approval card");
+    let id = card["id"].as_str().expect("approval id").to_string();
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": id, "approve": true }),
+            START + 1_000,
+        )
+        .expect("approve card");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    let operations = harness.backend.busy_operations();
+    let collapsed = collapsed_busy_operations(&operations);
+    let approval_position = collapsed
+        .iter()
+        .position(|value| *value == Some("approval"))
+        .unwrap_or_else(|| panic!("approval never reported: {collapsed:?}"));
+    let write_after = collapsed[approval_position..]
+        .iter()
+        .any(|value| *value == Some("write"));
+    assert!(
+        write_after,
+        "tool category restored after approval: {collapsed:?}"
+    );
+    assert!(
+        collapsed.last() == Some(&None),
+        "busy operation cleared after turn: {collapsed:?}"
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["审批完成后已写入。"]
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn busy_operation_clears_on_stop_disable_and_model_error() {
+    // User stop while a model call is in flight.
+    let stopped = make("busy-op-stop");
+    let (entered, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    stopped.reasoner.push_blocked(
+        entered,
+        release_rx,
+        json!({ "reply": "", "tool_calls": [{ "name": "workspace.write", "arguments": { "path": "x.md", "content": "x" } }] }),
+    );
+    stopped
+        .superbot
+        .command(json!({ "type": "send", "text": "停止测试" }), START)
+        .expect("send");
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("entered");
+    assert_eq!(stopped.snapshot()["busyOperation"], json!("thinking"));
+    stopped
+        .superbot
+        .command(json!({ "type": "stop" }), START)
+        .expect("stop");
+    release_tx.send(()).expect("release");
+    wait_idle(&stopped.superbot, START);
+    let snapshot = stopped.snapshot();
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    stopped.cleanup();
+
+    // Disable while the model call is in flight.
+    let disabled = make("busy-op-disable");
+    let (entered, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    disabled.reasoner.push_blocked(
+        entered,
+        release_rx,
+        json!({ "reply": "稍后回复", "operations": [] }),
+    );
+    disabled
+        .superbot
+        .command(json!({ "type": "send", "text": "禁用测试" }), START)
+        .expect("send");
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("entered");
+    assert_eq!(disabled.snapshot()["busyOperation"], json!("thinking"));
+    disabled
+        .superbot
+        .command(json!({ "type": "configure", "enabled": false }), START)
+        .expect("disable");
+    release_tx.send(()).expect("release");
+    wait_idle(&disabled.superbot, START);
+    assert!(
+        disabled.snapshot().get("busyOperation").is_none(),
+        "{:?}",
+        disabled.snapshot()
+    );
+    disabled.cleanup();
+
+    // Model error ends the turn without leaving a stale operation.
+    let errored = make("busy-op-error");
+    errored
+        .superbot
+        .command(json!({ "type": "send", "text": "模型失败测试" }), START)
+        .expect("send");
+    wait_idle(&errored.superbot, START);
+    let snapshot = errored.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert!(
+        role_texts(&snapshot, "system")
+            .iter()
+            .any(|line| line.contains("模型推理失败")),
+        "{snapshot}"
+    );
+    errored.cleanup();
 }

@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::pi::{self, ToolCallRequested};
 use super::tool_backend::BrowserToolBackend;
 use super::work_tools::{self, HandlerOutput};
-use super::{Backend, ReasonRequest, Superbot};
+use super::{Backend, BusyOperation, ReasonRequest, Superbot};
 
 /// Default persistent workspace id for the Anvi main agent.
 pub(crate) const WORKSPACE_ID: &str = "workspace-default";
@@ -252,6 +252,18 @@ struct ToolOutcome {
     untrusted: bool,
 }
 
+/// Clears the session-only busy operation on every turn exit path (final
+/// reply, loop cap, user stop, disable/shutdown, model error or unwind).
+struct BusyOperationGuard<'a> {
+    superbot: &'a Superbot,
+}
+
+impl Drop for BusyOperationGuard<'_> {
+    fn drop(&mut self) {
+        self.superbot.set_busy_operation(None);
+    }
+}
+
 enum PreparedCall {
     Execute {
         request: PolicyRequest,
@@ -278,6 +290,7 @@ pub(crate) fn run_turn(
     at: i64,
 ) {
     superbot.agent_cancel.store(false, Ordering::SeqCst);
+    let _busy_operation_guard = BusyOperationGuard { superbot };
     let system = pi::SYSTEM_PROMPT.to_string();
     let base_prompt = prompt;
     let mut entries: Vec<String> = Vec::new();
@@ -493,6 +506,9 @@ pub(crate) fn run_turn(
                 at,
                 policy,
             );
+            // The tool finished; the next model call or tool batch step starts
+            // from a clean thinking state until the next tool category applies.
+            superbot.set_busy_operation(Some(BusyOperation::Thinking));
             if outcome.untrusted {
                 untrusted_seen = true;
             }
@@ -543,6 +559,9 @@ fn reason_call(
     images: &[PathBuf],
     at: i64,
 ) -> Option<String> {
+    // Every model call (first round, tool-result round, steering re-prompt or
+    // format retry) is thinking work until a tool call runs.
+    superbot.set_busy_operation(Some(BusyOperation::Thinking));
     match superbot.reasoner.reason(&ReasonRequest {
         system: system.to_string(),
         prompt,
@@ -748,6 +767,8 @@ fn execute_tool_call(
     at: i64,
     policy: &mut TurnPolicy,
 ) -> ToolOutcome {
+    let tool_operation = busy_operation_for_tool(&call.name, &call.arguments);
+    superbot.set_busy_operation(Some(tool_operation));
     let call_id = call.call_id.clone();
     let prepared = {
         let mut guard = agent_lock(superbot);
@@ -929,6 +950,9 @@ fn execute_tool_call(
             external,
         } => {
             let gate = superbot.host_approval_gate();
+            // Waiting on the trusted-UI decision card is an approval wait, not
+            // the tool's own work; AllowOnce restores the tool category below.
+            superbot.set_busy_operation(Some(BusyOperation::Approval));
             match gate.decide(&request, &approval_id) {
                 super::tool_backend::ApprovalOutcome::Pending => {
                     let result = ToolResult::approval_required(&call_id, &summary);
@@ -1062,6 +1086,9 @@ fn execute_tool_call(
         call_id: call_id.clone(),
         turn_key: turn_key.to_string(),
     };
+    // Restore the tool's own category after an approval wait (no-op for tools
+    // that never needed one).
+    superbot.set_busy_operation(Some(tool_operation));
     let handler_result = run_handler(superbot, &call.name, &call.arguments, at, &agent_context);
     let (result, untrusted) = match handler_result {
         Ok(output) => {
@@ -1291,6 +1318,76 @@ fn is_browser_tool(name: &str) -> bool {
             | "browser.operator.wait"
             | "browser.operator.stop"
     )
+}
+
+fn name_tokens(name: &str) -> Vec<String> {
+    name.split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+fn has_name_keyword(tokens: &[String], keywords: &[&str]) -> bool {
+    tokens.iter().any(|token| {
+        keywords
+            .iter()
+            .any(|keyword| token == keyword || token.strip_suffix('s') == Some(*keyword))
+    })
+}
+
+fn has_query_argument(arguments: &Value) -> bool {
+    arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .is_some_and(|query| !query.trim().is_empty())
+}
+
+/// Map one host tool call to the dynamic busy-operation family. The decision
+/// is structural (tool namespace/verb and an explicit non-empty `query`
+/// argument), never driven by page text or site keywords.
+pub(crate) fn busy_operation_for_tool(name: &str, arguments: &Value) -> BusyOperation {
+    let lower = name.trim().to_ascii_lowercase();
+    let tokens = name_tokens(&lower);
+    let query = has_query_argument(arguments);
+    if lower.starts_with("browser.") {
+        return BusyOperation::Browser;
+    }
+    if lower == "ask_user" || lower.starts_with("approval.") {
+        return BusyOperation::Approval;
+    }
+    if lower.starts_with("agent.") {
+        return BusyOperation::Subagent;
+    }
+    if lower.starts_with("schedule.") {
+        return BusyOperation::Schedule;
+    }
+    if has_name_keyword(&tokens, &["search", "find", "query", "grep", "lookup"]) || query {
+        return BusyOperation::Search;
+    }
+    if has_name_keyword(&tokens, &["meeting", "record", "audio"]) {
+        return BusyOperation::Meeting;
+    }
+    if has_name_keyword(&tokens, &["channel", "mail", "send", "message"]) {
+        return BusyOperation::Channel;
+    }
+    if lower.starts_with("memory.") || has_name_keyword(&tokens, &["memory", "remember"]) {
+        return BusyOperation::Memory;
+    }
+    if lower.starts_with("workspace.write")
+        || lower.starts_with("plan.update")
+        || has_name_keyword(&tokens, &["write", "edit", "create", "update", "save"])
+    {
+        return BusyOperation::Write;
+    }
+    if lower.starts_with("workspace.read")
+        || lower.starts_with("workspace.list")
+        || lower.starts_with("task.")
+        || lower == "plan.get"
+        || has_name_keyword(&tokens, &["read", "list", "get", "show", "open", "view"])
+    {
+        return BusyOperation::Read;
+    }
+    BusyOperation::Tool
 }
 
 fn scope_key_for_tool(tool: &str, workspace_id: &str) -> String {
