@@ -395,3 +395,11 @@ git diff --check
 - **真实桌面抽检** `9642383`：隔离 app + 真实本地 magpie 模型回复“累了”话题温暖自然、无 AI 腔/技术术语；打开浏览器面板验证无 toolbar、悬浮按钮位于 tab strip 右上角不挡 `+`、点击可收起恢复侧栏；截图 `docs/evidence/superbot-ui/visual-browser-close-spotcheck.png`；证据 `human-prompt-browser-close-spotcheck.md`。
 - **测试**：Rust 全工作区 1715 passed / 0 failed / 52 ignored；frontend 149 files / 1431 tests passed；frontend build 成功；`git diff --check` clean。
 - **新 DMG**：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`（96.73 MiB），SHA-256 `a7fac5f7242e47d5bd4716a24995e73b54f71549301f47e7e11f93ca7f9a4cf9`；`hdiutil verify` VALID、`codesign --verify --deep --strict` 通过（ad-hoc 未公证）、bundle id `app.anvil.desktop`、打包前端新资产 `SuperbotPage-BaRLuD8o.js`/`SuperbotPage-D01ywZNe.css`、bundled Pi 1.11.0/node 24.16.0 已校验。集成 HEAD `9642383`；main/origin 仍在旧 `bf885e9` 未推送。已清理所有自建 app/fixture/caffeinate 进程。
+
+## 15. 2026-12-29 用户四项修复（过程开关 / 滚动 / 真实站点 / 记忆静默）
+
+- **SITE-FIELDS-01** `536ecaa`：隐藏 snapshot refs 不再进入凭证字段/验证码/登录输入判定；修复真实登录页 `command.../filter...` 隐藏输入污染导致 `credential_unavailable`；用隔离 app + 用户明确授权站点实测登录成功进入日志管理（超级管理员/PC 版），日志/事件/审计无凭证泄漏，临时真实输入 flow 已删除；evidence `docs/evidence/superbot-ui/real-site-hidden-credential-fields.md`。
+- **MEMORY-SILENT-01** `e463b01`：`save_memory` 改 `permission="automatic"`/无需审批，同一回合静默写入，无 approval/approvalHistory/awaiting_approval/额外模型轮次；search_memory/memory.search 静默；真实桌面验证静默保存偏好 + 检索回复 + 无确认卡；evidence `memory-silent.md` + `memory-silent-desktop.png`。
+- **UI-PROCESS-SCROLL-01** `eef65ce`：协作/过程事件卡默认受 `taskDebug`（「显示任务调试与处理过程」）开关控制，默认关闭主时间线只留消息/富附件/审批/待决策/凭证卡，右侧协作记录仍保留；新增 streamScroll/useStreamFollowScroll + ResizeObserver/rAF 对齐普通 Agent 滚动跟随，修复“回到最新”卡住；真实桌面验证默认过程卡隐藏、上滚出现按钮、点击贴底可重复、长回复自动贴底；evidence `process-cards-toggle-and-scroll-follow.md`。
+- 最终验证：Rust **1720 passed / 0 failed / 52 ignored**；frontend **151 files / 1442 tests passed**；frontend build 成功；`git diff --check` clean；综合证据 `docs/evidence/superbot-ui/final4-fixes-and-real-site.md`。
+- **最新 DMG**：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`（96.73 MiB），SHA-256 `f682a74863151f763e722f2b2b37aeaaa4661aadc262fe4d0fd0692666869b0f`；hdiutil VALID、codesign 通过、bundle id `app.anvil.desktop`、打包前端资产 `SuperbotPage-uLeDukBa.js`/`D-Avk6Wt.css`、bundled Pi 1.11.0/node 24.16.0 已核对。集成 HEAD 见后续 docs commit；main/origin 仍在 `bf885e9` 未推送。已清理全部自建 app/fixture 与 caffeinate 进程。
