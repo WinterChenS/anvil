@@ -38,6 +38,8 @@ pub mod service;
 pub mod store;
 pub mod transcription;
 pub mod silero;
+pub mod tinyasr_engine;
+pub mod tinyasr_model;
 pub mod vad;
 pub mod wav;
 

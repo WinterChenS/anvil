@@ -181,6 +181,11 @@ Issues and pull requests are welcome. A useful change is small, focused, and tes
 
 Apache License 2.0 — see [LICENSE](LICENSE).
 
+The meetings feature integrates TinyASR (vendored at `third_party/tinyasr/`) and
+its language models, which are licensed under GPL-3.0-or-later with an app store
+exception. Distributing a build that includes TinyASR or its models carries the
+obligations described in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Acknowledgements
 
 - [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) — the bundled runtime, and the provider/auth module the sign-in helper drives.

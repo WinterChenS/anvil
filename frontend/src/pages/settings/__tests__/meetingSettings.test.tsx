@@ -1,7 +1,7 @@
 // 设置 → 会议. The pane exists to make three costs visible: the language the
 // recorder listens for, the core the rolling preview holds while a meeting runs,
-// and the 547 MB model that has to be fetched once. Each test below drives one of
-// them against a host and checks what was asked for and what the user sees.
+// and the model that has to be fetched once. Each test below drives one of them
+// against a host and checks what was asked for and what the user sees.
 
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -23,6 +23,8 @@ function installHost(
     liveEnabled?: boolean
     pinned?: boolean
     bundled?: boolean
+    /** Include the recommended TinyASR pack and one folded sibling. */
+    tinyasr?: boolean
   } = {},
 ): Call[] {
   const calls: Call[] = []
@@ -32,7 +34,40 @@ function installHost(
   let liveModel = baseId
   const models = () => {
     const installed = options.installed ?? true
+    const tinyasr = options.tinyasr
+      ? [
+          {
+            id: 'tinyasr-zh',
+            file: 'zh.tzf.gz',
+            label: 'TinyASR Chinese (Simplified & Traditional)',
+            license: 'GPL-3.0-or-later (tinyasr)',
+            bytes: 157_286_400,
+            bytesOnDisk: installed && !options.downloading ? 157_286_400 : 0,
+            installed: installed && !options.downloading,
+            downloading: false,
+            bundled: false,
+            error: null,
+            engine: 'tinyasr',
+            recommended: true,
+          },
+          {
+            id: 'tinyasr-ja',
+            file: 'ja.tzf.gz',
+            label: 'TinyASR Japanese',
+            license: 'GPL-3.0-or-later (tinyasr)',
+            bytes: 52_428_800,
+            bytesOnDisk: installed ? 52_428_800 : 0,
+            installed,
+            downloading: false,
+            bundled: false,
+            error: null,
+            engine: 'tinyasr',
+            recommended: false,
+          },
+        ]
+      : []
     return [
+      ...tinyasr,
       {
         id: largeId,
         file: 'ggml-large-v3-turbo-q5_0.bin',
@@ -143,7 +178,7 @@ describe('the meeting settings pane', () => {
     const toggle = await screen.findByRole('switch', { name: '录制时显示滚动文字' })
     expect(toggle).toHaveAttribute('aria-checked', 'true')
     // The honest part: the delay, and the fact that it is not the final text.
-    expect(screen.getByText(/滞后约 20–40 秒/)).toBeInTheDocument()
+    expect(screen.getByText(/预览文字只作提示/)).toBeInTheDocument()
 
     await userEvent.click(toggle)
     await waitFor(() => {
@@ -174,6 +209,40 @@ describe('the meeting settings pane', () => {
     // flashed "model ready" the moment the command returned.
     expect(screen.queryByTestId('settings-meeting-notice')).toBeNull()
     expect(screen.queryByText('模型已就绪')).toBeNull()
+  })
+
+  it('recommends the TinyASR pack for the system language and folds the other languages', async () => {
+    const calls = installHost({ installed: false, tinyasr: true })
+    renderAt('/settings#meeting')
+
+    const hint = await screen.findByTestId('settings-meeting-model-recommended-hint')
+    expect(hint).toHaveTextContent('当前系统语言')
+
+    const row = await screen.findByTestId('meeting-model-tinyasr-zh')
+    expect(row).toHaveTextContent('TinyASR Chinese (Simplified & Traditional)')
+    expect(row).toHaveTextContent('推荐')
+    // The size and licence come from the host entry, not from fixed copy.
+    expect(row).toHaveTextContent('150 MB · GPL-3.0-or-later (tinyasr)')
+    // Recommended first, compatible Whisper models still listed, siblings folded.
+    const rows = within(screen.getByTestId('settings-meeting-model-list')).getAllByTestId(/^meeting-model-/)
+    expect(rows[0]).toHaveAttribute('data-testid', 'meeting-model-tinyasr-zh')
+    expect(screen.getByTestId('meeting-model-whisper-large-v3-turbo-q5_0')).toBeInTheDocument()
+    expect(screen.queryByTestId('meeting-model-tinyasr-ja')).toBeNull()
+
+    const more = screen.getByRole('button', { name: '其他语言包（1）' })
+    expect(more).toHaveAttribute('aria-expanded', 'false')
+    await userEvent.click(more)
+    expect(more).toHaveAttribute('aria-expanded', 'true')
+    expect(more).toHaveTextContent('收起其他语言包（1）')
+    const other = await screen.findByTestId('meeting-model-tinyasr-ja')
+    expect(other).toHaveTextContent('50 MB · GPL-3.0-or-later (tinyasr)')
+
+    await userEvent.click(within(row).getByRole('button', { name: /下载模型/ }))
+    await waitFor(() => {
+      expect(calls.find((call) => call.command === 'meeting_model_install')?.args).toEqual({
+        modelId: 'tinyasr-zh',
+      })
+    })
   })
 
   it('shows how far a download has got instead of a spinner', async () => {

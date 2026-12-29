@@ -214,6 +214,22 @@ body.overlay-body {
   padding-top: 1px;
 }
 
+/* The unconfirmed partial is a preview, not a transcript row: muted italic text
+   with a compact tag so it reads differently from committed lines. */
+.ov-line-partial {
+  color: var(--muted, #6b7280);
+  font-style: italic;
+}
+
+.ov-line-tag {
+  flex: none;
+  padding-top: 1px;
+  font-size: 9.5px;
+  font-weight: 600;
+  font-style: normal;
+  color: var(--accent, #4a6cf7);
+}
+
 /* Docked against a screen edge: the clock, dimmed, nothing else.
    The host gives each edge its own window shape, so the layout follows:
    a wide strip along the top, a tall strip along a side. */

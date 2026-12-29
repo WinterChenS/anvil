@@ -5,9 +5,10 @@
 // finished), and the recording console across the bottom — device, language,
 // mode on the left, the one big button in the middle, the actions on the right.
 //
-// There is no live word-by-word transcript in this build: Whisper runs after the
-// file is sealed. The card says so instead of pretending to stream, and flips to
-// the finished meeting's transcript as soon as the host publishes it.
+// The card follows the host's rolling live transcript while a recording runs;
+// unconfirmed `partial` text is shown as a temporary last line (never added to
+// the committed lines), and the finished transcript replaces the live view once
+// the host publishes it.
 
 import {
   useCallback,
@@ -124,6 +125,8 @@ export default function RecordPage() {
   /** When the audio panel opened, so its own click cannot close it. */
   const panelOpenedAt = useRef(0)
   const [live, setLive] = useState<LiveLine[]>([])
+  /** Unconfirmed text from the live pass; replaced on each poll, not history. */
+  const [livePartial, setLivePartial] = useState('')
   const liveBodyRef = useRef<HTMLDivElement | null>(null)
   /** Whether the reader is at the bottom of the transcript. */
   const followLive = useRef(true)
@@ -148,7 +151,7 @@ export default function RecordPage() {
     const body = liveBodyRef.current
     if (!body || !followLive.current) return
     body.scrollTop = body.scrollHeight
-  }, [live.length])
+  }, [live.length, livePartial])
   const [liveNote, setLiveNote] = useState<string | null>(null)
   const [askSummary, setAskSummary] = useState(false)
   // A step that failed after the recording itself was safe: renaming it, or
@@ -286,6 +289,7 @@ export default function RecordPage() {
         const view = await meetingLiveTranscript()
         if (stopped) return
         setLive(view.lines)
+        setLivePartial(typeof view.partial === 'string' ? view.partial : '')
         setLiveNote(
           view.error ? errorText(t, view.error) : view.lagging ? t('meetings.liveLagging') : null,
         )
@@ -300,6 +304,10 @@ export default function RecordPage() {
       window.clearInterval(timer)
     }
   }, [active, host, t])
+
+  useEffect(() => {
+    if (!active) setLivePartial('')
+  }, [active])
 
   // The meters run at animation rate while recording; the snapshot the whole
   // provider re-renders on is far too slow to drive them. One sampler feeds the
@@ -446,6 +454,7 @@ export default function RecordPage() {
     transcript && transcript.segments.length > 0
       ? transcript.segments.map((segment) => ({ atMs: segment.startMs, text: segment.text }))
       : live
+  const partialText = active ? livePartial.trim() : ''
 
   const state = recording.snapshot.state
   // Nothing has been captured yet. Standby is the one screen where the card
@@ -568,7 +577,7 @@ export default function RecordPage() {
         </div>
 
         <div className="mtg-stage-body" tabIndex={0} ref={liveBodyRef}>
-          {shown.length > 0 ? (
+          {shown.length > 0 || partialText ? (
             <ol className="mtg-segments">
               {shown.map((line, index) => (
                 <li key={`${line.atMs}-${index}`} className="mtg-segment-row">
@@ -624,6 +633,21 @@ export default function RecordPage() {
                   )}
                 </li>
               ))}
+              {partialText ? (
+                <li className="mtg-segment-row mtg-segment-row-partial">
+                  <div
+                    className="mtg-segment mtg-segment-static mtg-segment-partial"
+                    data-testid="mtg-live-partial"
+                    aria-live="polite"
+                  >
+                    <span className="mtg-stamp" aria-hidden="true" />
+                    <span className="mtg-segment-text">
+                      <span className="mtg-partial-tag">{t('meetings.livePartial')}</span>
+                      {partialText}
+                    </span>
+                  </div>
+                </li>
+              ) : null}
             </ol>
           ) : (
             <div className="mtg-stage-empty">

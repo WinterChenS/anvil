@@ -1,7 +1,7 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
 import { resetArchiveMemory } from '../MeetingsPage'
@@ -69,6 +69,8 @@ function installHost(
     fresh?: boolean
     /** What the rolling pass has produced so far. */
     liveLines?: Array<{ atMs: number; text: string }>
+    /** Unconfirmed tail; a function lets a test replace it between polls. */
+    livePartial?: string | (() => string)
     /** Explicit archive rows, for title/state tests. */
     items?: typeof recorded[]
   } = {},
@@ -100,7 +102,14 @@ function installHost(
             total: 1,
           }
         case 'meeting_live_transcript':
-          return { lines: options.liveLines ?? [], coveredMs: 0 }
+          return {
+            lines: options.liveLines ?? [],
+            coveredMs: 0,
+            partial:
+              typeof options.livePartial === 'function'
+                ? options.livePartial()
+                : options.livePartial ?? '',
+          }
         case 'meeting_model_status':
           return {
             id: 'whisper-large-v3-turbo-q5_0',
@@ -472,5 +481,48 @@ describe('a recording in progress', () => {
     // One per line, both whole seconds of the wall clock.
     expect(screen.getAllByText(/^\d{2}:\d{2}:\d{2}$/).length).toBeGreaterThanOrEqual(2)
     expect(screen.queryByText('等待会议开始')).toBeNull()
+  })
+
+  it('shows the live partial as a temporary last line and replaces it without adding history', async () => {
+    vi.useFakeTimers()
+    let partial = '第二个议题'
+    installHost({
+      fresh: true,
+      recording: {
+        ...idle,
+        recordingId: 'rec-1',
+        meetingId: 'mtg-1',
+        mode: 'mic',
+        state: 'recording',
+        activeMs: 42_000,
+        revision: 9,
+      },
+      liveLines: [{ atMs: 2_000, text: '先对齐一下本周的目标。' }],
+      livePartial: () => partial,
+    })
+    const { container } = renderAt('/meetings')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50)
+    })
+    const first = screen.getByTestId('mtg-live-partial')
+    expect(first).toHaveTextContent('正在识别')
+    expect(first).toHaveTextContent('第二个议题')
+    expect(first.className).toContain('mtg-segment-partial')
+    expect(screen.getByText('先对齐一下本周的目标。')).toBeInTheDocument()
+    expect(container.querySelectorAll('.mtg-segments > .mtg-segment-row')).toHaveLength(2)
+
+    partial = '第二个议题是发布节奏。'
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000)
+    })
+    expect(screen.getByTestId('mtg-live-partial')).toHaveTextContent('第二个议题是发布节奏。')
+    expect(screen.queryByText('第二个议题')).toBeNull()
+    // One committed line plus the temporary tail: the partial never entered the
+    // history array.
+    const rows = container.querySelectorAll('.mtg-segments > .mtg-segment-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].querySelector('[data-testid="mtg-live-partial"]')).toBeNull()
+    expect(rows[1].querySelector('[data-testid="mtg-live-partial"]')).not.toBeNull()
   })
 })

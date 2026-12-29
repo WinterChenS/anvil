@@ -13,9 +13,10 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::handoff::{self, ChatHandoff};
-use super::jobs::{self, JobContext};
+use super::jobs::{self, JobContext, TinyAsrJob};
 use super::language::{self, LanguageSetting};
 use super::layout::MeetingLayout;
+use super::live::LiveSpec;
 use super::model::{
     self, AUDIO_READY, AUDIO_RECORDING, Meeting, NewMeeting, SOURCE_RECORDED, Segment,
     TranscriptHeader, TranscriptJob, codes,
@@ -23,7 +24,8 @@ use super::model::{
 use super::recording::{Recorder, Snapshot};
 use super::playback::{Action, Playback, PlaybackState};
 use super::store::{NewJob, Store};
-use super::transcription::{self, ModelCatalog, ModelStatus, ModelStore};
+use super::tinyasr_model::{self, TinyAsrPackSpec, TinyAsrPlan, TinyAsrStore};
+use super::transcription::{self, EngineStore, ModelCatalog, ModelStatus, ModelStore};
 use super::{Error, Result};
 
 /// No recording in flight.
@@ -50,6 +52,61 @@ fn choose_model(stored: Option<&str>, preferred: &str, installed: &[&'static str
         return preferred.to_string();
     }
     installed.first().copied().unwrap_or(preferred).to_string()
+}
+
+/// The language inside a TinyASR pack a setting asks for, when the selected
+/// pack is not the one the setting would pick on its own.
+///
+/// The settings page lets the user select any language pack; the language
+/// setting then names the language within that pack. A pack that has the
+/// requested language runs it, otherwise the locale's language if the pack has
+/// it, otherwise English, otherwise whatever the pack's first language is.
+fn tinyasr_language_for(spec: &TinyAsrPackSpec, wanted: &str, locale: &str) -> &'static str {
+    if let Some(code) = spec.languages.iter().find(|code| **code == wanted) {
+        return code;
+    }
+    let by_locale = tinyasr_model::language_for_locale(locale);
+    if let Some(code) = spec.languages.iter().find(|code| **code == by_locale) {
+        return code;
+    }
+    if let Some(code) = spec
+        .languages
+        .iter()
+        .find(|code| **code == tinyasr_model::DEFAULT_LANGUAGE)
+    {
+        return code;
+    }
+    spec.languages
+        .first()
+        .copied()
+        .unwrap_or(tinyasr_model::DEFAULT_LANGUAGE)
+}
+
+/// The TinyASR plan a job or preview runs with.
+///
+/// `setting` is the stored or requested language setting, `locale` the
+/// operating system's; the effective store decides the pack, so a pack the
+/// user selected explicitly wins over the one the setting alone would pick.
+/// `live` drops language detection: the rolling preview starts at once in the
+/// plan's language, while the final pass can still run `tinylid`.
+fn tinyasr_plan_for(
+    store: &TinyAsrStore,
+    setting: &str,
+    locale: &str,
+    live: bool,
+) -> TinyAsrPlan {
+    let base = tinyasr_model::plan_for_setting(setting, locale);
+    let spec = store.spec();
+    let language = if base.pack_id == spec.id {
+        base.language
+    } else {
+        tinyasr_language_for(spec, base.language, locale)
+    };
+    TinyAsrPlan {
+        pack_id: spec.id,
+        language,
+        detect: base.detect && !live,
+    }
 }
 
 /// The language a job is given, from the stored choice and an optional override.
@@ -318,14 +375,22 @@ impl MeetingService {
         }
     }
 
-    /// One model store, downloaded copy first and a legacy bundled copy behind.
-    fn store_for(&self, id: &str) -> Option<ModelStore> {
-        let spec = transcription::model_spec(id)?;
-        let bundled = self
-            .bundled_model
-            .as_ref()
-            .map(|path| path.with_file_name(spec.file));
-        Some(ModelStore::for_spec(&self.data_root, spec, bundled))
+    /// One model store for either engine: Whisper weights first, then a
+    /// TinyASR language pack. The bundled legacy Whisper copy is still
+    /// accepted where it exists.
+    fn store_for(&self, id: &str) -> Option<EngineStore> {
+        if let Some(spec) = transcription::model_spec(id) {
+            let bundled = self
+                .bundled_model
+                .as_ref()
+                .map(|path| path.with_file_name(spec.file));
+            return Some(EngineStore::Whisper(ModelStore::for_spec(
+                &self.data_root,
+                spec,
+                bundled,
+            )));
+        }
+        TinyAsrStore::for_id(&self.data_root, id).map(EngineStore::TinyAsr)
     }
 
     fn any_installed(&self, id: &str) -> bool {
@@ -334,29 +399,63 @@ impl MeetingService {
             .is_some()
     }
 
+    /// The TinyASR packs in catalogue order: the locale's recommended pack
+    /// first, then the other installed packs, then the remaining packs.
+    ///
+    /// The recommended pack has to be first even when nothing is installed:
+    /// the settings page puts the first model at the top and `choose_model`
+    /// falls back to it when the user has no installs yet.
+    fn tinyasr_specs(&self) -> Vec<&'static TinyAsrPackSpec> {
+        let preferred = tinyasr_model::pack_for_locale(&language::system_locale());
+        let mut ordered: Vec<&'static TinyAsrPackSpec> = vec![preferred];
+        for spec in tinyasr_model::PACKS {
+            if spec.id != preferred.id && self.any_installed(spec.id) {
+                ordered.push(spec);
+            }
+        }
+        for spec in tinyasr_model::PACKS {
+            if !ordered.iter().any(|existing| existing.id == spec.id) {
+                ordered.push(spec);
+            }
+        }
+        ordered
+    }
+
+    /// Every installed model id, in catalogue order: TinyASR packs first,
+    /// then the compatible Whisper models.
+    fn installed_ids(&self) -> Vec<&'static str> {
+        let mut installed: Vec<&'static str> = Vec::new();
+        for spec in self.tinyasr_specs() {
+            if self.any_installed(spec.id) {
+                installed.push(spec.id);
+            }
+        }
+        for spec in transcription::MODELS {
+            if self.any_installed(spec.id) {
+                installed.push(spec.id);
+            }
+        }
+        installed
+    }
+
+    /// The model this machine's language recommends: the TinyASR pack for the
+    /// operating system's locale (English when the locale is unknown).
+    fn preferred_model_id(&self) -> String {
+        transcription::preferred_model_id(&language::system_locale())
+    }
+
     /// The final/live model that is actually usable right now.
     ///
     /// A selected model wins only if its file is present. If it was deleted or
-    /// never downloaded, the first installed model in catalogue order takes
-    /// over, so downloading a model is enough to make it effective even when it
-    /// is not the default.
+    /// never downloaded, the preferred default wins when installed, then the
+    /// first installed model in catalogue order, so downloading a model is
+    /// enough to make it effective even when it is not the default.
     fn effective_ids(&self) -> (String, String) {
         let (stored_final, stored_live) = self.stored_model_ids();
-        let installed: Vec<&'static str> = transcription::MODELS
-            .iter()
-            .filter(|spec| self.any_installed(spec.id))
-            .map(|spec| spec.id)
-            .collect();
-        let final_id = choose_model(
-            stored_final.as_deref(),
-            transcription::MODEL_ID,
-            &installed,
-        );
-        let live_id = choose_model(
-            stored_live.as_deref(),
-            transcription::LIVE_MODEL_ID,
-            &installed,
-        );
+        let installed = self.installed_ids();
+        let preferred = self.preferred_model_id();
+        let final_id = choose_model(stored_final.as_deref(), &preferred, &installed);
+        let live_id = choose_model(stored_live.as_deref(), &preferred, &installed);
         (final_id, live_id)
     }
 
@@ -373,12 +472,12 @@ impl MeetingService {
         )
     }
 
-    fn effective_final_store(&self) -> Option<ModelStore> {
+    fn effective_final_store(&self) -> Option<EngineStore> {
         let (id, _) = self.effective_ids();
         self.store_for(&id)
     }
 
-    fn effective_live_store(&self) -> Option<ModelStore> {
+    fn effective_live_store(&self) -> Option<EngineStore> {
         let (_, id) = self.effective_ids();
         self.store_for(&id)
     }
@@ -1043,18 +1142,30 @@ impl MeetingService {
     /// the two effective selections.
     pub fn model_catalog(&self) -> Result<ModelCatalog> {
         let (stored_final, stored_live) = self.stored_model_ids();
-        let installed: Vec<&'static str> = transcription::MODELS
-            .iter()
-            .filter(|spec| self.any_installed(spec.id))
-            .map(|spec| spec.id)
-            .collect();
-        let final_model = choose_model(stored_final.as_deref(), transcription::MODEL_ID, &installed);
-        let live_model = choose_model(stored_live.as_deref(), transcription::LIVE_MODEL_ID, &installed);
+        let installed = self.installed_ids();
+        let preferred = self.preferred_model_id();
+        let final_model = choose_model(stored_final.as_deref(), &preferred, &installed);
+        let live_model = choose_model(stored_live.as_deref(), &preferred, &installed);
         let download = self
             .download
             .lock()
             .map_err(|_| Error::Storage("model download state is poisoned".to_string()))?;
-        let mut models = Vec::with_capacity(transcription::MODELS.len());
+        let mut models = Vec::with_capacity(
+            tinyasr_model::PACKS.len() + transcription::MODELS.len(),
+        );
+        // Recommended pack, other installed packs, remaining packs, then the
+        // compatible Whisper models: the settings page renders the list in
+        // this order and folds the tail behind "other languages".
+        for spec in self.tinyasr_specs() {
+            let Some(store) = self.store_for(spec.id) else {
+                continue;
+            };
+            let mut status = store.status();
+            status.recommended = spec.id == preferred.as_str();
+            status.downloading = download.running && download.model_id.as_deref() == Some(spec.id);
+            status.error = download.errors.get(spec.id).cloned();
+            models.push(status);
+        }
         for spec in transcription::MODELS {
             let Some(store) = self.store_for(spec.id) else {
                 continue;
@@ -1077,7 +1188,9 @@ impl MeetingService {
         let mut status = self
             .store_for(&final_id)
             .map(|store| store.status())
-            .unwrap_or_else(|| ModelStore::new(&self.data_root).status());
+            .unwrap_or_else(|| {
+                EngineStore::Whisper(ModelStore::new(&self.data_root)).status()
+            });
         if let Ok(download) = self.download.lock() {
             status.downloading =
                 download.running && download.model_id.as_deref() == Some(final_id.as_str());
@@ -1255,6 +1368,26 @@ impl MeetingService {
                 "install a transcription model before transcribing",
             ));
         }
+        // Freeze the TinyASR selection here, like the language column: the
+        // pack and plan this job runs with cannot change when the user picks
+        // another model or language while it is queued. A `zh`/`en`/`auto`
+        // request overrides the stored setting; `system` follows the locale.
+        let tinyasr = match &models {
+            EngineStore::TinyAsr(store) => {
+                let locale = language::system_locale();
+                let setting = match requested.map(str::trim).filter(|value| !value.is_empty()) {
+                    None => stored.as_deref().unwrap_or(language::DEFAULT),
+                    Some(value) => language::normalize(value),
+                };
+                let plan = tinyasr_plan_for(store, setting, &locale, false);
+                Some(TinyAsrJob {
+                    store: store.clone(),
+                    spec: store.spec(),
+                    plan,
+                })
+            }
+            EngineStore::Whisper(_) => None,
+        };
 
         let mut inner = self.lock()?;
         let store = self.open(&mut inner)?;
@@ -1314,6 +1447,7 @@ impl MeetingService {
             language: language.to_string(),
             cancel,
             app,
+            tinyasr,
         };
         std::thread::spawn(move || jobs::run(context));
         Ok(job)
@@ -1427,13 +1561,10 @@ impl MeetingService {
                         store.setting(LANGUAGE_KEY)?,
                     )
                 };
-                // The weights may be the bundled copy rather than a download, so
-                // the pass is given the path that resolves, not the download
-                // location it would never find on a fresh install.
                 if preview {
-                    // Hashing here is the difference between "the fast model is
-                    // corrupt" and a native crash inside the decoder: whisper
-                    // does not check, it reads.
+                    // Hashing here is the difference between "the model is
+                    // corrupt" and a native crash inside the decoder: neither
+                    // engine checks, they read.
                     let Some(live_store) = live_store.as_ref() else {
                         return Ok(snapshot);
                     };
@@ -1444,23 +1575,46 @@ impl MeetingService {
                         ));
                         return Ok(snapshot);
                     }
-                    if let Some(weights) = live_store.resolved() {
-                        // The preview is the same meeting as the final pass, so
-                        // it follows the same stored choice. It used to resolve
-                        // `system` here, which showed English lines during a
-                        // recording whose transcript was configured as Chinese.
-                        let live_language = effective_language(
-                            stored_language.as_deref(),
-                            None,
-                            &language::system_locale(),
-                        );
-                        inner.live = Some(super::live::Pass::start(
-                            self.layout(),
-                            &id,
-                            weights,
-                            live_language,
-                        ));
-                    }
+                    let locale = language::system_locale();
+                    let setting = stored_language.as_deref().unwrap_or(language::DEFAULT);
+                    let spec = match live_store {
+                        // The weights may be the bundled copy rather than a
+                        // download, so the pass is given the path that
+                        // resolves, not the download location it would never
+                        // find on a fresh install.
+                        EngineStore::Whisper(store) => {
+                            let Some(weights) = store.resolved() else {
+                                return Ok(snapshot);
+                            };
+                            // The preview is the same meeting as the final
+                            // pass, so it follows the same stored choice.
+                            let live_language = effective_language(
+                                stored_language.as_deref(),
+                                None,
+                                &locale,
+                            );
+                            LiveSpec::Whisper {
+                                model: weights,
+                                language: live_language.to_string(),
+                            }
+                        }
+                        EngineStore::TinyAsr(store) => {
+                            if store.resolved().is_none() {
+                                return Ok(snapshot);
+                            }
+                            // `auto` starts in the plan's default language
+                            // here; waiting for 30 s of audio to identify the
+                            // language would leave the preview silent at the
+                            // start of every meeting.
+                            let plan = tinyasr_plan_for(store, setting, &locale, true);
+                            LiveSpec::TinyAsr {
+                                store: store.clone(),
+                                spec: store.spec(),
+                                plan,
+                            }
+                        }
+                    };
+                    inner.live = Some(super::live::Pass::start(self.layout(), &id, spec));
                 }
                 Ok(snapshot)
             }
@@ -2265,5 +2419,85 @@ mod tests {
             choose_model(None, transcription::MODEL_ID, &[]),
             transcription::MODEL_ID
         );
+    }
+
+    /// The settings page reads the first model as the recommendation: it must
+    /// be the TinyASR pack for this machine's locale, flagged, with the
+    /// compatible Whisper models still listed after the packs.
+    #[test]
+    fn the_catalogue_starts_with_the_locale_pack_and_keeps_whisper_as_fallback() {
+        let root = temp_root("catalog");
+        let service = MeetingService::new(root.clone());
+        let catalog = service.model_catalog().expect("catalog");
+        let preferred = transcription::preferred_model_id(&language::system_locale());
+        let first = catalog.models.first().expect("first model");
+        assert_eq!(first.id, preferred);
+        assert!(first.recommended, "the locale's pack is flagged");
+        assert_eq!(first.engine, "tinyasr");
+        assert_eq!(catalog.final_model, preferred);
+        assert_eq!(catalog.live_model, preferred);
+        assert_eq!(
+            catalog.models.iter().filter(|model| model.recommended).count(),
+            1,
+            "only the locale's pack is recommended"
+        );
+        assert_eq!(
+            catalog.models.len(),
+            tinyasr_model::PACKS.len() + transcription::MODELS.len()
+        );
+        for model in &catalog.models[tinyasr_model::PACKS.len()..] {
+            assert_eq!(model.engine, "whisper", "Whisper stays as a fallback");
+            assert!(!model.recommended);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The plan is frozen from the selected pack, the language setting and the
+    /// OS locale: `zh`/`en` pin a pack, `system` follows the locale, `auto`
+    /// asks tinylid in the final pass and starts in the default language for
+    /// the live preview.
+    #[test]
+    fn the_tinyasr_plan_follows_the_setting_the_locale_and_the_selected_pack() {
+        let zh_store = TinyAsrStore::new(Path::new("/nonexistent"), tinyasr_model::pack_spec("tinyasr-zh").expect("zh"));
+        assert_eq!(
+            tinyasr_plan_for(&zh_store, "zh", "en-US", false),
+            TinyAsrPlan {
+                pack_id: "tinyasr-zh",
+                language: "zh-Hans",
+                detect: false,
+            }
+        );
+        assert_eq!(tinyasr_plan_for(&zh_store, "zh", "zh-TW", false).language, "zh-Hant");
+        assert_eq!(
+            tinyasr_plan_for(&zh_store, "system", "zh-CN", false).language,
+            "zh-Hans"
+        );
+
+        let en_store = TinyAsrStore::new(
+            Path::new("/nonexistent"),
+            tinyasr_model::pack_spec("tinyasr-en-es-it-pt").expect("en"),
+        );
+        let auto = tinyasr_plan_for(&en_store, "auto", "en-US", false);
+        assert_eq!(auto.pack_id, "tinyasr-en-es-it-pt");
+        assert_eq!(auto.language, "en");
+        assert!(auto.detect, "auto runs tinylid in the final pass");
+        assert!(
+            !tinyasr_plan_for(&en_store, "auto", "en-US", true).detect,
+            "the live preview never waits for tinylid"
+        );
+
+        // A pack the user selected explicitly wins over the pack the setting
+        // alone would choose; the language is adjusted to one it supports.
+        let ja_store = TinyAsrStore::new(
+            Path::new("/nonexistent"),
+            tinyasr_model::pack_spec("tinyasr-ja").expect("ja"),
+        );
+        let plan = tinyasr_plan_for(&ja_store, "system", "zh-CN", false);
+        assert_eq!(plan.pack_id, "tinyasr-ja");
+        assert_eq!(plan.language, "ja");
+
+        // An unknown locale follows the English fallback pack.
+        let unknown = tinyasr_plan_for(&en_store, "system", "tlh", false);
+        assert_eq!(unknown.language, "en");
     }
 }
