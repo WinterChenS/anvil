@@ -1,13 +1,15 @@
 // Current Anvi busy operation → its quiet placeholder emoji.
 //
-// The host snapshot is the only source: the optional `busyOperation` field is
-// the live operation family reported by the main agent loop (direct tools and
-// model calls, no legacy task rows needed) and wins when present. Older hosts
-// omit it; then live tasks (queued/running/awaiting_approval) are ranked
-// deterministically and the chosen task's kind and title/detail text pick one
-// emoji category. No clock, randomness or process wording drives the emoji;
-// the three dots behind it are static CSS spans animated in superbot.css and
-// carry no process text.
+// The live operation comes from the transient host busy event while it is
+// active (see `liveBusyOperation.ts`); the snapshot `busyOperation` field is
+// the fallback for refetch, older hosts and snapshot-only updates. The
+// optional value is the live operation family reported by the main agent loop
+// (direct tools and model calls, no legacy task rows needed) and wins when
+// present. Older hosts omit it; then live tasks (queued/running/awaiting_approval)
+// are ranked deterministically and the chosen task's kind and title/detail text
+// pick one emoji category. No clock, randomness or process wording drives the
+// emoji; the three dots behind it are static CSS spans animated in superbot.css
+// and carry no process text.
 
 import type { SuperbotSnapshot, SuperbotTask } from './client'
 
@@ -24,6 +26,7 @@ export const BUSY_OPERATIONS = [
   'channel',
   'approval',
   'meeting',
+  'replying',
 ] as const
 
 export type BusyOperation = (typeof BUSY_OPERATIONS)[number]
@@ -42,6 +45,7 @@ export const BUSY_OPERATION_EMOJI: Record<BusyOperation, string> = {
   channel: '✉️',
   approval: '⏳',
   meeting: '🎙️',
+  replying: '💬',
 }
 
 export const ACTION_LIVE_STATUSES = ['queued', 'running', 'awaiting_approval']
@@ -149,14 +153,17 @@ function isBusyOperation(value: unknown): value is BusyOperation {
 }
 
 /**
- * The operation the busy placeholder reflects. The host-reported live
- * `busyOperation` wins (it tracks direct model/tool calls even when no legacy
- * task row exists); a missing or unknown value falls back to the deterministic
- * legacy task classification, then plain thinking.
+ * The operation the busy placeholder reflects. A live event override wins
+ * while a turn is busy; otherwise the host-reported snapshot `busyOperation`
+ * wins (it tracks direct model/tool calls even when no legacy task row
+ * exists); a missing or unknown value falls back to the deterministic legacy
+ * task classification, then plain thinking.
  */
 export function busyOperation(
   snapshot: Pick<SuperbotSnapshot, 'tasks' | 'busyOperation'>,
+  override?: BusyOperation | null,
 ): BusyOperation {
+  if (override && isBusyOperation(override)) return override
   if (isBusyOperation(snapshot.busyOperation)) return snapshot.busyOperation
   const task = selectedLiveTask(snapshot.tasks)
   return task ? classifyTask(task) : 'thinking'
@@ -165,6 +172,7 @@ export function busyOperation(
 /** The single placeholder emoji for the current host busy operation. */
 export function busyOperationEmoji(
   snapshot: Pick<SuperbotSnapshot, 'tasks' | 'busyOperation'>,
+  override?: BusyOperation | null,
 ): string {
-  return BUSY_OPERATION_EMOJI[busyOperation(snapshot)]
+  return BUSY_OPERATION_EMOJI[busyOperation(snapshot, override)]
 }

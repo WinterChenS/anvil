@@ -790,3 +790,61 @@ describe('Anvi streaming auto-follow scroll', () => {
     expect(screen.queryByTestId('superbot-jump-latest')).toBeNull()
   })
 })
+
+describe('streaming replying busy emoji', () => {
+  it('shows 💬 with the live draft, dwells into the tool operation, and clears on idle', async () => {
+    const host = installHost(snapshot({ busy: true, busyOperation: 'thinking' }))
+    renderAt()
+    const pill = await screen.findByTestId('superbot-thinking-placeholder')
+    expect(pill.querySelector('.sb-thinking-emoji')?.textContent).toBe('🤔')
+    await waitFor(() => expect(host.listenerCount('anvil://superbot-busy')).toBe(1))
+
+    await act(async () => {
+      host.triggerEvent('anvil://superbot-busy', { operation: 'replying' })
+    })
+    expect(pill.querySelector('.sb-thinking-emoji')?.textContent).toBe('💬')
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+
+    await act(async () => {
+      host.triggerStream({
+        streamId: 's1',
+        turnId: 'turn-1',
+        messageId: 'u1',
+        text: '你好',
+        delta: '你好',
+        done: false,
+      })
+    })
+    const draft = await screen.findByTestId('superbot-streaming-reply')
+    expect(visibleText(draft)).toBe('你好')
+    expect(pill.querySelector('.sb-thinking-emoji')?.textContent).toBe('💬')
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+
+    // The stream clears and the tool phase begins: the live emoji holds 💬 for
+    // the minimum dwell, then switches to the browser operation.
+    await act(async () => {
+      host.triggerStream({
+        streamId: 's1',
+        turnId: 'turn-1',
+        messageId: 'u1',
+        text: '',
+        delta: '',
+        done: true,
+      })
+      host.triggerEvent('anvil://superbot-busy', { operation: 'browser' })
+    })
+    await waitFor(() => expect(screen.queryByTestId('superbot-streaming-reply')).toBeNull())
+    expect(pill.querySelector('.sb-thinking-emoji')?.textContent).toBe('💬')
+    await waitFor(
+      () => expect(pill.querySelector('.sb-thinking-emoji')?.textContent).toBe('🌐'),
+      { timeout: 1_500 },
+    )
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+
+    // A null busy event (turn idle) drops the override back to the snapshot.
+    await act(async () => {
+      host.triggerEvent('anvil://superbot-busy', { operation: null })
+    })
+    expect(pill.querySelector('.sb-thinking-emoji')?.textContent).toBe('🤔')
+  })
+})

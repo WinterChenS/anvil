@@ -32,13 +32,28 @@
   z-index: 46;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: var(--space-6);
   height: 52px;
   flex: none;
   padding: 0 var(--space-12);
   border-bottom: 1px solid var(--border);
   background: var(--topbar-bg);
+}
+
+/* Mirrors the ordinary chat header title so the drag handle reads as the page
+   name instead of an empty strip above the conversation. */
+.sb-topbar-title {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-family: var(--font-display);
+  font-size: var(--text-md-plus);
+  font-weight: 560;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 html[data-window-chrome="linux"] .sb-topbar {
@@ -518,6 +533,24 @@ html[data-window-chrome="linux"] .sb-topbar {
   display: inline-block;
   font-size: var(--text-xl);
   line-height: 1.2;
+}
+
+/* Keyed by the emoji text: a subtle pop marks each live emoji swap while the
+   pill node itself stays mounted and the dots keep pulsing. */
+.sb-thinking-emoji-glyph {
+  display: inline-block;
+  animation: sb-thinking-emoji-pop var(--motion-base) var(--ease-standard) both;
+}
+
+@keyframes sb-thinking-emoji-pop {
+  from {
+    opacity: 0.35;
+    transform: scale(0.78);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .sb-thinking-dots {
@@ -2592,6 +2625,7 @@ body.is-resizing-rail * {
   .sb-message-assistant .sb-bubble-assistant,
   .sb-message-thinking.is-leaving .sb-thinking-bubble,
   .sb-message-thinking.is-entering .sb-thinking-bubble,
+  .sb-thinking-emoji-glyph,
   .sb-thinking-dot,
   .sb-streaming-cursor,
   .sb-approval-check,

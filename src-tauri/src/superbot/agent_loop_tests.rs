@@ -44,6 +44,7 @@ struct LoopBackend {
     notify_blocks: Mutex<VecDeque<(mpsc::Sender<()>, Receiver<()>)>>,
     busy_observer: Mutex<Option<Weak<Superbot>>>,
     busy_operations: Mutex<Vec<Option<String>>>,
+    busy_events: Mutex<Vec<Value>>,
     streams: Mutex<Vec<Value>>,
     stream_operations: Mutex<Vec<Option<String>>>,
 }
@@ -64,6 +65,7 @@ impl LoopBackend {
             notify_blocks: Mutex::new(VecDeque::new()),
             busy_observer: Mutex::new(None),
             busy_operations: Mutex::new(Vec::new()),
+            busy_events: Mutex::new(Vec::new()),
             streams: Mutex::new(Vec::new()),
             stream_operations: Mutex::new(Vec::new()),
         });
@@ -151,6 +153,13 @@ impl Backend for LoopBackend {
         }
     }
 
+    fn emit_busy(&self, operation: Option<&str>) {
+        self.busy_events
+            .lock()
+            .unwrap()
+            .push(json!({ "operation": operation }));
+    }
+
     fn bundled_pi(&self) -> Result<Arc<anvil_catalog::runtime::bundled::BundledPi>, String> {
         Err("tool loop tests use a scripted reasoner".to_string())
     }
@@ -218,6 +227,10 @@ impl LoopBackend {
 
     fn stream_operations(&self) -> Vec<Option<String>> {
         self.stream_operations.lock().unwrap().clone()
+    }
+
+    fn busy_events(&self) -> Vec<Value> {
+        self.busy_events.lock().unwrap().clone()
     }
 }
 
@@ -6426,6 +6439,33 @@ fn collapsed_busy_operations(operations: &[Option<String>]) -> Vec<Option<&str>>
     collapsed
 }
 
+/// Validate every transient busy event payload: an object with exactly one
+/// `operation` key holding a fixed operation name or `null`, never extra
+/// fields, free text or nested data.
+fn busy_event_operations(events: &[Value]) -> Vec<Option<String>> {
+    events
+        .iter()
+        .map(|event| {
+            let object = event
+                .as_object()
+                .unwrap_or_else(|| panic!("busy event must be an object: {event}"));
+            assert_eq!(object.len(), 1, "busy event must be value-only: {event}");
+            assert!(object.contains_key("operation"), "{event}");
+            match object.get("operation") {
+                Some(Value::Null) => None,
+                Some(Value::String(name)) => {
+                    assert!(
+                        BusyOperation::from_name(name).is_some(),
+                        "busy event must carry a fixed operation name: {event}"
+                    );
+                    Some(name.clone())
+                }
+                other => panic!("busy event operation must be a string or null: {other:?}"),
+            }
+        })
+        .collect()
+}
+
 #[test]
 fn busy_operation_for_tool_maps_structural_names_and_query_argument() {
     let cases: &[(&str, Value, BusyOperation)] = &[
@@ -6493,12 +6533,14 @@ fn busy_operation_for_tool_maps_structural_names_and_query_argument() {
         BusyOperation::Channel,
         BusyOperation::Approval,
         BusyOperation::Meeting,
+        BusyOperation::Replying,
     ] {
         assert!(!operation.as_str().is_empty());
     }
     assert_eq!(BusyOperation::Thinking.as_str(), "thinking");
     assert_eq!(BusyOperation::Browser.as_str(), "browser");
     assert_eq!(BusyOperation::Approval.as_str(), "approval");
+    assert_eq!(BusyOperation::Replying.as_str(), "replying");
 }
 
 #[test]
@@ -6563,6 +6605,20 @@ fn busy_operation_switches_live_for_each_tool_and_clears_after_the_turn() {
         "operation changes must stay bounded, got {} emits",
         harness.backend.emits.load(Ordering::SeqCst)
     );
+    // Every change also emits one value-only transient busy event, in the same
+    // bounded order and without the seeded initial idle observation.
+    let busy_events = harness.backend.busy_events();
+    let event_operations = busy_event_operations(&busy_events);
+    assert_eq!(
+        collapsed_busy_operations(&event_operations),
+        collapsed[1..],
+        "busy events follow the same ordered transitions: {busy_events:?}"
+    );
+    assert!(
+        busy_events.len() <= 60,
+        "busy events must stay bounded, got {}",
+        busy_events.len()
+    );
     let snapshot = harness.snapshot();
     assert_eq!(snapshot["busy"], json!(false));
     assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
@@ -6573,9 +6629,18 @@ fn busy_operation_switches_live_for_each_tool_and_clears_after_the_turn() {
     )
     .expect("state text");
     assert!(
-        !state_text.contains("busyOperation") && !state_text.contains("busy_operation"),
-        "busy operation must stay session-only: {state_text}"
+        !state_text.contains("busyOperation")
+            && !state_text.contains("busy_operation")
+            && !state_text.contains("anvil://superbot-busy"),
+        "busy operation and its transient events must stay session-only: {state_text}"
     );
+    for event in events(&harness.data_dir) {
+        let text = event.to_string();
+        assert!(
+            !text.contains("anvil://superbot-busy") && !text.contains("busyOperation"),
+            "busy event must never be persisted or audited: {text}"
+        );
+    }
 
     // Restart does not resurrect any operation; snapshots stay compatible.
     harness.superbot.shutdown();
@@ -6851,8 +6916,18 @@ fn stream_emits_safe_reply_deltas_and_clears_on_final_reply() {
     }));
     assert_eq!(
         harness.backend.stream_operations(),
-        vec![Some("thinking".to_string()); 3]
+        vec![Some("replying".to_string()); 3]
     );
+    // The first safe reply delta switches the live busy family to `replying`;
+    // later deltas of the same model call never re-emit it.
+    let busy_events = harness.backend.busy_events();
+    let event_operations = busy_event_operations(&busy_events);
+    assert_eq!(
+        collapsed_busy_operations(&event_operations),
+        vec![Some("thinking"), Some("replying"), None],
+        "one bounded replying event for the whole stream: {busy_events:?}"
+    );
+    assert_eq!(busy_events.len(), 3, "thinking, replying, idle: {busy_events:?}");
     let snapshot = harness.snapshot();
     assert_eq!(snapshot["busy"], json!(false));
     assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
@@ -6948,8 +7023,24 @@ fn stream_clears_before_tool_calls_and_resumes_on_final_model_call() {
     assert_eq!(streams[3]["done"], json!(true));
     assert_eq!(
         harness.backend.stream_operations(),
-        vec![Some("thinking".to_string()); 4],
-        "stream events always belong to model thinking, never tool work"
+        vec![Some("replying".to_string()); 4],
+        "stream events always belong to the live reply, never tool work"
+    );
+    // Replying yields to the tool's own category and returns on the next
+    // model call's first delta; the turn still settles to `None`.
+    let busy_events = harness.backend.busy_events();
+    let event_operations = busy_event_operations(&busy_events);
+    assert_eq!(
+        collapsed_busy_operations(&event_operations),
+        vec![
+            Some("thinking"),
+            Some("replying"),
+            Some("browser"),
+            Some("thinking"),
+            Some("replying"),
+            None,
+        ],
+        "busy events reset to the tool and settle after the turn: {busy_events:?}"
     );
     let operations = harness.backend.busy_operations();
     assert!(operations.iter().any(|op| op.as_deref() == Some("browser")), "{operations:?}");

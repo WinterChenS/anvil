@@ -125,3 +125,13 @@ git diff --check
 - Legacy 旧 action/browser/subagent 任务运行路径未在 host 侧重复设置类别（主循环无活动时字段省略），继续由前端既有 `tasks` 分类兜底；这样不改变旧路径行为。
 - Present 非法 `busyOperation` 按 strict snapshot parser 拒绝（与其它 snapshot 字段一致）；旧 host 缺字段/`null` 兼容。
 - 未 merge/push/tag，未改 `package.json`/依赖，未改普通 Agent 页面/浏览器，未跑全仓 `cargo fmt`。
+
+## 后续更新（ANVI-TOP-EMOJI-01）
+
+本任务之后，`feature/anvi-topbar-emoji` 分支（base `cea679e`）在不改变上文 snapshot `busyOperation` 兼容语义的前提下补充了事件级实时切换与流式阶段：
+
+- 新增第 13 类 `replying`（`"replying"` → 💬），由 `StreamSession::delta` 在首个被接受的安全 reply delta 时设置；
+- 新增本地瞬时事件 `anvil://superbot-busy`（`{"operation": "<固定名>" | null}`，仅变化时发、不持久化），前端 `parseSuperbotBusyEvent`/`subscribeSuperbotBusy` + `useLiveBusyOperation` 做 450ms 最小停留、合并快操作并优先于 snapshot；snapshot `busyOperation` 仍保留为回退与快照路径；
+- Anvi 顶栏同时补充 `data-tauri-drag-region="deep"` 与可见标题（与 `chat-header` 拖动模式一致）。
+
+详情、新增/更新测试与验证结果见 [`docs/evidence/superbot-ui/topbar-drag-and-live-emoji.md`](topbar-drag-and-live-emoji.md)。

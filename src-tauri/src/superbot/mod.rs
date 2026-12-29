@@ -228,6 +228,11 @@ pub(crate) trait Backend: Send + Sync {
     /// The default is a no-op so test doubles and hosts without an event
     /// bridge keep compiling; production binds it to the Tauri stream event.
     fn emit_stream(&self, _payload: Value) {}
+    /// Emit one transient busy-operation event carrying only the fixed
+    /// operation name (or `None` when idle). The default is a no-op so test
+    /// doubles and older hosts keep compiling; production binds it to the
+    /// Tauri busy event so the live emoji switches without a snapshot refetch.
+    fn emit_busy(&self, _operation: Option<&str>) {}
     fn bundled_pi(&self) -> Result<Arc<BundledPi>, String>;
     fn any_chat_running(&self) -> bool;
     fn log(&self, line: &str);
@@ -346,6 +351,8 @@ pub(crate) enum BusyOperation {
     Channel,
     Approval,
     Meeting,
+    /// Safe reply text is streaming for the current model call.
+    Replying,
 }
 
 impl BusyOperation {
@@ -363,6 +370,28 @@ impl BusyOperation {
             Self::Channel => "channel",
             Self::Approval => "approval",
             Self::Meeting => "meeting",
+            Self::Replying => "replying",
+        }
+    }
+
+    /// Parse one reported operation name. Unknown names are rejected so the
+    /// transient busy event can only ever carry the fixed operation family.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "thinking" => Some(Self::Thinking),
+            "search" => Some(Self::Search),
+            "browser" => Some(Self::Browser),
+            "subagent" => Some(Self::Subagent),
+            "read" => Some(Self::Read),
+            "write" => Some(Self::Write),
+            "tool" => Some(Self::Tool),
+            "schedule" => Some(Self::Schedule),
+            "memory" => Some(Self::Memory),
+            "channel" => Some(Self::Channel),
+            "approval" => Some(Self::Approval),
+            "meeting" => Some(Self::Meeting),
+            "replying" => Some(Self::Replying),
+            _ => None,
         }
     }
 }
@@ -750,6 +779,11 @@ impl Superbot {
             }
         };
         if changed {
+            // The transient value-only event goes first so the live emoji
+            // switches without waiting for the snapshot refetch the changed
+            // signal triggers. Only the fixed operation name (or null)
+            // travels; nothing is persisted, logged or audited.
+            self.backend.emit_busy(operation.map(BusyOperation::as_str));
             self.emit();
         }
     }

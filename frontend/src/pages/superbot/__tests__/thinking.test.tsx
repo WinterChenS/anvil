@@ -13,6 +13,7 @@ import {
   type SuperbotTask,
 } from '../client'
 import { THINKING_REPLACE_EXIT_MS } from '../SuperbotPage'
+import { BUSY_OPERATION_MIN_DWELL_MS } from '../liveBusyOperation'
 import {
   BUSY_OPERATION_EMOJI,
   busyOperation,
@@ -132,6 +133,14 @@ function installHost(
       const listener = listeners.get('anvil://superbot-changed')
       if (!listener) throw new Error('superbot listener not registered')
       listener({ event: 'anvil://superbot-changed', id: 0, payload: {} })
+    },
+    triggerBusy(payload: unknown) {
+      const listener = listeners.get('anvil://superbot-busy')
+      if (!listener) throw new Error('superbot busy listener not registered')
+      listener({ event: 'anvil://superbot-busy', id: 0, payload })
+    },
+    hasListener(event: string) {
+      return listeners.has(event)
     },
   }
 }
@@ -375,6 +384,7 @@ describe('busy operation derived from the host snapshot', () => {
       { operation: 'channel', emoji: '✉️' },
       { operation: 'approval', emoji: '⏳' },
       { operation: 'meeting', emoji: '🎙️' },
+      { operation: 'replying', emoji: '💬' },
     ]
     for (const item of operations) {
       expect(busyOperation({ tasks: [], busyOperation: item.operation }), item.operation).toBe(
@@ -748,9 +758,11 @@ describe('thinking placeholder', () => {
       '.sb-message-thinking',
       '.sb-thinking-bubble',
       '.sb-thinking-emoji',
+      '.sb-thinking-emoji-glyph',
       '.sb-thinking-dots',
       '.sb-thinking-dot',
       '@keyframes sb-thinking-dot-pulse',
+      '@keyframes sb-thinking-emoji-pop',
       '@keyframes sb-user-enter',
       '@keyframes sb-assistant-enter',
       '@keyframes sb-check-pop',
@@ -775,10 +787,13 @@ describe('thinking placeholder', () => {
     expect(bubbleBlock).toContain('border-radius: var(--r-full)')
     expect(bubbleBlock).not.toMatch(/animation|transform|translate|scale|rotate|will-change/)
 
-    // The emoji and dot container stay static; only the three dots animate.
+    // The emoji and dot container stay static; only the keyed inner glyph swaps.
     for (const block of [emojiBlock, dotsBlock]) {
       expect(block).not.toMatch(/animation|transform|translate|scale|rotate|will-change/)
     }
+    const glyphBlock = cssBlock(css, '.sb-thinking-emoji-glyph {')
+    expect(glyphBlock).toContain('animation: sb-thinking-emoji-pop')
+    expect(glyphBlock).toContain('var(--motion-base)')
     expect(dotsBlock).toContain('display: inline-flex')
     expect(dotsBlock).toContain('align-items: center')
     expect(dotsBlock).toContain('gap: ')
@@ -807,6 +822,7 @@ describe('thinking placeholder', () => {
 
     const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
     expect(reduced).toContain('scroll-behavior: auto')
+    expect(reduced).toContain('.sb-thinking-emoji-glyph')
     expect(reduced).toMatch(/\.sb-thinking-dot\s*,/)
     expect(reduced).toContain('animation: none')
     expect(reduced).toContain('transition: none')
@@ -815,6 +831,7 @@ describe('thinking placeholder', () => {
     // translate/rotate/scale keyframe left for the thinking placeholder).
     for (const keyframe of [
       'sb-thinking-dot-pulse',
+      'sb-thinking-emoji-pop',
       'sb-user-enter',
       'sb-assistant-enter',
       'sb-check-pop',
@@ -1088,5 +1105,250 @@ describe('processing pill replacement on a busy follow-up', () => {
     expect(reduced).toContain('.sb-message-thinking.is-leaving .sb-thinking-bubble')
     expect(reduced).toContain('.sb-message-thinking.is-entering .sb-thinking-bubble')
     expect(reduced).toContain('animation: none')
+  })
+})
+
+describe('live busy operation events', () => {
+  it('switches the emoji from busy events and holds each operation for the minimum dwell', async () => {
+    const host = installHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'thinking' }),
+    )
+    renderAt()
+    const pill = await screen.findByTestId('superbot-thinking-placeholder')
+    expect(thinkingEmoji(pill)).toBe('🤔')
+    await waitFor(() => expect(host.hasListener('anvil://superbot-busy')).toBe(true))
+    expect(BUSY_OPERATION_MIN_DWELL_MS).toBe(450)
+
+    vi.useFakeTimers()
+    await act(async () => {
+      host.triggerBusy({ operation: 'browser' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+
+    await act(async () => {
+      vi.advanceTimersByTime(100)
+    })
+    await act(async () => {
+      host.triggerBusy({ operation: 'search' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    await act(async () => {
+      vi.advanceTimersByTime(50)
+    })
+    await act(async () => {
+      host.triggerBusy({ operation: 'write' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    // 449ms after browser took over: the latest pending write is still held.
+    await act(async () => {
+      vi.advanceTimersByTime(BUSY_OPERATION_MIN_DWELL_MS - 151)
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    await act(async () => {
+      vi.advanceTimersByTime(1)
+    })
+    expect(thinkingEmoji(pill)).toBe('✍️')
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+    expect(visibleText(pill)).toBe('✍️')
+
+    // A repeated same-value event never extends the dwell: read waits only
+    // until 450ms after write took over, not 450ms after the repeat.
+    await act(async () => {
+      vi.advanceTimersByTime(100)
+    })
+    await act(async () => {
+      host.triggerBusy({ operation: 'write' })
+    })
+    await act(async () => {
+      host.triggerBusy({ operation: 'read' })
+    })
+    expect(thinkingEmoji(pill)).toBe('✍️')
+    await act(async () => {
+      vi.advanceTimersByTime(BUSY_OPERATION_MIN_DWELL_MS - 101)
+    })
+    expect(thinkingEmoji(pill)).toBe('✍️')
+    await act(async () => {
+      vi.advanceTimersByTime(1)
+    })
+    expect(thinkingEmoji(pill)).toBe('📖')
+    expect(visibleText(pill)).toBe('📖')
+    expect(thinkingDotSpans(pill)).toHaveLength(3)
+  })
+
+  it('clears the live override and pending dwell on a null busy event', async () => {
+    const host = installHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'search' }),
+    )
+    renderAt()
+    const pill = await screen.findByTestId('superbot-thinking-placeholder')
+    expect(thinkingEmoji(pill)).toBe('🔍')
+    await waitFor(() => expect(host.hasListener('anvil://superbot-busy')).toBe(true))
+    vi.useFakeTimers()
+    await act(async () => {
+      host.triggerBusy({ operation: 'browser' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    await act(async () => {
+      host.triggerBusy({ operation: 'write' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    await act(async () => {
+      host.triggerBusy({ operation: null })
+    })
+    // The snapshot fallback shows immediately; no pending write fires later.
+    expect(thinkingEmoji(pill)).toBe('🔍')
+    await act(async () => {
+      vi.advanceTimersByTime(BUSY_OPERATION_MIN_DWELL_MS * 3)
+    })
+    expect(thinkingEmoji(pill)).toBe('🔍')
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+  })
+
+  it('drops the live override and dwell timer on a new user message, reply or settle', async () => {
+    const host = installHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'thinking' }),
+    )
+    renderAt()
+    const pill = await screen.findByTestId('superbot-thinking-placeholder')
+    await waitFor(() => expect(host.hasListener('anvil://superbot-busy')).toBe(true))
+    vi.useFakeTimers()
+    await act(async () => {
+      host.triggerBusy({ operation: 'browser' })
+    })
+    await act(async () => {
+      host.triggerBusy({ operation: 'write' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+
+    // A steer/newest user message ends the previous turn's live override.
+    host.setSnapshot(
+      snapshot({
+        busy: true,
+        messages: [
+          USER_MESSAGE,
+          { id: 'u2', role: 'user', text: '换一个', at: 2000 },
+        ],
+        busyOperation: 'read',
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('📖')
+    await act(async () => {
+      vi.advanceTimersByTime(BUSY_OPERATION_MIN_DWELL_MS)
+    })
+    expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('📖')
+
+    // Settling with an assistant reply hides the pill; no old timer revives it.
+    host.setSnapshot(
+      snapshot({
+        busy: false,
+        messages: [
+          USER_MESSAGE,
+          { id: 'u2', role: 'user', text: '换一个', at: 2000 },
+          { id: 'a2', role: 'assistant', text: '好的', at: 3000 },
+        ],
+        busyOperation: 'search',
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull()
+    await act(async () => {
+      vi.advanceTimersByTime(BUSY_OPERATION_MIN_DWELL_MS * 2)
+    })
+    expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull()
+
+    // The next turn starts clean from its snapshot operation.
+    host.setSnapshot(
+      snapshot({
+        busy: true,
+        messages: [
+          USER_MESSAGE,
+          { id: 'u2', role: 'user', text: '换一个', at: 2000 },
+          { id: 'a2', role: 'assistant', text: '好的', at: 3000 },
+          { id: 'u3', role: 'user', text: '再来', at: 4000 },
+        ],
+        busyOperation: 'tool',
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('🛠️')
+    await act(async () => {
+      vi.advanceTimersByTime(BUSY_OPERATION_MIN_DWELL_MS)
+    })
+    expect(thinkingEmoji(screen.getByTestId('superbot-thinking-placeholder'))).toBe('🛠️')
+  })
+
+  it('keeps snapshot-only updates immediate without the event dwell', async () => {
+    const host = installHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'thinking' }),
+    )
+    renderAt()
+    const pill = await screen.findByTestId('superbot-thinking-placeholder')
+    await waitFor(() => expect(host.hasListener('anvil://superbot-busy')).toBe(true))
+    vi.useFakeTimers()
+    host.setSnapshot(snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'browser' }))
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    host.setSnapshot(snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'replying' }))
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(thinkingEmoji(pill)).toBe('💬')
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toBe(pill)
+  })
+
+  it('ignores malformed transient busy events and drops extra payload fields', async () => {
+    const host = installHost(
+      snapshot({ busy: true, messages: [USER_MESSAGE], busyOperation: 'thinking' }),
+    )
+    renderAt()
+    const pill = await screen.findByTestId('superbot-thinking-placeholder')
+    await waitFor(() => expect(host.hasListener('anvil://superbot-busy')).toBe(true))
+    for (const bad of [
+      null,
+      'browser',
+      [],
+      7,
+      {},
+      { operation: 'dancing' },
+      { operation: 7 },
+      { operation: 'browser.open' },
+      { operation: ['browser'] },
+    ]) {
+      await act(async () => {
+        host.triggerBusy(bad)
+      })
+      expect(thinkingEmoji(pill)).toBe('🤔')
+    }
+    await act(async () => {
+      host.triggerBusy({ operation: 'browser', detail: 'https://secret.test', text: 'browser.open' })
+    })
+    expect(thinkingEmoji(pill)).toBe('🌐')
+    expect(visibleText(pill)).toBe('🌐')
+    expect(pill.textContent).not.toContain('secret')
+    expect(pill.textContent).not.toContain('browser')
+  })
+
+  it('subscribes the mounted page to busy events and unsubscribes on unmount', async () => {
+    const host = installHost(snapshot({ busy: true, messages: [USER_MESSAGE] }))
+    const view = renderAt()
+    await screen.findByTestId('superbot-thinking-placeholder')
+    await waitFor(() => expect(host.hasListener('anvil://superbot-busy')).toBe(true))
+    view.unmount()
+    expect(host.hasListener('anvil://superbot-busy')).toBe(false)
   })
 })

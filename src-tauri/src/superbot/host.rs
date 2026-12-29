@@ -22,8 +22,8 @@ use crate::session::SessionState;
 use crate::state::HostState;
 
 use super::{
-    Backend, ReasonRequest, Reasoner, SubagentTick, Superbot, actions, browser, inline_credentials, pi,
-    subagent,
+    Backend, BusyOperation, ReasonRequest, Reasoner, SubagentTick, Superbot, actions, browser,
+    inline_credentials, pi, subagent,
 };
 
 /// Invalidation event only: the UI must read a fresh snapshot, never treat the
@@ -34,6 +34,21 @@ pub const CHANGED_EVENT: &str = "anvil://superbot-changed";
 /// user-visible reply deltas plus lifecycle clears. Never stored, logged or
 /// treated as a business result.
 pub const SUPERBOT_STREAM_EVENT: &str = "anvil://superbot-stream";
+
+/// Transient busy-operation event: one local Tauri event carrying only the
+/// current fixed operation name (`{"operation": "browser"}`) or `null` when
+/// idle. Never stored, logged or treated as a business result.
+pub const SUPERBOT_BUSY_EVENT: &str = "anvil://superbot-busy";
+
+/// Value-only payload for the transient busy event. Unknown names (which the
+/// typed coordinator never produces) degrade to `null` instead of being
+/// forwarded, so the event can only ever carry the fixed operation family.
+fn busy_event_payload(operation: Option<&str>) -> Value {
+    let operation = operation
+        .and_then(BusyOperation::from_name)
+        .map(BusyOperation::as_str);
+    json!({ "operation": operation })
+}
 
 /// Per-supervisor runtime memory of the last Super Bot-owned isolated browser
 /// tab id. It is deliberately not persisted: an app restart or a closed tab
@@ -219,6 +234,12 @@ impl Backend for HostBackend {
 
     fn emit_stream(&self, payload: Value) {
         let _ = self.app.emit(SUPERBOT_STREAM_EVENT, payload);
+    }
+
+    fn emit_busy(&self, operation: Option<&str>) {
+        let _ = self
+            .app
+            .emit(SUPERBOT_BUSY_EVENT, busy_event_payload(operation));
     }
 
     fn bundled_pi(&self) -> Result<Arc<BundledPi>, String> {
@@ -662,8 +683,59 @@ mod tests {
     fn event_and_offset_helpers_are_stable() {
         assert_eq!(CHANGED_EVENT, "anvil://superbot-changed");
         assert_eq!(SUPERBOT_STREAM_EVENT, "anvil://superbot-stream");
+        assert_eq!(SUPERBOT_BUSY_EVENT, "anvil://superbot-busy");
         let offset = local_offset_minutes();
         assert!((-840..=840).contains(&offset));
+    }
+
+    #[test]
+    fn busy_event_payload_is_value_only_and_rejects_unknown_names() {
+        assert_eq!(busy_event_payload(None), json!({ "operation": null }));
+        assert_eq!(
+            busy_event_payload(Some("browser")),
+            json!({ "operation": "browser" })
+        );
+        assert_eq!(
+            busy_event_payload(Some("replying")),
+            json!({ "operation": "replying" })
+        );
+        // Every fixed name round-trips through the typed parser unchanged.
+        for operation in [
+            BusyOperation::Thinking,
+            BusyOperation::Search,
+            BusyOperation::Browser,
+            BusyOperation::Subagent,
+            BusyOperation::Read,
+            BusyOperation::Write,
+            BusyOperation::Tool,
+            BusyOperation::Schedule,
+            BusyOperation::Memory,
+            BusyOperation::Channel,
+            BusyOperation::Approval,
+            BusyOperation::Meeting,
+            BusyOperation::Replying,
+        ] {
+            let name = operation.as_str();
+            assert_eq!(BusyOperation::from_name(name), Some(operation));
+            assert_eq!(
+                busy_event_payload(Some(name)),
+                json!({ "operation": name })
+            );
+        }
+        // A name outside the fixed family never travels; it degrades to null.
+        assert_eq!(
+            busy_event_payload(Some("browser.open:https://secret.test")),
+            json!({ "operation": null })
+        );
+        for payload in [
+            busy_event_payload(None),
+            busy_event_payload(Some("browser")),
+            busy_event_payload(Some("nope")),
+        ] {
+            let object = payload.as_object().expect("object payload");
+            assert_eq!(object.len(), 1, "value-only payload: {payload}");
+            assert!(object.contains_key("operation"), "{payload}");
+        }
     }
 
     #[test]

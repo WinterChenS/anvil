@@ -300,6 +300,8 @@ struct StreamSession<'a> {
     events: usize,
     cleared: bool,
     stale: bool,
+    /// True once the first accepted safe reply delta announced `replying`.
+    replying: bool,
 }
 
 impl<'a> StreamSession<'a> {
@@ -314,6 +316,7 @@ impl<'a> StreamSession<'a> {
             events: 0,
             cleared: false,
             stale: false,
+            replying: false,
         }
     }
 
@@ -362,6 +365,15 @@ impl<'a> StreamSession<'a> {
         }
         if appended.is_empty() || self.events >= MAX_STREAM_EVENTS_PER_CALL {
             return;
+        }
+        if !self.replying {
+            // The first accepted reply delta switches the live busy family
+            // from thinking/tool work to `replying` before the stream event
+            // goes out, so the emoji reflects the visible draft. Later deltas
+            // of the same call never re-emit (deduped by the operation setter).
+            self.replying = true;
+            self.superbot
+                .set_busy_operation(Some(BusyOperation::Replying));
         }
         self.events += 1;
         self.emit_payload(&self.text, &appended, false);

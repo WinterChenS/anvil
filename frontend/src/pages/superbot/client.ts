@@ -14,8 +14,14 @@ import {
 } from './streaming'
 
 export const SUPERBOT_CHANGED_EVENT = 'anvil://superbot-changed'
+export const SUPERBOT_BUSY_EVENT = 'anvil://superbot-busy'
 export { SUPERBOT_STREAM_EVENT, parseSuperbotStreamEvent }
 export type { SuperbotStreamEvent }
+
+/** One parsed, value-only transient busy event from the host. */
+export interface SuperbotBusyEvent {
+  operation: BusyOperation | null
+}
 
 export type SuperbotMessageRole = 'user' | 'assistant' | 'followup' | 'system'
 export type SuperbotTaskKind = 'browser' | 'action' | 'subagent'
@@ -951,6 +957,37 @@ export function subscribeSuperbotStream(
   if (!isTauriHost()) return Promise.resolve(() => {})
   return listenHost<unknown>(SUPERBOT_STREAM_EVENT, (raw) => {
     const event = parseSuperbotStreamEvent(raw)
+    if (event) onEvent(event)
+  })
+}
+
+/**
+ * Strictly validate one transient busy payload. Only `operation`, either
+ * `null` or one of the fixed `BUSY_OPERATIONS`, is accepted; extra fields are
+ * dropped and malformed payloads return `null` so the UI ignores them.
+ */
+export function parseSuperbotBusyEvent(value: unknown): SuperbotBusyEvent | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const raw = value as Record<string, unknown>
+  if (!('operation' in raw)) return null
+  const operation = raw.operation
+  if (operation === null) return { operation: null }
+  if (typeof operation !== 'string') return null
+  if (!(BUSY_OPERATIONS as readonly string[]).includes(operation)) return null
+  return { operation: operation as BusyOperation }
+}
+
+/**
+ * Subscribe to transient busy-operation events so the live emoji switches
+ * without waiting for a snapshot refetch. Malformed payloads are ignored.
+ * Outside Tauri this is a safe no-op that resolves an unsubscribe stub.
+ */
+export function subscribeSuperbotBusy(
+  onEvent: (event: SuperbotBusyEvent) => void,
+): Promise<() => void> {
+  if (!isTauriHost()) return Promise.resolve(() => {})
+  return listenHost<unknown>(SUPERBOT_BUSY_EVENT, (raw) => {
+    const event = parseSuperbotBusyEvent(raw)
     if (event) onEvent(event)
   })
 }

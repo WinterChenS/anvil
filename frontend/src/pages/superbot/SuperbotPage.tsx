@@ -86,10 +86,12 @@ import {
 } from '../chat/paste'
 import {
   BUSY_OPERATION_EMOJI,
+  busyOperation,
   busyOperationEmoji,
   isLiveTask,
 } from './busyOperation'
 import { reduceStreamingReply, type StreamingReply } from './streaming'
+import { useLiveBusyOperation } from './liveBusyOperation'
 import CredentialCard from './CredentialCard'
 import CredentialModal from './CredentialModal'
 import ScheduleAttachmentCard from './ScheduleAttachmentCard'
@@ -2450,10 +2452,6 @@ export default function SuperbotPage() {
     readFailure === null &&
     lastUserIndex >= 0 &&
     !assistantAfterUser
-  const busyEmoji =
-    showThinking && snapshot !== null
-      ? busyOperationEmoji(snapshot)
-      : BUSY_OPERATION_EMOJI.thinking
   const lastUserMessage =
     snapshot !== null && lastUserIndex >= 0 ? (snapshot.messages[lastUserIndex] ?? null) : null
   // A processing pill belongs to the newest user turn. Legacy hosts without a
@@ -2461,6 +2459,16 @@ export default function SuperbotPage() {
   const thinkingTargetKey = lastUserMessage
     ? lastUserMessage.id || `user-${lastUserIndex}-${lastUserMessage.at}`
     : null
+  // Live busy events win over the snapshot while this turn is busy; any turn
+  // change or settle clears them so the next turn starts clean from snapshot.
+  const liveBusyOverride = useLiveBusyOperation(
+    showThinking ? thinkingTargetKey : null,
+    showThinking && snapshot !== null ? busyOperation(snapshot) : null,
+  )
+  const busyEmoji =
+    showThinking && snapshot !== null
+      ? busyOperationEmoji(snapshot, liveBusyOverride)
+      : BUSY_OPERATION_EMOJI.thinking
   // Only the live newest user turn may display a streaming draft; refreshed
   // refs let async stream events reject stale/older-turn deltas fail-closed.
   const latestUserId = lastUserMessage ? lastUserMessage.id || null : null
@@ -3044,8 +3052,12 @@ export default function SuperbotPage() {
       <span className="sb-sr-only" id="route-marker" data-testid="page-marker">
         {SUPERBOT_ROUTE.marker}
       </span>
-      <h1 className="sb-sr-only">{t('page.superbot.title')}</h1>
-      <header className="sb-topbar" data-testid="superbot-topbar">
+      <header
+        className="sb-topbar"
+        data-testid="superbot-topbar"
+        data-tauri-drag-region="deep"
+      >
+        <h1 className="sb-topbar-title">{t('page.superbot.title')}</h1>
         {snapshot ? (
           <div className="sb-topbar-actions">
             <button
@@ -3218,7 +3230,9 @@ export default function SuperbotPage() {
                         role="status"
                       >
                         <span className="sb-thinking-emoji" aria-hidden="true">
-                          {busyEmoji}
+                          <span key={busyEmoji} className="sb-thinking-emoji-glyph">
+                            {busyEmoji}
+                          </span>
                         </span>
                         <span className="sb-thinking-dots" aria-hidden="true">
                           <span className="sb-thinking-dot" aria-hidden="true" />

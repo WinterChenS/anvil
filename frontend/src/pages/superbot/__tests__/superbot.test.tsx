@@ -1034,6 +1034,69 @@ describe('localization', () => {
   })
 })
 
+describe('topbar drag and visible title', () => {
+  it('makes the Anvi top bar a draggable header with a visible title and clickable controls', async () => {
+    installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [{ id: 'm1', role: 'user', text: '你好', at: 1000 }],
+      }),
+    })
+    const user = userEvent.setup()
+    renderAt()
+    await screen.findByTestId('superbot-timeline')
+    const topbar = screen.getByTestId('superbot-topbar')
+    expect(topbar.tagName).toBe('HEADER')
+    expect(topbar).toHaveAttribute('data-tauri-drag-region', 'deep')
+    const heading = within(topbar).getByRole('heading', { level: 1, name: 'Anvi' })
+    expect(heading).toHaveClass('sb-topbar-title')
+    expect(heading).not.toHaveClass('sb-sr-only')
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    // The visible title stays first (left-aligned), the sidebar toggle last.
+    expect(topbar.firstElementChild).toBe(heading)
+    const toggle = within(topbar).getByTestId('superbot-sidebar-toggle')
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    // Native buttons inside the deep drag region stay clickable.
+    await user.click(toggle)
+    expect(await screen.findByTestId('superbot-sidebar')).toBeInTheDocument()
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('keeps the topbar above the window drag strip with the chat-title typography', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/pages/superbot/superbot.css'), 'utf8')
+    const topbarBlock = css.slice(
+      css.indexOf('.sb-topbar {'),
+      css.indexOf('}', css.indexOf('.sb-topbar {')),
+    )
+    expect(topbarBlock).toMatch(/position:\s*relative/)
+    expect(topbarBlock).toMatch(/z-index:\s*46/)
+    expect(topbarBlock).toMatch(/justify-content:\s*space-between/)
+    expect(topbarBlock).toMatch(/height:\s*52px/)
+    const titleBlock = css.slice(
+      css.indexOf('.sb-topbar-title {'),
+      css.indexOf('}', css.indexOf('.sb-topbar-title {')),
+    )
+    for (const declaration of [
+      'font-family: var(--font-display)',
+      'font-size: var(--text-md-plus)',
+      'font-weight: 560',
+      'overflow: hidden',
+      'text-overflow: ellipsis',
+      'white-space: nowrap',
+    ]) {
+      expect(titleBlock, declaration).toContain(declaration)
+    }
+    // Linux keeps its inset padding; macOS keeps the shorter bar above the strip.
+    expect(css).toMatch(
+      /html\[data-window-chrome="linux"\] \.sb-topbar\s*\{[^}]*padding-top:\s*var\(--window-top-inset/s,
+    )
+    const shellCss = readFileSync(resolve(process.cwd(), 'src/shell/shell.css'), 'utf8')
+    expect(shellCss).toMatch(/\.window-drag-strip\s*\{[^}]*z-index:\s*45/s)
+    const chatCss = readFileSync(resolve(process.cwd(), 'src/pages/chat/chat.css'), 'utf8')
+    expect(chatCss).toMatch(/html\[data-window-chrome="macos"\] \.chat-header\s*\{[^}]*z-index:\s*46/s)
+  })
+})
+
 describe('chat-first redesign', () => {
   it('renders a compact topbar, scrollable stream, anchored composer and inline work cards', async () => {
     window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
@@ -1057,16 +1120,22 @@ describe('chat-first redesign', () => {
     await screen.findByTestId('superbot-task-t1')
 
     const topbar = screen.getByTestId('superbot-topbar')
-    // The removed brand/title/presence block and settings controls stay gone;
-    // the topbar keeps only live work controls and the sidebar toggle.
-    expect(within(topbar).queryByRole('heading', { level: 1 })).toBeNull()
-    expect(within(topbar).queryByTestId('superbot-settings-toggle')).toBeNull()
-    expect(within(topbar).queryByTestId('superbot-enable-toggle')).toBeNull()
-    expect(within(topbar).queryByTestId('superbot-presence')).toBeNull()
+    // The top bar is the visible window drag handle: a real left-aligned page
+    // title instead of an empty strip, same pattern as the ordinary chat header.
+    expect(topbar).toHaveAttribute('data-tauri-drag-region', 'deep')
+    expect(within(topbar).getByRole('heading', { level: 1, name: 'Anvi' })).toHaveClass(
+      'sb-topbar-title',
+    )
+    expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1)
+    expect(topbar.querySelector('.sb-sr-only')).toBeNull()
+    // The removed settings button/toggles stay gone; the sidebar toggle stays.
     expect(within(topbar).getByTestId('superbot-sidebar-toggle')).toBeInTheDocument()
     expect(within(topbar).queryByTestId('superbot-stop-all')).toBeNull()
     expect(within(topbar).queryByTestId('superbot-busy')).toBeNull()
-    expect(screen.getByRole('heading', { level: 1, name: 'Anvi' })).toHaveClass('sb-sr-only')
+    expect(screen.getByRole('heading', { level: 1, name: 'Anvi' })).toHaveClass(
+      'sb-topbar-title',
+    )
+    expect(screen.getByRole('heading', { level: 1, name: 'Anvi' })).not.toHaveClass('sb-sr-only')
     // No top settings mega-panel, popover or separate tasks panel.
     expect(screen.queryByTestId('superbot-settings-popover')).toBeNull()
     expect(container.querySelector('.sb-settings')).toBeNull()
@@ -1383,7 +1452,12 @@ describe('chat-first redesign', () => {
     expect(css).toMatch(/\.sb-composer-wrap\s*\{[^}]*flex:\s*none/s)
     expect(css).toContain('@media (max-width: 900px)')
     expect(css).toContain('@media (max-width: 620px)')
-    expect(css).toMatch(/\.sb-topbar\s*\{[^}]*justify-content:\s*flex-end/s)
+    expect(css).toMatch(/\.sb-topbar\s*\{[^}]*justify-content:\s*space-between/s)
+    expect(css).toMatch(/\.sb-topbar\s*\{[^}]*z-index:\s*46/s)
+    expect(css).toMatch(/\.sb-topbar-title\s*\{[^}]*font-family:\s*var\(--font-display\)/s)
+    expect(css).toMatch(/\.sb-topbar-title\s*\{[^}]*font-size:\s*var\(--text-md-plus\)/s)
+    expect(css).toMatch(/\.sb-topbar-title\s*\{[^}]*text-overflow:\s*ellipsis/s)
+    expect(css).toMatch(/html\[data-window-chrome="linux"\] \.sb-topbar\s*\{[^}]*padding-top:\s*var\(--window-top-inset/s)
     for (const removed of [
       '.sb-brand-mark',
       '.sb-presence',
