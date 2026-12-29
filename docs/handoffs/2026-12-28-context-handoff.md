@@ -387,3 +387,11 @@ git diff --check
   - 已知限制/后续：MFA/captcha takeover 仅单测未桌面驱动；worker 仍只读；面板折叠时首次凭证注入可能先报 broker unavailable 后由模型重试同页成功（建议后续自动 reattach）；凭证更新消息需含 URL；原生 researcher 结果曾有文件偏差已由主模型修正；Windows/Linux 未测；DMG ad-hoc 未公证。
 - **最新 DMG**：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`，SHA-256 `90d12d3cfbbc8b21cce4a6378dba20ed017edd10776035ec96c8f154bb2497e2`（96.72 MiB；hdiutil verify VALID；codesign --verify --deep --strict ok；bundle id `app.anvil.desktop`；bundled Pi 1.11.0 / node 24.16.0 / updated frontend dist 检查通过）。
 - 当前无活跃 subagent/无自建 app/fixture 进程；已停止 caffeinate；仅 ignored `.tmp` 本地读数/脚本保留；真实 `/Applications/Anvil.app` 与真实用户数据未触碰。集成分支 HEAD 待随后 evidence/handoff 提交；main/origin 仍在旧 `bf885e9` 未推送，等待用户明确授权再合并推送。
+
+## 14. 2026-12-29 用户追加体验改动（真实桌面抽检 + 新 DMG）
+
+- **ANVI-PROMPT-01** `8557328`：`SYSTEM_PROMPT`/`TASK_PROMPT_GUIDANCE`/`PROACTIVE_SYSTEM_PROMPT` 增加温暖自然的真人助理说话方式、去 AI 模板腔、禁止对用户暴露工具名/内部 ID/路径/底层报错原文；保留全部安全/凭证/审批/真实性/JSON/工具协议约束；证据 `docs/evidence/superbot-ui/human-assistant-reply-prompt.md`。
+- **UI-BROWSER-CLOSE-01** `7104239`：移除占行的 `.sb-browser-toolbar`；改为 tab strip 右上角 26×26 悬浮图标按钮（`aria-label`/`title` 收起面板、icon-only、flex 不占位、`.sb-browser-body` scoped 预留 + 按钮空间不遮 `+`）；`.sb-browser-view` 高度增加；普通 Agent 浏览器不受影响；证据 `docs/evidence/superbot-ui/browser-pane-close-compact.md`。
+- **真实桌面抽检** `9642383`：隔离 app + 真实本地 magpie 模型回复“累了”话题温暖自然、无 AI 腔/技术术语；打开浏览器面板验证无 toolbar、悬浮按钮位于 tab strip 右上角不挡 `+`、点击可收起恢复侧栏；截图 `docs/evidence/superbot-ui/visual-browser-close-spotcheck.png`；证据 `human-prompt-browser-close-spotcheck.md`。
+- **测试**：Rust 全工作区 1715 passed / 0 failed / 52 ignored；frontend 149 files / 1431 tests passed；frontend build 成功；`git diff --check` clean。
+- **新 DMG**：`/Volumes/work/anvil-target-integration/release/bundle/dmg/Anvil_0.1.53_aarch64.dmg`（96.73 MiB），SHA-256 `a7fac5f7242e47d5bd4716a24995e73b54f71549301f47e7e11f93ca7f9a4cf9`；`hdiutil verify` VALID、`codesign --verify --deep --strict` 通过（ad-hoc 未公证）、bundle id `app.anvil.desktop`、打包前端新资产 `SuperbotPage-BaRLuD8o.js`/`SuperbotPage-D01ywZNe.css`、bundled Pi 1.11.0/node 24.16.0 已校验。集成 HEAD `9642383`；main/origin 仍在旧 `bf885e9` 未推送。已清理所有自建 app/fixture/caffeinate 进程。
