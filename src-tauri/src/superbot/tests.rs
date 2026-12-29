@@ -2249,6 +2249,156 @@ fn pi_child_is_bounded_in_time_and_output_and_is_reaped() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn pi_streaming_forwards_text_deltas_before_process_exit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+    use std::time::Instant;
+    let dir = test_dir("pi-stream-live");
+    let cli = dir.join("cli.js");
+    std::fs::write(&cli, "cli").unwrap();
+    let gate = dir.join("stream.gate");
+    let lines = [
+        json!({
+            "type": "message_update",
+            "assistantMessageEvent": { "type": "text_delta", "delta": "{\"reply\":\"" }
+        })
+        .to_string(),
+        json!({
+            "type": "message_update",
+            "assistantMessageEvent": { "type": "text_delta", "delta": "live" }
+        })
+        .to_string(),
+        json!({
+            "type": "message_update",
+            "assistantMessageEvent": { "type": "text_delta", "delta": "\"}" }
+        })
+        .to_string(),
+        json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{ "type": "text", "text": "{\"reply\":\"live\"}" }]
+            }
+        })
+        .to_string(),
+    ];
+    for line in &lines {
+        assert!(!line.contains('\''), "shell single-quote safety: {line}");
+    }
+    // The first delta is printed before waiting for a gate file that only the
+    // streaming callback creates. If stdout were only read at EOF, the child
+    // would block until timeout and this test would fail.
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}'\nprintf '%s\\n' '{}'\n",
+        lines[0],
+        gate.display(),
+        lines[1],
+        lines[2],
+        lines[3],
+    );
+    let node = dir.join("node-stream");
+    std::fs::write(&node, script).unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = fake_bundle(&dir, &node, &cli);
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_callback = Arc::clone(&seen);
+    let gate_callback = gate.clone();
+    let mut on_delta = |delta: &str| {
+        let first = {
+            let mut list = seen_callback.lock().unwrap();
+            list.push(delta.to_string());
+            list.len() == 1
+        };
+        if first {
+            std::fs::write(&gate_callback, "go").expect("write gate");
+        }
+    };
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    let stdout = pi::run_streaming_with_attachments_with_cancel(
+        &bundle,
+        "sys",
+        "prompt",
+        &[],
+        Duration::from_secs(10),
+        &cancel,
+        &mut on_delta,
+    )
+    .expect("streaming run must succeed live");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "text deltas must arrive before process exit: {:?}",
+        started.elapsed()
+    );
+    let deltas = seen.lock().unwrap().clone();
+    assert_eq!(
+        deltas,
+        vec![
+            "{\"reply\":\"".to_string(),
+            "live".to_string(),
+            "\"}".to_string(),
+        ]
+    );
+    let mut extractor = pi::ReplyStreamExtractor::new();
+    let mut streamed = String::new();
+    for delta in &deltas {
+        streamed.push_str(&extractor.push(delta));
+    }
+    assert_eq!(streamed, "live");
+    assert_eq!(extractor.text(), "live");
+    let final_text = pi::extract_final_text(&stdout);
+    assert_eq!(final_text, "{\"reply\":\"live\"}");
+    assert!(pi::plan_envelope_valid(&final_text));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_streaming_cancel_kills_child_and_returns_cancel_error() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    let dir = test_dir("pi-stream-cancel");
+    let cli = dir.join("cli.js");
+    std::fs::write(&cli, "cli").unwrap();
+    let first = json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": "text_delta", "delta": "partial" }
+    })
+    .to_string();
+    let script = format!("#!/bin/sh\nprintf '%s\\n' '{first}'\nsleep 30\n");
+    let node = dir.join("node-cancel");
+    std::fs::write(&node, script).unwrap();
+    std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundle = fake_bundle(&dir, &node, &cli);
+    let cancel = AtomicBool::new(false);
+    let mut deltas: Vec<String> = Vec::new();
+    let started = Instant::now();
+    let error = pi::run_streaming_with_attachments_with_cancel(
+        &bundle,
+        "sys",
+        "prompt",
+        &[],
+        Duration::from_secs(20),
+        &cancel,
+        &mut |delta| {
+            deltas.push(delta.to_string());
+            cancel.store(true, Ordering::SeqCst);
+        },
+    )
+    .expect_err("cancelled streaming child must fail");
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancel must stop the child promptly: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(deltas, vec!["partial".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Timeline anchors, timestamps and generic free-text pending resolution
 // ---------------------------------------------------------------------------

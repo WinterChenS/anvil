@@ -56,6 +56,7 @@ import {
   loadSuperbotSnapshot,
   sendSuperbotCommand,
   subscribeSuperbotChanged,
+  subscribeSuperbotStream,
   type SuperbotCommand,
   type SuperbotCredentialAttachment,
   type SuperbotCredentialResult,
@@ -88,6 +89,7 @@ import {
   busyOperationEmoji,
   isLiveTask,
 } from './busyOperation'
+import { reduceStreamingReply, type StreamingReply } from './streaming'
 import CredentialCard from './CredentialCard'
 import CredentialModal from './CredentialModal'
 import ScheduleAttachmentCard from './ScheduleAttachmentCard'
@@ -1143,6 +1145,11 @@ export default function SuperbotPage() {
   const thinkingDisplayedRef = useRef<string | null>(null)
   const thinkingPendingRef = useRef<string | null>(null)
   const thinkingTimerRef = useRef<number | null>(null)
+  const [streamingReply, setStreamingReply] = useState<StreamingReply | null>(null)
+  const streamingReplyRef = useRef<StreamingReply | null>(null)
+  const retiredStreamIdsRef = useRef<Set<string>>(new Set())
+  const latestUserIdRef = useRef<string | null>(null)
+  const streamingAcceptableRef = useRef(false)
   const imageCacheRef = useRef(new Map<string, Promise<string>>())
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
@@ -1341,6 +1348,28 @@ export default function SuperbotPage() {
   const localPendingChoicesRef = useRef<Record<string, LocalPendingChoice>>({})
   const lastCommandErrorRef = useRef<string | null>(null)
 
+  const retireStreamId = useCallback((streamId: string | null | undefined) => {
+    if (!streamId) return
+    const retired = retiredStreamIdsRef.current
+    retired.add(streamId)
+    if (retired.size > 64) {
+      const oldest = retired.values().next().value
+      if (oldest !== undefined) retired.delete(oldest)
+    }
+  }, [])
+
+  const commitStreamingDraft = useCallback((next: StreamingReply | null) => {
+    if (streamingReplyRef.current === next) return
+    streamingReplyRef.current = next
+    setStreamingReply(next)
+  }, [])
+
+  const clearStreamingDraft = useCallback(() => {
+    const current = streamingReplyRef.current
+    if (current) retireStreamId(current.streamId)
+    commitStreamingDraft(null)
+  }, [commitStreamingDraft, retireStreamId])
+
   const commitSnapshot = useCallback((token: number, next: SuperbotSnapshot): boolean => {
     if (!mountedRef.current || token < appliedSeqRef.current) return false
     appliedSeqRef.current = token
@@ -1403,6 +1432,39 @@ export default function SuperbotPage() {
       stop?.()
     }
   }, [refresh])
+
+  useEffect(() => {
+    if (!isTauriHost()) return
+    let disposed = false
+    let stop: (() => void) | null = null
+    void subscribeSuperbotStream((event) => {
+      if (disposed) return
+      const retired = retiredStreamIdsRef.current
+      if (retired.has(event.streamId)) return
+      const active = streamingReplyRef.current
+      if (!event.done) {
+        if (!event.text) return
+        if (!streamingAcceptableRef.current) return
+        const expectedUserId = latestUserIdRef.current
+        if (expectedUserId === null) return
+        if (event.messageId && event.messageId !== expectedUserId) return
+      }
+      const update = reduceStreamingReply(active, event)
+      if (update.retire) retireStreamId(update.retire)
+      if (update.next !== active) commitStreamingDraft(update.next)
+    })
+      .then((unsubscribe) => {
+        if (disposed) unsubscribe()
+        else stop = unsubscribe
+      })
+      .catch(() => {
+        // Hosts without the stream bridge still render the final snapshot.
+      })
+    return () => {
+      disposed = true
+      stop?.()
+    }
+  }, [commitStreamingDraft, retireStreamId])
 
   const sendCommand = useCallback<RunCommand>(
     async (key, command) => {
@@ -2399,6 +2461,19 @@ export default function SuperbotPage() {
   const thinkingTargetKey = lastUserMessage
     ? lastUserMessage.id || `user-${lastUserIndex}-${lastUserMessage.at}`
     : null
+  // Only the live newest user turn may display a streaming draft; refreshed
+  // refs let async stream events reject stale/older-turn deltas fail-closed.
+  const latestUserId = lastUserMessage ? lastUserMessage.id || null : null
+  latestUserIdRef.current = latestUserId
+  streamingAcceptableRef.current = showThinking && latestUserId !== null
+  const visibleStreamingReply =
+    streamingReply &&
+    streamingReply.text.length > 0 &&
+    showThinking &&
+    latestUserId !== null &&
+    (!streamingReply.messageId || streamingReply.messageId === latestUserId)
+      ? streamingReply
+      : null
 
   // Muse-style replacement: when a follow-up user message lands while the turn
   // is still busy, the pill of the previous turn leaves first and a fresh pill
@@ -2456,6 +2531,21 @@ export default function SuperbotPage() {
     [],
   )
 
+  // A draft never outlives its scope: settling, a new/steered user message,
+  // an assistant snapshot, disabling or a read failure retires and clears it.
+  useEffect(() => {
+    const current = streamingReplyRef.current
+    if (!current) return
+    if (!streamingAcceptableRef.current) {
+      clearStreamingDraft()
+      return
+    }
+    const latest = latestUserIdRef.current
+    if (current.messageId && latest && current.messageId !== latest) {
+      clearStreamingDraft()
+    }
+  }, [snapshot, readFailure, clearStreamingDraft])
+
   // The conversation follows new work while the reader stays near the tail;
   // scrolling up into history leaves the position alone. The key refreshes the
   // follow on content/layout changes whose height cannot be known in jsdom;
@@ -2465,6 +2555,9 @@ export default function SuperbotPage() {
     snapshot?.busy ? 'busy' : 'idle',
     showThinking ? 'thinking' : 'settled',
     thinkingFrame ? `${thinkingFrame.key}:${thinkingFrame.phase}` : 'none',
+    visibleStreamingReply
+      ? `stream:${visibleStreamingReply.streamId}:${visibleStreamingReply.text.length}`
+      : 'nostream',
     taskDebug ? 'debug' : 'plain',
     layoutClass,
     railWidth,
@@ -3082,6 +3175,31 @@ export default function SuperbotPage() {
                   <ol className="sb-messages" data-testid="superbot-messages">
                     {timeline.map((entry) => renderTimelineEntry(entry))}
                   </ol>
+                ) : null}
+
+                {visibleStreamingReply ? (
+                  <div
+                    key={visibleStreamingReply.streamId}
+                    className="sb-message sb-message-assistant sb-message-streaming"
+                    data-role="assistant"
+                    data-testid="superbot-streaming-reply"
+                    data-stream-id={visibleStreamingReply.streamId}
+                  >
+                    <div className="sb-bubble-wrap">
+                      <span className="sb-sr-only sb-role">{t('superbot.role.assistant')}</span>
+                      <div
+                        className="sb-bubble sb-bubble-assistant sb-streaming-bubble"
+                        aria-live="polite"
+                        aria-label={t('superbot.streaming.label')}
+                        aria-busy="true"
+                      >
+                        <p className="sb-message-text selectable">
+                          {visibleStreamingReply.text}
+                          <span className="sb-streaming-cursor" aria-hidden="true" />
+                        </p>
+                      </div>
+                    </div>
+                  </div>
                 ) : null}
 
                 {showThinking && thinkingFrame ? (

@@ -1203,6 +1203,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.enable` | 启用 Anvi | Enable Anvi |
 | `superbot.busy` | Anvi 正在工作 | Anvi is working |
 | `superbot.thinking` | 正在处理… | Working… |
+| `superbot.streaming.label` | Anvi 正在回复 | Anvi is replying |
 | `superbot.status.disabled` | 未启用 | Off |
 | `superbot.status.ready` | 已启用 | Ready |
 | `superbot.status.busy` | 工作中 | Working |

@@ -27,6 +27,10 @@ pub(crate) const MAX_OPERATIONS: usize = 8;
 pub(crate) const MAX_TOOL_CALLS: usize = 8;
 pub(crate) const MAX_STDOUT_BYTES: usize = 384 * 1024;
 pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// Maximum raw model delta characters forwarded to the streaming reader.
+pub(crate) const MAX_STREAM_RAW_CHARS: usize = 64 * 1024;
+/// Maximum safe user-visible reply characters streamed for one model call.
+pub(crate) const MAX_STREAM_REPLY_CHARS: usize = 16_000;
 pub(crate) const MAX_PROMPT_CHARS: usize = 48_000;
 pub(crate) const MAX_PROACTIVE_REPLY_CHARS: usize = 4_000;
 pub(crate) const PI_TIMEOUT_MS: u64 = 120_000;
@@ -295,6 +299,32 @@ pub(crate) fn run_with_attachments_with_cancel(
     run_bounded(bundle, system, prompt, attachments, timeout, Some(cancel))
 }
 
+/// Attachment-aware streaming turn: stdout is read incrementally, every Pi
+/// `message_update` `text_delta` is forwarded (raw, bounded) to
+/// `on_raw_text_delta` while the child runs, and the full bounded stdout is
+/// still returned on success so the existing final-text extraction is
+/// unchanged. Timeout, cancellation, output limits and child cleanup behave
+/// exactly like [`run_bounded`].
+pub(crate) fn run_streaming_with_attachments_with_cancel(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    attachments: &[PathBuf],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_raw_text_delta: &mut dyn FnMut(&str),
+) -> Result<String, String> {
+    run_internal(
+        bundle,
+        system,
+        prompt,
+        attachments,
+        timeout,
+        Some(cancel),
+        Some(on_raw_text_delta),
+    )
+}
+
 fn run_bounded(
     bundle: &BundledPi,
     system: &str,
@@ -302,6 +332,18 @@ fn run_bounded(
     attachments: &[PathBuf],
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    run_internal(bundle, system, prompt, attachments, timeout, cancel, None)
+}
+
+fn run_internal(
+    bundle: &BundledPi,
+    system: &str,
+    prompt: &str,
+    attachments: &[PathBuf],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mut on_raw_text_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<String, String> {
     let prompt = truncate_chars(prompt, MAX_PROMPT_CHARS);
     let mut command = command_with_attachments(bundle, system, &prompt, attachments);
@@ -321,8 +363,18 @@ fn run_bounded(
     let overflow_out = Arc::clone(&overflow);
     let (stdout_tx, stdout_rx) = mpsc::channel();
     let (stderr_tx, stderr_rx) = mpsc::channel();
+    let (delta_tx, delta_rx) = if on_raw_text_delta.is_some() {
+        let (tx, rx) = mpsc::channel::<String>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     std::thread::spawn(move || {
-        let result = read_bounded(stdout, MAX_STDOUT_BYTES);
+        let result = if let Some(tx) = delta_tx {
+            read_streaming_stdout(stdout, MAX_STDOUT_BYTES, tx)
+        } else {
+            read_bounded(stdout, MAX_STDOUT_BYTES)
+        };
         if result.1 {
             overflow_out.store(true, Ordering::SeqCst);
         }
@@ -342,7 +394,11 @@ fn run_bounded(
     let mut timed_out = false;
     let mut cancelled = false;
     let mut output_limit = false;
+    let mut streamed_chars = 0usize;
     loop {
+        if let (Some(rx), Some(callback)) = (delta_rx.as_ref(), on_raw_text_delta.as_mut()) {
+            drain_stream_deltas(rx, &mut streamed_chars, &mut **callback);
+        }
         if let Ok(Some(code)) = child.try_wait() {
             status = Some(code);
             break;
@@ -372,6 +428,11 @@ fn run_bounded(
     // the pipe: after kill, give them a short grace period, then move on.
     let stdout_result = stdout_rx.recv_timeout(Duration::from_millis(400));
     let stderr_result = stderr_rx.recv_timeout(Duration::from_millis(400));
+    // The stdout reader sent every delta before its final result; drain what
+    // is left so no incremental text is lost on a fast exit.
+    if let (Some(rx), Some(callback)) = (delta_rx.as_ref(), on_raw_text_delta.as_mut()) {
+        drain_stream_deltas(rx, &mut streamed_chars, &mut **callback);
+    }
     let (stdout_bytes, stdout_over) = match stdout_result {
         Ok((bytes, over)) => (bytes, over),
         Err(_) => (Vec::new(), false),
@@ -412,6 +473,138 @@ fn run_bounded(
         ));
     }
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn read_streaming_stdout(
+    mut reader: impl Read,
+    limit: usize,
+    deltas: mpsc::Sender<String>,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                flush_delta_line(&line, &deltas);
+                return (out, false);
+            }
+            Ok(read) => {
+                let bytes = &chunk[..read];
+                if out.len() + read > limit {
+                    let take = limit.saturating_sub(out.len());
+                    out.extend_from_slice(&bytes[..take]);
+                    feed_delta_lines(&mut line, &bytes[..take], &deltas);
+                    return (out, true);
+                }
+                out.extend_from_slice(bytes);
+                feed_delta_lines(&mut line, bytes, &deltas);
+                if line.len() > limit {
+                    // Defensive bound for an unterminated oversized line.
+                    line.clear();
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                flush_delta_line(&line, &deltas);
+                return (out, false);
+            }
+        }
+    }
+}
+
+fn feed_delta_lines(line: &mut Vec<u8>, bytes: &[u8], deltas: &mpsc::Sender<String>) {
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        line.extend_from_slice(&bytes[start..=index]);
+        start = index + 1;
+        process_delta_line(line, deltas);
+        line.clear();
+    }
+    if start < bytes.len() {
+        line.extend_from_slice(&bytes[start..]);
+    }
+}
+
+fn flush_delta_line(line: &[u8], deltas: &mpsc::Sender<String>) {
+    if !line.is_empty() {
+        process_delta_line(line, deltas);
+    }
+}
+
+fn process_delta_line(line: &[u8], deltas: &mpsc::Sender<String>) {
+    let text = String::from_utf8_lossy(line);
+    if let Some(delta) = extract_text_delta_from_line(&text)
+        && !delta.is_empty()
+    {
+        let _ = deltas.send(delta);
+    }
+}
+
+/// Extract one raw assistant `text_delta` from a Pi JSONL stdout line. Only
+/// recognized Pi event shapes yield text; malformed or unrelated lines are
+/// ignored so the streaming path stays fail-closed.
+pub(crate) fn extract_text_delta_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(trimmed).ok()?;
+    match value.get("type").and_then(Value::as_str)? {
+        "message_update" => {
+            let inner = value
+                .get("assistantMessageEvent")
+                .or_else(|| {
+                    value
+                        .get("assistant_message_event")
+                        .or_else(|| value.get("event"))
+                })?;
+            if inner.get("type").and_then(Value::as_str) != Some("text_delta") {
+                return None;
+            }
+            inner
+                .get("delta")
+                .or_else(|| inner.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }
+        "text_delta" => value
+            .get("delta")
+            .or_else(|| value.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn drain_stream_deltas(
+    rx: &mpsc::Receiver<String>,
+    sent_chars: &mut usize,
+    callback: &mut dyn FnMut(&str),
+) {
+    while let Ok(delta) = rx.try_recv() {
+        if *sent_chars >= MAX_STREAM_RAW_CHARS {
+            continue;
+        }
+        let remaining = MAX_STREAM_RAW_CHARS - *sent_chars;
+        let mut chunk = String::new();
+        let mut count = 0usize;
+        for ch in delta.chars() {
+            if count >= remaining {
+                break;
+            }
+            chunk.push(ch);
+            count += 1;
+        }
+        if count == 0 {
+            continue;
+        }
+        *sent_chars += count;
+        callback(&chunk);
+    }
 }
 
 fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
@@ -467,6 +660,443 @@ pub(crate) fn extract_final_text(stream: &str) -> String {
         }
     }
     answer
+}
+
+/// Incremental scanner state for the streamed coordinator envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyScan {
+    Start,
+    Disabled,
+    KeyOrEnd,
+    ExpectKey,
+    InKey,
+    ExpectColon,
+    ValueStart,
+    InReply,
+    SkipString,
+    SkipContainer,
+    SkipPrimitive,
+    AfterValue,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringRole {
+    Key,
+    Reply,
+    Skip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EscapeState {
+    None,
+    Backslash,
+    Unicode {
+        hex: [u8; 4],
+        len: u8,
+        high: Option<u16>,
+    },
+    ExpectLowBackslash(u16),
+    ExpectLowU(u16),
+}
+
+enum EscapeStep {
+    Continue,
+    Char(char),
+    Invalid,
+}
+
+fn is_json_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\n' | '\r' | '\t')
+}
+
+/// Pure, fail-closed extractor for the streamed `reply` string of one
+/// top-level JSON coordinator envelope. It decodes string escapes and unicode
+/// pairs incrementally and yields only user-visible reply characters: raw
+/// JSON, keys, `tool_calls`, operations, reasoning or DSML/plain output are
+/// never emitted. A non-`{` start, structural/escape error, non-string reply
+/// or malformed surrogate stops further output immediately; the final
+/// canonical parse still decides whether the envelope is valid.
+pub(crate) struct ReplyStreamExtractor {
+    scan: ReplyScan,
+    role: StringRole,
+    escape: EscapeState,
+    key: String,
+    key_overflow: bool,
+    reply: String,
+    reply_chars: usize,
+    pending_reply_key: bool,
+    skip_stack: Vec<char>,
+    in_skip_string: bool,
+}
+
+impl ReplyStreamExtractor {
+    pub(crate) fn new() -> Self {
+        Self {
+            scan: ReplyScan::Start,
+            role: StringRole::Skip,
+            escape: EscapeState::None,
+            key: String::new(),
+            key_overflow: false,
+            reply: String::new(),
+            reply_chars: 0,
+            pending_reply_key: false,
+            skip_stack: Vec::new(),
+            in_skip_string: false,
+        }
+    }
+
+    /// Cumulative safe reply text decoded so far.
+    pub(crate) fn text(&self) -> &str {
+        &self.reply
+    }
+
+    /// Feed one raw model text delta; returns the new safe reply characters
+    /// decoded during this call (possibly empty).
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        let mut out = String::new();
+        for ch in delta.chars() {
+            self.feed_char(ch, &mut out);
+            if matches!(self.scan, ReplyScan::Done | ReplyScan::Disabled) {
+                break;
+            }
+        }
+        out
+    }
+
+    fn disable(&mut self) {
+        self.scan = ReplyScan::Disabled;
+        self.escape = EscapeState::None;
+        self.in_skip_string = false;
+        self.skip_stack.clear();
+    }
+
+    fn append_reply(&mut self, ch: char, out: &mut String) {
+        if self.reply_chars >= MAX_STREAM_REPLY_CHARS {
+            self.scan = ReplyScan::Done;
+            return;
+        }
+        self.reply.push(ch);
+        out.push(ch);
+        self.reply_chars += 1;
+    }
+
+    fn append_key(&mut self, ch: char) {
+        if self.key_overflow || self.key.chars().count() >= 16 {
+            self.key_overflow = true;
+            self.key.clear();
+            return;
+        }
+        self.key.push(ch);
+    }
+
+    fn push_string_char(&mut self, ch: char, out: &mut String) {
+        match self.role {
+            StringRole::Key => self.append_key(ch),
+            StringRole::Reply => {
+                if (ch as u32) < 0x20 && !matches!(ch, '\n' | '\r' | '\t') {
+                    self.disable();
+                    return;
+                }
+                self.append_reply(ch, out);
+            }
+            StringRole::Skip => {}
+        }
+    }
+
+    fn begin_string(&mut self, role: StringRole) {
+        self.role = role;
+        self.escape = EscapeState::None;
+        if role == StringRole::Key {
+            self.key.clear();
+            self.key_overflow = false;
+        }
+        self.scan = match role {
+            StringRole::Key => ReplyScan::InKey,
+            StringRole::Reply => ReplyScan::InReply,
+            StringRole::Skip => ReplyScan::SkipString,
+        };
+    }
+
+    fn begin_skip_container(&mut self, close: char) {
+        self.role = StringRole::Skip;
+        self.escape = EscapeState::None;
+        self.in_skip_string = false;
+        self.skip_stack.clear();
+        self.skip_stack.push(close);
+        self.scan = ReplyScan::SkipContainer;
+    }
+
+    fn advance_escape(&mut self, ch: char) -> EscapeStep {
+        let state = std::mem::replace(&mut self.escape, EscapeState::None);
+        match state {
+            EscapeState::None => EscapeStep::Invalid,
+            EscapeState::Backslash => match ch {
+                '"' => EscapeStep::Char('"'),
+                '\\' => EscapeStep::Char('\\'),
+                '/' => EscapeStep::Char('/'),
+                'b' => EscapeStep::Char('\u{8}'),
+                'f' => EscapeStep::Char('\u{c}'),
+                'n' => EscapeStep::Char('\n'),
+                'r' => EscapeStep::Char('\r'),
+                't' => EscapeStep::Char('\t'),
+                'u' => {
+                    self.escape = EscapeState::Unicode {
+                        hex: [0; 4],
+                        len: 0,
+                        high: None,
+                    };
+                    EscapeStep::Continue
+                }
+                _ => EscapeStep::Invalid,
+            },
+            EscapeState::Unicode { mut hex, len, high } => {
+                let Some(value) = hex_digit(ch) else {
+                    return EscapeStep::Invalid;
+                };
+                hex[len as usize] = value;
+                let next_len = len + 1;
+                if next_len < 4 {
+                    self.escape = EscapeState::Unicode {
+                        hex,
+                        len: next_len,
+                        high,
+                    };
+                    return EscapeStep::Continue;
+                }
+                let code = ((hex[0] as u16) << 12)
+                    | ((hex[1] as u16) << 8)
+                    | ((hex[2] as u16) << 4)
+                    | (hex[3] as u16);
+                match high {
+                    Some(high_surrogate) => {
+                        if (0xDC00..=0xDFFF).contains(&code) {
+                            let combined = 0x10000
+                                + (((high_surrogate as u32) - 0xD800) << 10)
+                                + ((code as u32) - 0xDC00);
+                            match char::from_u32(combined) {
+                                Some(decoded) => EscapeStep::Char(decoded),
+                                None => EscapeStep::Invalid,
+                            }
+                        } else {
+                            EscapeStep::Invalid
+                        }
+                    }
+                    None => {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            self.escape = EscapeState::ExpectLowBackslash(code);
+                            EscapeStep::Continue
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            EscapeStep::Invalid
+                        } else {
+                            match char::from_u32(code as u32) {
+                                Some(decoded) => EscapeStep::Char(decoded),
+                                None => EscapeStep::Invalid,
+                            }
+                        }
+                    }
+                }
+            }
+            EscapeState::ExpectLowBackslash(high) => {
+                if ch == '\\' {
+                    self.escape = EscapeState::ExpectLowU(high);
+                    EscapeStep::Continue
+                } else {
+                    EscapeStep::Invalid
+                }
+            }
+            EscapeState::ExpectLowU(high) => {
+                if ch == 'u' {
+                    self.escape = EscapeState::Unicode {
+                        hex: [0; 4],
+                        len: 0,
+                        high: Some(high),
+                    };
+                    EscapeStep::Continue
+                } else {
+                    EscapeStep::Invalid
+                }
+            }
+        }
+    }
+
+    /// Feed one char inside a JSON string. Returns true when an unescaped
+    /// closing quote ends the string. Invalid escapes/control characters
+    /// disable the extractor instead of emitting broken text.
+    fn consume_string_char(&mut self, ch: char, out: &mut String) -> bool {
+        if !matches!(self.escape, EscapeState::None) {
+            match self.advance_escape(ch) {
+                EscapeStep::Continue => return false,
+                EscapeStep::Char(decoded) => {
+                    self.push_string_char(decoded, out);
+                    return false;
+                }
+                EscapeStep::Invalid => {
+                    self.disable();
+                    return false;
+                }
+            }
+        }
+        match ch {
+            '\\' => {
+                self.escape = EscapeState::Backslash;
+                false
+            }
+            '"' => true,
+            control if (control as u32) < 0x20 => {
+                self.disable();
+                false
+            }
+            other => {
+                self.push_string_char(other, out);
+                false
+            }
+        }
+    }
+
+    fn feed_char(&mut self, ch: char, out: &mut String) {
+        match self.scan {
+            ReplyScan::Start => {
+                if is_json_whitespace(ch) {
+                    return;
+                }
+                if ch == '{' {
+                    self.scan = ReplyScan::KeyOrEnd;
+                } else {
+                    self.disable();
+                }
+            }
+            ReplyScan::KeyOrEnd => {
+                if is_json_whitespace(ch) {
+                    return;
+                }
+                if ch == '"' {
+                    self.begin_string(StringRole::Key);
+                } else if ch == '}' {
+                    self.scan = ReplyScan::Done;
+                } else {
+                    self.disable();
+                }
+            }
+            ReplyScan::ExpectKey => {
+                if is_json_whitespace(ch) {
+                    return;
+                }
+                if ch == '"' {
+                    self.begin_string(StringRole::Key);
+                } else if ch == '}' {
+                    self.scan = ReplyScan::Done;
+                } else {
+                    self.disable();
+                }
+            }
+            ReplyScan::InKey => {
+                if self.consume_string_char(ch, out) {
+                    self.pending_reply_key =
+                        !self.key_overflow && self.key.as_str() == "reply";
+                    self.scan = ReplyScan::ExpectColon;
+                }
+            }
+            ReplyScan::ExpectColon => {
+                if is_json_whitespace(ch) {
+                    return;
+                }
+                if ch == ':' {
+                    self.scan = ReplyScan::ValueStart;
+                } else {
+                    self.disable();
+                }
+            }
+            ReplyScan::ValueStart => {
+                if is_json_whitespace(ch) {
+                    return;
+                }
+                if self.pending_reply_key {
+                    self.pending_reply_key = false;
+                    if ch == '"' {
+                        self.begin_string(StringRole::Reply);
+                    } else {
+                        self.disable();
+                    }
+                    return;
+                }
+                match ch {
+                    '"' => self.begin_string(StringRole::Skip),
+                    '{' => self.begin_skip_container('}'),
+                    '[' => self.begin_skip_container(']'),
+                    '}' | ']' | ',' | ':' => self.disable(),
+                    _ => self.scan = ReplyScan::SkipPrimitive,
+                }
+            }
+            ReplyScan::InReply => {
+                if self.consume_string_char(ch, out) {
+                    self.scan = ReplyScan::Done;
+                }
+            }
+            ReplyScan::SkipString => {
+                if self.consume_string_char(ch, out) {
+                    self.scan = ReplyScan::AfterValue;
+                }
+            }
+            ReplyScan::SkipContainer => {
+                if self.in_skip_string {
+                    if self.consume_string_char(ch, out) {
+                        self.in_skip_string = false;
+                        self.escape = EscapeState::None;
+                    }
+                    return;
+                }
+                match ch {
+                    '"' => {
+                        self.in_skip_string = true;
+                        self.escape = EscapeState::None;
+                    }
+                    '{' => self.skip_stack.push('}'),
+                    '[' => self.skip_stack.push(']'),
+                    '}' | ']' => {
+                        let Some(expected) = self.skip_stack.pop() else {
+                            self.disable();
+                            return;
+                        };
+                        if ch != expected {
+                            self.disable();
+                            return;
+                        }
+                        if self.skip_stack.is_empty() {
+                            self.scan = ReplyScan::AfterValue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ReplyScan::SkipPrimitive => match ch {
+                ',' => self.scan = ReplyScan::ExpectKey,
+                '}' => self.scan = ReplyScan::Done,
+                ']' | '[' | '{' | '"' | ':' => self.disable(),
+                _ => {}
+            },
+            ReplyScan::AfterValue => {
+                if is_json_whitespace(ch) {
+                    return;
+                }
+                match ch {
+                    ',' => self.scan = ReplyScan::ExpectKey,
+                    '}' => self.scan = ReplyScan::Done,
+                    _ => self.disable(),
+                }
+            }
+            ReplyScan::Done | ReplyScan::Disabled => {}
+        }
+    }
+}
+
+fn hex_digit(ch: char) -> Option<u8> {
+    match ch {
+        '0'..='9' => Some((ch as u8) - b'0'),
+        'a'..='f' => Some((ch as u8) - b'a' + 10),
+        'A'..='F' => Some((ch as u8) - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Strictly parse the compactor's single JSON object. Only `summary` is
@@ -1501,6 +2131,197 @@ mod tests {
             json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"reply\":\"b\"}"}]}})
         );
         assert_eq!(extract_final_text(&stream), "{\"reply\":\"b\"}");
+    }
+
+    #[test]
+    fn reply_extractor_streams_only_user_visible_reply_text() {
+        let raw = r#"{"tool_calls":[{"name":"browser.open","arguments":{"url":"https://example.test","reply":"nested-secret"}}],"reply":"你好，\"世界\"!\n第二行","operations":[{"op":"browser","title":"秘密","goal":"秘密"}]}"#;
+        let mut extractor = ReplyStreamExtractor::new();
+        let mut streamed = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for chunk in chars.chunks(7) {
+            let delta: String = chunk.iter().collect();
+            streamed.push_str(&extractor.push(&delta));
+        }
+        assert_eq!(streamed, "你好，\"世界\"!\n第二行");
+        assert_eq!(extractor.text(), streamed);
+        for forbidden in [
+            "tool_calls",
+            "browser.open",
+            "https://",
+            "nested-secret",
+            "operations",
+            "秘密",
+            "reply",
+            "{",
+            "}",
+        ] {
+            assert!(!streamed.contains(forbidden), "leaked {forbidden}: {streamed}");
+        }
+    }
+
+    #[test]
+    fn reply_extractor_decodes_escapes_and_unicode_across_single_char_chunks() {
+        let raw = "{\"reply\":\"A\\u4f60\\u597d\\ud83d\\ude00\\\"\\\\\\/\\n\\r\\t\"}";
+        let expected = "A你好😀\"\\/\n\r\t";
+        let mut extractor = ReplyStreamExtractor::new();
+        let mut streamed = String::new();
+        for ch in raw.chars() {
+            let delta = extractor.push(&ch.to_string());
+            // A split escape never emits a replacement char; only complete
+            // decoded characters (including a legitimate decoded backslash) flow.
+            assert!(!delta.contains('\u{FFFD}'), "broken unicode leaked: {delta:?}");
+            streamed.push_str(&delta);
+        }
+        assert_eq!(streamed, expected);
+        assert_eq!(extractor.text(), expected);
+
+        // Escaped quote and unicode/surrogate pairs ending exactly at chunk boundaries.
+        let mut escaped = ReplyStreamExtractor::new();
+        assert_eq!(escaped.push("{\"reply\":\"a\\"), "a");
+        assert_eq!(escaped.push("\"b\"}"), "\"b");
+        assert_eq!(escaped.text(), "a\"b");
+        let mut unicode = ReplyStreamExtractor::new();
+        assert_eq!(unicode.push("{\"reply\":\"\\u4f"), "");
+        assert_eq!(unicode.push("60\"}"), "你");
+        let mut pair = ReplyStreamExtractor::new();
+        assert_eq!(pair.push("{\"reply\":\"\\ud83d"), "");
+        assert_eq!(pair.push("\\ude00\"}"), "😀");
+        assert_eq!(pair.text(), "😀");
+    }
+
+    #[test]
+    fn reply_extractor_accepts_reply_after_other_fields_and_escaped_key() {
+        let raw = r#"{"operations":[{"op":"browser","title":"t"}],"tool_calls":[{"name":"browser.open","arguments":{"url":"https://example.test"}}],"repl\u0079":"安全文本"}"#;
+        let mut extractor = ReplyStreamExtractor::new();
+        let delta = extractor.push(raw);
+        assert_eq!(delta, "安全文本");
+        assert_eq!(extractor.text(), "安全文本");
+        for forbidden in ["operations", "browser", "tool_calls", "https://", "安全文本以外"] {
+            assert!(!delta.contains(forbidden), "{delta}");
+        }
+    }
+
+    #[test]
+    fn reply_extractor_fails_closed_for_dsml_plain_empty_and_non_string() {
+        for raw in [
+            "<calls>{\"reply\":\"泄露\"}</calls>",
+            "plain text {\"reply\":\"泄露\"}",
+            "```json\n{\"reply\":\"泄露\"}\n```",
+            "{ \"reply\": { \"reply\": \"泄露\" } }",
+        ] {
+            let mut extractor = ReplyStreamExtractor::new();
+            assert_eq!(extractor.push(raw), "", "raw={raw}");
+            assert_eq!(extractor.text(), "", "raw={raw}");
+        }
+        // Once disabled by a non-JSON start, later JSON-looking deltas stay suppressed.
+        let mut disabled = ReplyStreamExtractor::new();
+        assert_eq!(disabled.push("<"), "");
+        assert_eq!(disabled.push("{\"reply\":\"x\"}"), "");
+
+        for raw in [
+            "{\"reply\":\"\"}",
+            "{\"tool_calls\":[{\"name\":\"browser.open\",\"arguments\":{\"reply\":\"nested\"}}]}",
+            "{\"operations\":[]}",
+            "{\"reply\":null}",
+            "{\"reply\":123}",
+            "{\"reply\":{\"text\":\"x\"}}",
+            "{\"reply\":[\"x\"]}",
+        ] {
+            let mut extractor = ReplyStreamExtractor::new();
+            assert_eq!(extractor.push(raw), "", "raw={raw}");
+        }
+        // The first reply key wins the stream; later duplicate reply fields stay suppressed.
+        let mut duplicate = ReplyStreamExtractor::new();
+        assert_eq!(duplicate.push("{\"reply\":\"first\",\"reply\":\"second\"}"), "first");
+        assert_eq!(duplicate.text(), "first");
+    }
+
+    #[test]
+    fn reply_extractor_stops_on_invalid_escapes_controls_and_surrogates() {
+        // Invalid escape: characters before it stream, the rest is suppressed.
+        let mut bad_escape = ReplyStreamExtractor::new();
+        assert_eq!(bad_escape.push("{\"reply\":\"abc\\qdef\"}"), "abc");
+        assert_eq!(bad_escape.push("{\"reply\":\"later\"}"), "");
+        assert_eq!(bad_escape.text(), "abc");
+
+        // Lone/low surrogate and a high surrogate without its low partner fail closed.
+        let mut lone_high = ReplyStreamExtractor::new();
+        assert_eq!(lone_high.push("{\"reply\":\"ok\\ud83dX\"}"), "ok");
+        let mut lone_low = ReplyStreamExtractor::new();
+        assert_eq!(lone_low.push("{\"reply\":\"ok\\ude00\"}"), "ok");
+
+        // Raw control characters and decoded non-whitespace control escapes stop streaming.
+        let mut raw_control = ReplyStreamExtractor::new();
+        assert_eq!(raw_control.push("{\"reply\":\"a\u{1}b\"}"), "a");
+        let mut escaped_control = ReplyStreamExtractor::new();
+        assert_eq!(escaped_control.push(r#"{"reply":"a\b"}"#), "a");
+
+        // Truncated escape/incomplete JSON never emits a broken fragment.
+        let mut truncated = ReplyStreamExtractor::new();
+        assert_eq!(truncated.push(r#"{"reply":"abc\"#), "abc");
+        assert_eq!(truncated.push("x"), "");
+    }
+
+    #[test]
+    fn reply_extractor_bounds_streamed_text() {
+        let long = "a".repeat(MAX_STREAM_REPLY_CHARS + 50);
+        let raw = format!("{{\"reply\":\"{long}\"}}");
+        let mut extractor = ReplyStreamExtractor::new();
+        let streamed = extractor.push(&raw);
+        assert_eq!(streamed.chars().count(), MAX_STREAM_REPLY_CHARS);
+        assert_eq!(extractor.text().chars().count(), MAX_STREAM_REPLY_CHARS);
+        assert_eq!(extractor.push(&raw), "");
+    }
+
+    #[test]
+    fn extracts_raw_text_delta_from_pi_jsonl_lines() {
+        let update = json!({
+            "type": "message_update",
+            "assistantMessageEvent": { "type": "text_delta", "delta": "你好" }
+        })
+        .to_string();
+        assert_eq!(
+            extract_text_delta_from_line(&format!("{update}\n")),
+            Some("你好".to_string())
+        );
+        let text_shape = json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","text":"x"}})
+            .to_string();
+        assert_eq!(extract_text_delta_from_line(&text_shape), Some("x".to_string()));
+        let direct = json!({"type":"text_delta","delta":"y"}).to_string();
+        assert_eq!(extract_text_delta_from_line(&direct), Some("y".to_string()));
+        let thinking = json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"secret"}})
+            .to_string();
+        assert_eq!(extract_text_delta_from_line(&thinking), None);
+        let message_end = json!({"type":"message_end","message":{}}).to_string();
+        assert_eq!(extract_text_delta_from_line(&message_end), None);
+        assert_eq!(extract_text_delta_from_line("not json"), None);
+        assert_eq!(extract_text_delta_from_line("[]"), None);
+        let non_string = json!({"type":"text_delta","delta":1}).to_string();
+        assert_eq!(extract_text_delta_from_line(&non_string), None);
+    }
+
+    #[test]
+    fn streamed_line_extraction_reproduces_the_final_reply() {
+        let reply = "第一行 \"引用\"\n第二行\\结束 😀";
+        let raw = json!({"reply": reply, "operations": []}).to_string();
+        let mut extractor = ReplyStreamExtractor::new();
+        let mut streamed = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for chunk in chars.chunks(5) {
+            let delta: String = chunk.iter().collect();
+            let line = json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "delta": delta }
+            })
+            .to_string();
+            if let Some(raw_delta) = extract_text_delta_from_line(&line) {
+                streamed.push_str(&extractor.push(&raw_delta));
+            }
+        }
+        assert_eq!(streamed, reply);
+        assert_eq!(extractor.text(), reply);
+        assert!(plan_envelope_valid(&raw));
     }
 
     #[test]

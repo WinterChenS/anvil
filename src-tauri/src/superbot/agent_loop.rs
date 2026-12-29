@@ -283,11 +283,121 @@ enum PreparedCall {
 /// `steering` and injected into the next model prompt; a model response
 /// produced before that steering (stale tool plan or final reply) is discarded
 /// without system errors, while real tool results are kept.
+/// Maximum stream progress events emitted for one model call.
+const MAX_STREAM_EVENTS_PER_CALL: usize = 2_048;
+
+/// One transient model-call stream. Every `reason_call` creates a unique
+/// `streamId`; safe reply deltas emit cumulative `text` plus the incremental
+/// `delta`, and `clear`/`Drop` emits the lifecycle `done` event. Steering
+/// arriving mid-call clears this draft without cancelling the Pi process.
+struct StreamSession<'a> {
+    superbot: &'a Superbot,
+    stream_id: String,
+    turn_id: String,
+    message_id: String,
+    text: String,
+    text_chars: usize,
+    events: usize,
+    cleared: bool,
+    stale: bool,
+}
+
+impl<'a> StreamSession<'a> {
+    fn new(superbot: &'a Superbot, turn_id: &str, message_id: &str) -> Self {
+        Self {
+            superbot,
+            stream_id: next_id("stream"),
+            turn_id: turn_id.to_string(),
+            message_id: message_id.to_string(),
+            text: String::new(),
+            text_chars: 0,
+            events: 0,
+            cleared: false,
+            stale: false,
+        }
+    }
+
+    fn emit_payload(&self, text: &str, delta: &str, done: bool) {
+        self.superbot.emit_stream(json!({
+            "streamId": self.stream_id,
+            "turnId": self.turn_id,
+            "messageId": self.message_id,
+            "text": text,
+            "delta": delta,
+            "done": done,
+        }));
+    }
+
+    fn delta(&mut self, delta: &str) {
+        if self.cleared || self.stale || delta.is_empty() {
+            return;
+        }
+        if self.superbot.has_pending_steer() {
+            // Steering makes this in-flight call's output stale: drop the
+            // draft immediately, but let the Pi process finish naturally.
+            self.clear();
+            self.stale = true;
+            return;
+        }
+        if shutdown_or_disabled(self.superbot)
+            || self.superbot.agent_cancel.load(Ordering::SeqCst)
+        {
+            // Stop/disable/shutdown ends the turn at the next boundary; stop
+            // streaming the discarded draft without interrupting the process.
+            self.clear();
+            self.stale = true;
+            return;
+        }
+        if self.text_chars >= pi::MAX_STREAM_REPLY_CHARS {
+            return;
+        }
+        let mut appended = String::new();
+        for ch in delta.chars() {
+            if self.text_chars >= pi::MAX_STREAM_REPLY_CHARS {
+                break;
+            }
+            self.text.push(ch);
+            appended.push(ch);
+            self.text_chars += 1;
+        }
+        if appended.is_empty() || self.events >= MAX_STREAM_EVENTS_PER_CALL {
+            return;
+        }
+        self.events += 1;
+        self.emit_payload(&self.text, &appended, false);
+    }
+
+    fn clear(&mut self) {
+        if self.cleared {
+            return;
+        }
+        self.cleared = true;
+        self.emit_payload("", "", true);
+    }
+}
+
+impl Drop for StreamSession<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn clear_active_stream<'a>(stream: &mut Option<StreamSession<'a>>) {
+    if let Some(stream) = stream.as_mut() {
+        stream.clear();
+    }
+}
+
+fn latest_steering_message_id(arrived: &[super::SteeringInput]) -> Option<String> {
+    arrived.last().map(|item| item.message_id.clone())
+}
+
 pub(crate) fn run_turn(
     superbot: &Arc<Superbot>,
     prompt: String,
     images: Vec<PathBuf>,
     at: i64,
+    message_id: Option<String>,
 ) {
     superbot.agent_cancel.store(false, Ordering::SeqCst);
     let _busy_operation_guard = BusyOperationGuard { superbot };
@@ -300,8 +410,19 @@ pub(crate) fn run_turn(
     let mut total_calls = 0usize;
     let mut retried_invalid = false;
     let turn_key = next_id("turn");
+    let mut current_message_id = message_id.unwrap_or_else(|| format!("turn-{at}"));
     let mut turn_policy: Option<TurnPolicy> = None;
-    let mut text = match reason_call(superbot, &system, base_prompt.clone(), &images, at) {
+    let (first_text, first_stream) = reason_call(
+        superbot,
+        &system,
+        base_prompt.clone(),
+        &images,
+        at,
+        &turn_key,
+        &current_message_id,
+    );
+    let mut active_stream = first_stream;
+    let mut text = match first_text {
         Some(text) => text,
         None => return,
     };
@@ -312,6 +433,7 @@ pub(crate) fn run_turn(
         // requirement, so discard it without executing tools or appending a
         // reply/error and re-prompt with the real results plus steering.
         if superbot.has_pending_steer() {
+            clear_active_stream(&mut active_stream);
             if iteration >= MAX_AGENT_ITERATIONS {
                 superbot.append_message(
                     "system",
@@ -322,10 +444,23 @@ pub(crate) fn run_turn(
                 return;
             }
             let arrived = superbot.take_pending_steer();
+            if let Some(latest) = latest_steering_message_id(&arrived) {
+                current_message_id = latest;
+            }
             merge_steering(&mut steering, arrived);
             retried_invalid = false;
             let steer_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
-            text = match reason_call(superbot, &system, steer_prompt, &images, at) {
+            let (next_text, next_stream) = reason_call(
+                superbot,
+                &system,
+                steer_prompt,
+                &images,
+                at,
+                &turn_key,
+                &current_message_id,
+            );
+            active_stream = next_stream;
+            text = match next_text {
                 Some(text) => text,
                 None => return,
             };
@@ -333,6 +468,7 @@ pub(crate) fn run_turn(
         }
         if !pi::plan_envelope_valid(&text) {
             if !retried_invalid {
+                clear_active_stream(&mut active_stream);
                 if shutdown_or_disabled(superbot) {
                     stop_background_operators(superbot);
                     return;
@@ -343,12 +479,23 @@ pub(crate) fn run_turn(
                     compose_turn_prompt(&base_prompt, &entries, &steering),
                     pi::PLAN_RETRY_REMINDER
                 );
-                text = match reason_call(superbot, &system, retry_prompt, &images, at) {
+                let (next_text, next_stream) = reason_call(
+                    superbot,
+                    &system,
+                    retry_prompt,
+                    &images,
+                    at,
+                    &turn_key,
+                    &current_message_id,
+                );
+                active_stream = next_stream;
+                text = match next_text {
                     Some(text) => text,
                     None => return,
                 };
                 continue;
             }
+            clear_active_stream(&mut active_stream);
             if !superbot.apply_plan_text(&text, at) {
                 if iteration >= MAX_AGENT_ITERATIONS {
                     superbot.append_message(
@@ -361,9 +508,22 @@ pub(crate) fn run_turn(
                 }
                 retried_invalid = false;
                 let arrived = superbot.take_pending_steer();
+                if let Some(latest) = latest_steering_message_id(&arrived) {
+                    current_message_id = latest;
+                }
                 merge_steering(&mut steering, arrived);
                 let steer_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
-                text = match reason_call(superbot, &system, steer_prompt, &images, at) {
+                let (next_text, next_stream) = reason_call(
+                    superbot,
+                    &system,
+                    steer_prompt,
+                    &images,
+                    at,
+                    &turn_key,
+                    &current_message_id,
+                );
+                active_stream = next_stream;
+                text = match next_text {
                     Some(text) => text,
                     None => return,
                 };
@@ -376,6 +536,7 @@ pub(crate) fn run_turn(
         let tool_calls: Vec<ToolCallRequested> = match pi::parse_tool_calls(&text) {
             Ok(calls) => calls,
             Err(error) => {
+                clear_active_stream(&mut active_stream);
                 // A steering input racing in after the top check makes this
                 // malformed output stale too: discard it silently and re-prompt.
                 if superbot.has_pending_steer() {
@@ -389,9 +550,22 @@ pub(crate) fn run_turn(
                         return;
                     }
                     let arrived = superbot.take_pending_steer();
+                    if let Some(latest) = latest_steering_message_id(&arrived) {
+                        current_message_id = latest;
+                    }
                     merge_steering(&mut steering, arrived);
                     let steer_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
-                    text = match reason_call(superbot, &system, steer_prompt, &images, at) {
+                    let (next_text, next_stream) = reason_call(
+                        superbot,
+                        &system,
+                        steer_prompt,
+                        &images,
+                        at,
+                        &turn_key,
+                        &current_message_id,
+                    );
+                    active_stream = next_stream;
+                    text = match next_text {
                         Some(text) => text,
                         None => return,
                     };
@@ -407,7 +581,9 @@ pub(crate) fn run_turn(
             }
         };
         if tool_calls.is_empty() {
-            if superbot.apply_plan_text(&text, at) {
+            let applied = superbot.apply_plan_text(&text, at);
+            clear_active_stream(&mut active_stream);
+            if applied {
                 return;
             }
             // Steering arrived between the top check and the reply commit;
@@ -422,14 +598,30 @@ pub(crate) fn run_turn(
                 return;
             }
             let arrived = superbot.take_pending_steer();
+            if let Some(latest) = latest_steering_message_id(&arrived) {
+                current_message_id = latest;
+            }
             merge_steering(&mut steering, arrived);
             let steer_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
-            text = match reason_call(superbot, &system, steer_prompt, &images, at) {
+            let (next_text, next_stream) = reason_call(
+                superbot,
+                &system,
+                steer_prompt,
+                &images,
+                at,
+                &turn_key,
+                &current_message_id,
+            );
+            active_stream = next_stream;
+            text = match next_text {
                 Some(text) => text,
                 None => return,
             };
             continue;
         }
+        // A tool-call turn shows real tool activity rather than a streamed
+        // reply draft: clear the draft before any tool runs.
+        clear_active_stream(&mut active_stream);
         if shutdown_or_disabled(superbot) {
             stop_background_operators(superbot);
             return;
@@ -543,39 +735,60 @@ pub(crate) fn run_turn(
         // completed tool results stay in `entries` and the next prompt
         // carries the steering for the model to adjust or stop the old plan.
         let arrived = superbot.take_pending_steer();
+        if let Some(latest) = latest_steering_message_id(&arrived) {
+            current_message_id = latest;
+        }
         merge_steering(&mut steering, arrived);
         let next_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
-        text = match reason_call(superbot, &system, next_prompt, &images, at) {
+        let (next_text, next_stream) = reason_call(
+            superbot,
+            &system,
+            next_prompt,
+            &images,
+            at,
+            &turn_key,
+            &current_message_id,
+        );
+        active_stream = next_stream;
+        text = match next_text {
             Some(text) => text,
             None => return,
         };
     }
 }
 
-fn reason_call(
-    superbot: &Arc<Superbot>,
+fn reason_call<'a>(
+    superbot: &'a Arc<Superbot>,
     system: &str,
     prompt: String,
     images: &[PathBuf],
     at: i64,
-) -> Option<String> {
+    turn_id: &str,
+    message_id: &str,
+) -> (Option<String>, Option<StreamSession<'a>>) {
     // Every model call (first round, tool-result round, steering re-prompt or
     // format retry) is thinking work until a tool call runs.
     superbot.set_busy_operation(Some(BusyOperation::Thinking));
-    match superbot.reasoner.reason(&ReasonRequest {
+    let mut stream = StreamSession::new(superbot, turn_id, message_id);
+    let request = ReasonRequest {
         system: system.to_string(),
         prompt,
         attachments: images.to_vec(),
-    }) {
-        Ok(text) => Some(pi::normalize_model_output(&text)),
+    };
+    let result = superbot
+        .reasoner
+        .reason_stream(&request, &mut |delta| stream.delta(delta));
+    match result {
+        Ok(text) => (Some(pi::normalize_model_output(&text)), Some(stream)),
         Err(error) => {
+            stream.clear();
             superbot.append_message(
                 "system",
                 format!("superbot: 模型推理失败：{error}"),
                 at,
             );
             stop_background_operators(superbot);
-            None
+            (None, None)
         }
     }
 }

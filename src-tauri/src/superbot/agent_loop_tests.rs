@@ -44,6 +44,8 @@ struct LoopBackend {
     notify_blocks: Mutex<VecDeque<(mpsc::Sender<()>, Receiver<()>)>>,
     busy_observer: Mutex<Option<Weak<Superbot>>>,
     busy_operations: Mutex<Vec<Option<String>>>,
+    streams: Mutex<Vec<Value>>,
+    stream_operations: Mutex<Vec<Option<String>>>,
 }
 
 impl LoopBackend {
@@ -62,6 +64,8 @@ impl LoopBackend {
             notify_blocks: Mutex::new(VecDeque::new()),
             busy_observer: Mutex::new(None),
             busy_operations: Mutex::new(Vec::new()),
+            streams: Mutex::new(Vec::new()),
+            stream_operations: Mutex::new(Vec::new()),
         });
         (Arc::clone(&inner) as Arc<dyn Backend>, inner)
     }
@@ -124,6 +128,29 @@ impl Backend for LoopBackend {
         }
     }
 
+    fn emit_stream(&self, payload: Value) {
+        self.streams.lock().unwrap().push(payload);
+        let observed = {
+            let observer = self.busy_observer.lock().unwrap();
+            observer
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .and_then(|superbot| {
+                    superbot
+                        .inner
+                        .try_lock()
+                        .ok()
+                        .map(|inner| inner.busy_operation.map(BusyOperation::as_str))
+                })
+        };
+        if let Some(operation) = observed {
+            self.stream_operations
+                .lock()
+                .unwrap()
+                .push(operation.map(str::to_string));
+        }
+    }
+
     fn bundled_pi(&self) -> Result<Arc<anvil_catalog::runtime::bundled::BundledPi>, String> {
         Err("tool loop tests use a scripted reasoner".to_string())
     }
@@ -169,10 +196,28 @@ impl LoopBackend {
 
     fn observe_busy_operation(&self, superbot: &Arc<Superbot>) {
         *self.busy_observer.lock().unwrap() = Some(Arc::downgrade(superbot));
+        // Seed the idle observation deterministically: later `emit_changed`
+        // observations use `try_lock` and may miss the pre-turn emit when the
+        // worker thread has already taken the coordinator lock.
+        let initial = superbot
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.busy_operation.map(BusyOperation::as_str))
+            .map(str::to_string);
+        self.busy_operations.lock().unwrap().push(initial);
     }
 
     fn busy_operations(&self) -> Vec<Option<String>> {
         self.busy_operations.lock().unwrap().clone()
+    }
+
+    fn streams(&self) -> Vec<Value> {
+        self.streams.lock().unwrap().clone()
+    }
+
+    fn stream_operations(&self) -> Vec<Option<String>> {
+        self.stream_operations.lock().unwrap().clone()
     }
 }
 
@@ -187,6 +232,12 @@ enum Script {
     Blocked {
         entered: mpsc::Sender<()>,
         release: Receiver<()>,
+        result: Result<String, String>,
+    },
+    Stream {
+        before: Vec<String>,
+        gate: Option<(mpsc::Sender<()>, Receiver<()>)>,
+        after: Vec<String>,
         result: Result<String, String>,
     },
 }
@@ -234,10 +285,48 @@ impl ScriptedReasoner {
             result: Ok(value.to_string()),
         });
     }
+
+    fn push_stream(&self, deltas: &[&str], text: impl Into<String>) {
+        self.push_stream_with(None, deltas, &[], Ok(text.into()));
+    }
+
+    fn push_stream_error(&self, deltas: &[&str], error: impl Into<String>) {
+        self.push_stream_with(None, deltas, &[], Err(error.into()));
+    }
+
+    fn push_stream_blocked(
+        &self,
+        before: &[&str],
+        entered: mpsc::Sender<()>,
+        release: Receiver<()>,
+        after: &[&str],
+        result: Result<String, String>,
+    ) {
+        self.push_stream_with(Some((entered, release)), before, after, result);
+    }
+
+    fn push_stream_with(
+        &self,
+        gate: Option<(mpsc::Sender<()>, Receiver<()>)>,
+        before: &[&str],
+        after: &[&str],
+        result: Result<String, String>,
+    ) {
+        self.scripts.lock().unwrap().push_back(Script::Stream {
+            before: before.iter().map(|delta| (*delta).to_string()).collect(),
+            gate,
+            after: after.iter().map(|delta| (*delta).to_string()).collect(),
+            result,
+        });
+    }
 }
 
-impl Reasoner for ScriptedReasoner {
-    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+impl ScriptedReasoner {
+    fn run_script(
+        &self,
+        request: &ReasonRequest,
+        mut emit: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, String> {
         self.requests.lock().unwrap().push(RequestLog {
             system: request.system.clone(),
             prompt: request.prompt.clone(),
@@ -253,8 +342,46 @@ impl Reasoner for ScriptedReasoner {
                 let _ = release.recv();
                 result
             }
+            Some(Script::Stream {
+                before,
+                gate,
+                after,
+                result,
+            }) => {
+                emit_script_deltas(&mut emit, &before);
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+                emit_script_deltas(&mut emit, &after);
+                result
+            }
             None => Err("test: no scripted reply".to_string()),
         }
+    }
+}
+
+fn emit_script_deltas(emit: &mut Option<&mut dyn FnMut(&str)>, deltas: &[String]) {
+    let Some(callback) = emit.as_mut() else {
+        return;
+    };
+    for delta in deltas {
+        let f: &mut dyn FnMut(&str) = &mut **callback;
+        f(delta);
+    }
+}
+
+impl Reasoner for ScriptedReasoner {
+    fn reason(&self, request: &ReasonRequest) -> Result<String, String> {
+        self.run_script(request, None)
+    }
+
+    fn reason_stream(
+        &self,
+        request: &ReasonRequest,
+        on_reply_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.run_script(request, Some(on_reply_delta))
     }
 }
 
@@ -6677,4 +6804,396 @@ fn busy_operation_clears_on_stop_disable_and_model_error() {
         "{snapshot}"
     );
     errored.cleanup();
+}
+
+#[test]
+fn stream_emits_safe_reply_deltas_and_clears_on_final_reply() {
+    let harness = make("stream-final-reply");
+    harness.backend.observe_busy_operation(&harness.superbot);
+    harness.reasoner.push_stream(
+        &["你好", "，世界"],
+        json!({ "reply": "你好，世界", "operations": [] }).to_string(),
+    );
+
+    harness.send("打个招呼");
+
+    let streams = harness.backend.streams();
+    assert_eq!(streams.len(), 3, "two deltas plus one done clear: {streams:?}");
+    let stream_id = streams[0]["streamId"].as_str().expect("streamId").to_string();
+    let turn_id = streams[0]["turnId"].as_str().expect("turnId").to_string();
+    let message_id = streams[0]["messageId"].as_str().expect("messageId").to_string();
+    assert!(!stream_id.is_empty());
+    assert!(turn_id.starts_with("turn-"), "{turn_id}");
+    assert_eq!(message_id, "msg-1");
+    assert_eq!(streams[0], json!({
+        "streamId": stream_id,
+        "turnId": turn_id,
+        "messageId": message_id,
+        "text": "你好",
+        "delta": "你好",
+        "done": false,
+    }));
+    assert_eq!(streams[1], json!({
+        "streamId": stream_id,
+        "turnId": turn_id,
+        "messageId": message_id,
+        "text": "你好，世界",
+        "delta": "，世界",
+        "done": false,
+    }));
+    assert_eq!(streams[2], json!({
+        "streamId": stream_id,
+        "turnId": turn_id,
+        "messageId": message_id,
+        "text": "",
+        "delta": "",
+        "done": true,
+    }));
+    assert_eq!(
+        harness.backend.stream_operations(),
+        vec![Some("thinking".to_string()); 3]
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["你好，世界"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(role_texts(&snapshot, "user"), vec!["打个招呼"]);
+    let state_text = std::fs::read_to_string(harness.data_dir.join("superbot").join("state.json"))
+        .expect("state text");
+    for forbidden in ["streamId", "turnId", "messageId\":\"msg", "streamingReply"] {
+        assert!(!state_text.contains(forbidden), "{forbidden} leaked into state: {state_text}");
+    }
+    for event in events(&harness.data_dir) {
+        let text = event.to_string();
+        assert!(!text.contains("streamId"), "stream leaked into event: {text}");
+        assert!(!text.contains("delta"), "stream leaked into event: {text}");
+    }
+    for audit in audits(&harness.data_dir) {
+        let text = audit.to_string();
+        assert!(!text.contains("streamId"), "stream leaked into audit: {text}");
+    }
+    for request in harness.requests() {
+        assert!(
+            !request.prompt.contains("streamId") && !request.prompt.contains("你好，世界"),
+            "stream text leaked into prompt: {}",
+            request.prompt
+        );
+    }
+    harness.cleanup();
+}
+
+#[test]
+fn stream_clears_before_tool_calls_and_resumes_on_final_model_call() {
+    let harness = make("stream-tool-calls");
+    let fake_browser = FakeBrowser::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fake_browser.block_next_call(entered_tx, release_rx);
+    harness
+        .superbot
+        .set_browser_tool_backend(fake_browser.clone() as Arc<dyn BrowserToolBackend>);
+    harness.backend.observe_busy_operation(&harness.superbot);
+    harness.reasoner.push_stream(
+        &["我先看看"],
+        json!({
+            "reply": "我先看看",
+            "tool_calls": [{
+                "name": "browser.open",
+                "arguments": { "url": "https://example.test" },
+                "callId": "open-1"
+            }]
+        })
+        .to_string(),
+    );
+    harness.reasoner.push_stream(
+        &["已打开"],
+        json!({ "reply": "已打开页面。", "operations": [] }).to_string(),
+    );
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "打开页面" }), START)
+        .expect("send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("browser tool entered");
+
+    let mid = harness.backend.streams();
+    assert_eq!(mid.len(), 2, "draft delta then clear before the tool: {mid:?}");
+    let first_stream = mid[0]["streamId"].as_str().expect("stream id").to_string();
+    assert_eq!(mid[0]["text"], json!("我先看看"));
+    assert_eq!(mid[0]["delta"], json!("我先看看"));
+    assert_eq!(mid[0]["done"], json!(false));
+    assert_eq!(mid[1]["streamId"], json!(first_stream));
+    assert_eq!(mid[1]["text"], json!(""));
+    assert_eq!(mid[1]["delta"], json!(""));
+    assert_eq!(mid[1]["done"], json!(true));
+    let blocked = harness.snapshot();
+    assert_eq!(blocked["busy"], json!(true));
+    assert_eq!(blocked["busyOperation"], json!("browser"), "{blocked}");
+    assert_eq!(fake_browser.calls().len(), 0, "call is blocked, not completed yet");
+
+    release_tx.send(()).expect("release browser tool");
+    wait_idle(&harness.superbot, START);
+
+    let streams = harness.backend.streams();
+    assert_eq!(streams.len(), 4, "second model call streams after the tool: {streams:?}");
+    let second_stream = streams[2]["streamId"].as_str().expect("stream id").to_string();
+    assert_ne!(first_stream, second_stream);
+    assert_eq!(streams[2]["text"], json!("已打开"));
+    assert_eq!(streams[2]["delta"], json!("已打开"));
+    assert_eq!(streams[2]["done"], json!(false));
+    assert_eq!(streams[3]["streamId"], json!(second_stream));
+    assert_eq!(streams[3]["done"], json!(true));
+    assert_eq!(
+        harness.backend.stream_operations(),
+        vec![Some("thinking".to_string()); 4],
+        "stream events always belong to model thinking, never tool work"
+    );
+    let operations = harness.backend.busy_operations();
+    assert!(operations.iter().any(|op| op.as_deref() == Some("browser")), "{operations:?}");
+    assert_eq!(fake_browser.calls().len(), 1);
+    assert_eq!(fake_browser.calls()[0].0, "browser.open");
+    let snapshot = harness.snapshot();
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["已打开页面。"]);
+    assert_eq!(role_texts(&snapshot, "user"), vec!["打开页面"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    harness.cleanup();
+}
+
+#[test]
+fn stream_clears_on_invalid_retry_and_model_error() {
+    // Invalid envelope: the draft clears before the single format retry.
+    let retried = make("stream-retry");
+    retried.reasoner.push_stream(&["半截"], "not json");
+    retried.reasoner.push_stream(
+        &["修好了"],
+        json!({ "reply": "修好了", "operations": [] }).to_string(),
+    );
+    retried.send("触发重试");
+    let streams = retried.backend.streams();
+    assert_eq!(streams.len(), 4, "{streams:?}");
+    let first_stream = streams[0]["streamId"].as_str().expect("stream id").to_string();
+    let second_stream = streams[2]["streamId"].as_str().expect("stream id").to_string();
+    assert_ne!(first_stream, second_stream);
+    assert_eq!(streams[0]["text"], json!("半截"));
+    assert_eq!(streams[0]["done"], json!(false));
+    assert_eq!(streams[1]["streamId"], json!(first_stream));
+    assert_eq!(streams[1]["done"], json!(true));
+    assert_eq!(streams[1]["text"], json!(""));
+    assert_eq!(streams[2]["text"], json!("修好了"));
+    assert_eq!(streams[2]["done"], json!(false));
+    assert_eq!(streams[3]["streamId"], json!(second_stream));
+    assert_eq!(streams[3]["done"], json!(true));
+    for event in &streams {
+        let text = event["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("not json") && !text.contains("reply"));
+    }
+    let snapshot = retried.snapshot();
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["修好了"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    let requests = retried.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].prompt.contains("格式提醒"), "{}", requests[1].prompt);
+    retried.cleanup();
+
+    // Model error: clear the draft before the system error, never leave a stream.
+    let errored = make("stream-model-error");
+    errored
+        .backend
+        .observe_busy_operation(&errored.superbot);
+    errored.reasoner.push_stream_error(&["错误前"], "boom");
+    errored.send("模型失败流测试");
+    let streams = errored.backend.streams();
+    assert_eq!(streams.len(), 2, "{streams:?}");
+    assert_eq!(streams[0]["text"], json!("错误前"));
+    assert_eq!(streams[0]["done"], json!(false));
+    assert_eq!(streams[1]["done"], json!(true));
+    assert_eq!(streams[1]["streamId"], streams[0]["streamId"]);
+    let snapshot = errored.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert!(role_texts(&snapshot, "assistant").is_empty(), "{snapshot}");
+    assert!(
+        role_texts(&snapshot, "system")
+            .iter()
+            .any(|line| line.contains("模型推理失败")),
+        "{snapshot}"
+    );
+    let state_text = std::fs::read_to_string(errored.data_dir.join("superbot").join("state.json"))
+        .expect("state text");
+    assert!(!state_text.contains("错误前"), "{state_text}");
+    errored.cleanup();
+}
+
+#[test]
+fn stream_steering_clears_old_draft_and_new_stream_uses_steering_message_id() {
+    let harness = make("stream-steering");
+    harness.backend.observe_busy_operation(&harness.superbot);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness.reasoner.push_stream_blocked(
+        &["旧回复开始"],
+        entered_tx,
+        release_rx,
+        &["旧回复继续"],
+        Ok(json!({ "reply": "旧回复开始旧回复继续", "operations": [] }).to_string()),
+    );
+    harness.reasoner.push_stream(
+        &["新回复完成"],
+        json!({ "reply": "新回复完成", "operations": [] }).to_string(),
+    );
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "原始问题" }), START)
+        .expect("send");
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("stream entered");
+    let first_stream = harness.backend.streams()[0]["streamId"]
+        .as_str()
+        .expect("stream id")
+        .to_string();
+    assert_eq!(harness.backend.streams()[0]["messageId"], json!("msg-1"));
+
+    let steering_snapshot = harness
+        .superbot
+        .command(json!({ "type": "send", "text": "补充要求" }), START + 1)
+        .expect("steering send");
+    let steering_id = steering_snapshot["messages"]
+        .as_array()
+        .expect("messages")
+        .last()
+        .and_then(|message| message["id"].as_str())
+        .expect("steering message id")
+        .to_string();
+    assert_eq!(steering_id, "msg-2");
+    release_tx.send(()).expect("release stale model call");
+    wait_idle(&harness.superbot, START + 2);
+
+    let streams = harness.backend.streams();
+    assert_eq!(streams.len(), 4, "old delta, clear, new delta, clear: {streams:?}");
+    assert_eq!(streams[0]["streamId"], json!(first_stream));
+    assert_eq!(streams[0]["text"], json!("旧回复开始"));
+    assert_eq!(streams[0]["messageId"], json!("msg-1"));
+    assert_eq!(streams[0]["done"], json!(false));
+    assert_eq!(streams[1]["streamId"], json!(first_stream));
+    assert_eq!(streams[1]["done"], json!(true));
+    assert_eq!(streams[1]["text"], json!(""));
+    let second_stream = streams[2]["streamId"].as_str().expect("new stream id").to_string();
+    assert_ne!(first_stream, second_stream);
+    assert_eq!(streams[2]["messageId"], json!(steering_id));
+    assert_eq!(streams[2]["text"], json!("新回复完成"));
+    assert_eq!(streams[2]["done"], json!(false));
+    assert_eq!(streams[3]["streamId"], json!(second_stream));
+    assert_eq!(streams[3]["done"], json!(true));
+    for event in &streams {
+        let text = event["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("旧回复继续"), "stale continuation leaked: {text}");
+    }
+    let snapshot = harness.snapshot();
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["新回复完成"]);
+    assert_eq!(role_texts(&snapshot, "user"), vec!["原始问题", "补充要求"]);
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].prompt.contains("补充要求"), "{}", requests[1].prompt);
+    harness.cleanup();
+}
+
+#[test]
+fn stream_clears_on_stop_and_disable_without_persisting_draft() {
+    // User stop while a stream is live and blocked in the model call.
+    let stopped = make("stream-stop");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    stopped.reasoner.push_stream_blocked(
+        &["进行中"],
+        entered_tx,
+        release_rx,
+        &["不应继续"],
+        Ok(json!({
+            "reply": "进行中",
+            "tool_calls": [{
+                "name": "workspace.write",
+                "arguments": { "path": "blocked.md", "content": "x" },
+                "callId": "write-1"
+            }]
+        })
+        .to_string()),
+    );
+    stopped
+        .superbot
+        .command(json!({ "type": "send", "text": "停止测试" }), START)
+        .expect("send");
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("stream entered");
+    assert_eq!(stopped.backend.streams()[0]["text"], json!("进行中"));
+    stopped
+        .superbot
+        .command(json!({ "type": "stop" }), START + 1)
+        .expect("stop");
+    release_tx.send(()).expect("release model call");
+    wait_idle(&stopped.superbot, START + 2);
+    let streams = stopped.backend.streams();
+    assert_eq!(streams.len(), 2, "{streams:?}");
+    assert_eq!(streams[0]["done"], json!(false));
+    assert_eq!(streams[1]["done"], json!(true));
+    assert_eq!(streams[1]["streamId"], streams[0]["streamId"]);
+    for event in &streams {
+        assert!(!event["text"].as_str().unwrap_or_default().contains("不应继续"));
+    }
+    let snapshot = stopped.snapshot();
+    assert_eq!(snapshot["busy"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert!(role_texts(&snapshot, "assistant").is_empty(), "{snapshot}");
+    assert!(
+        role_texts(&snapshot, "system")
+            .iter()
+            .any(|line| line.contains("用户已停止本轮工具循环")),
+        "{snapshot}"
+    );
+    assert!(
+        !workspace_root(&stopped.data_dir).join("blocked.md").exists(),
+        "stale tool call must not execute"
+    );
+    let state_text = std::fs::read_to_string(stopped.data_dir.join("superbot").join("state.json"))
+        .expect("state text");
+    assert!(!state_text.contains("进行中"), "draft persisted: {state_text}");
+    stopped.cleanup();
+
+    // Disable while the stream is live: the draft clears and the reply is ignored.
+    let disabled = make("stream-disable");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    disabled.reasoner.push_stream_blocked(
+        &["禁用中"],
+        entered_tx,
+        release_rx,
+        &["不应流出"],
+        Ok(json!({ "reply": "禁用中", "operations": [] }).to_string()),
+    );
+    disabled
+        .superbot
+        .command(json!({ "type": "send", "text": "禁用流测试" }), START)
+        .expect("send");
+    entered_rx.recv_timeout(Duration::from_secs(3)).expect("stream entered");
+    disabled
+        .superbot
+        .command(json!({ "type": "configure", "enabled": false }), START + 1)
+        .expect("disable");
+    release_tx.send(()).expect("release model call");
+    wait_idle(&disabled.superbot, START + 2);
+    let streams = disabled.backend.streams();
+    assert_eq!(streams.len(), 2, "{streams:?}");
+    assert_eq!(streams[1]["done"], json!(true));
+    for event in &streams {
+        assert!(!event["text"].as_str().unwrap_or_default().contains("不应流出"));
+    }
+    let snapshot = disabled.snapshot();
+    assert_eq!(snapshot["enabled"], json!(false));
+    assert!(snapshot.get("busyOperation").is_none(), "{snapshot}");
+    assert!(role_texts(&snapshot, "assistant").is_empty(), "{snapshot}");
+    let state_text = std::fs::read_to_string(disabled.data_dir.join("superbot").join("state.json"))
+        .expect("state text");
+    assert!(!state_text.contains("禁用中"), "draft persisted: {state_text}");
+    disabled.cleanup();
 }

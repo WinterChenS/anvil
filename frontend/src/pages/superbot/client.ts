@@ -7,8 +7,15 @@
 
 import { invokeHost, listenHost, isTauriHost } from '../../host/tauri'
 import { BUSY_OPERATIONS, type BusyOperation } from './busyOperation'
+import {
+  SUPERBOT_STREAM_EVENT,
+  parseSuperbotStreamEvent,
+  type SuperbotStreamEvent,
+} from './streaming'
 
 export const SUPERBOT_CHANGED_EVENT = 'anvil://superbot-changed'
+export { SUPERBOT_STREAM_EVENT, parseSuperbotStreamEvent }
+export type { SuperbotStreamEvent }
 
 export type SuperbotMessageRole = 'user' | 'assistant' | 'followup' | 'system'
 export type SuperbotTaskKind = 'browser' | 'action' | 'subagent'
@@ -931,6 +938,21 @@ export async function submitSuperbotCredential(
 
 export function subscribeSuperbotChanged(onChange: () => void): Promise<() => void> {
   return listenHost<unknown>(SUPERBOT_CHANGED_EVENT, () => onChange())
+}
+
+/**
+ * Subscribe to transient main-agent reply deltas. The host sends only safe
+ * user-visible reply text; malformed payloads are ignored. Outside Tauri this
+ * is a safe no-op that resolves an unsubscribe stub.
+ */
+export function subscribeSuperbotStream(
+  onEvent: (event: SuperbotStreamEvent) => void,
+): Promise<() => void> {
+  if (!isTauriHost()) return Promise.resolve(() => {})
+  return listenHost<unknown>(SUPERBOT_STREAM_EVENT, (raw) => {
+    const event = parseSuperbotStreamEvent(raw)
+    if (event) onEvent(event)
+  })
 }
 
 export function describeSuperbotError(error: unknown): string {

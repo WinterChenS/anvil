@@ -30,6 +30,11 @@ use super::{
 /// payload as a business result.
 pub const CHANGED_EVENT: &str = "anvil://superbot-changed";
 
+/// Transient main-agent stream event: one local Tauri event carrying safe
+/// user-visible reply deltas plus lifecycle clears. Never stored, logged or
+/// treated as a business result.
+pub const SUPERBOT_STREAM_EVENT: &str = "anvil://superbot-stream";
+
 /// Per-supervisor runtime memory of the last Super Bot-owned isolated browser
 /// tab id. It is deliberately not persisted: an app restart or a closed tab
 /// starts empty, and every reuse revalidates the exact tab/profile/view in the
@@ -212,6 +217,10 @@ impl Backend for HostBackend {
         let _ = self.app.emit(CHANGED_EVENT, json!({ "changed": true }));
     }
 
+    fn emit_stream(&self, payload: Value) {
+        let _ = self.app.emit(SUPERBOT_STREAM_EVENT, payload);
+    }
+
     fn bundled_pi(&self) -> Result<Arc<BundledPi>, String> {
         let Some(state) = self.app.try_state::<SessionState>() else {
             return Err("superbot: session service is not ready".to_string());
@@ -306,6 +315,35 @@ impl Reasoner for BundledPiReasoner {
             &request.attachments,
             Duration::from_millis(pi::PI_TIMEOUT_MS),
             &self.cancel,
+        )?;
+        let text = pi::extract_final_text(&stream);
+        if text.trim().is_empty() {
+            return Err("superbot: bundled Pi returned no structured output".to_string());
+        }
+        Ok(text)
+    }
+
+    fn reason_stream(
+        &self,
+        request: &ReasonRequest,
+        on_reply_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        let bundle = self.backend.bundled_pi()?;
+        let mut extractor = pi::ReplyStreamExtractor::new();
+        let mut forward = |raw: &str| {
+            let delta = extractor.push(raw);
+            if !delta.is_empty() {
+                on_reply_delta(&delta);
+            }
+        };
+        let stream = pi::run_streaming_with_attachments_with_cancel(
+            &bundle,
+            &request.system,
+            &request.prompt,
+            &request.attachments,
+            Duration::from_millis(pi::PI_TIMEOUT_MS),
+            &self.cancel,
+            &mut forward,
         )?;
         let text = pi::extract_final_text(&stream);
         if text.trim().is_empty() {
@@ -623,6 +661,7 @@ mod tests {
     #[test]
     fn event_and_offset_helpers_are_stable() {
         assert_eq!(CHANGED_EVENT, "anvil://superbot-changed");
+        assert_eq!(SUPERBOT_STREAM_EVENT, "anvil://superbot-stream");
         let offset = local_offset_minutes();
         assert!((-840..=840).contains(&offset));
     }

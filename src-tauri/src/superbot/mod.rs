@@ -224,6 +224,10 @@ pub(crate) trait Backend: Send + Sync {
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, String>;
     fn emit_changed(&self);
+    /// Emit one transient main-agent stream event (delta or lifecycle clear).
+    /// The default is a no-op so test doubles and hosts without an event
+    /// bridge keep compiling; production binds it to the Tauri stream event.
+    fn emit_stream(&self, _payload: Value) {}
     fn bundled_pi(&self) -> Result<Arc<BundledPi>, String>;
     fn any_chat_running(&self) -> bool;
     fn log(&self, line: &str);
@@ -248,6 +252,19 @@ pub(crate) struct ReasonRequest {
 /// Structured reasoning. Production runs the bundled Pi; tests script replies.
 pub(crate) trait Reasoner: Send + Sync {
     fn reason(&self, request: &ReasonRequest) -> Result<String, String>;
+
+    /// Streaming variant of [`Reasoner::reason`]. `on_reply_delta` receives
+    /// only incremental user-visible reply text (never raw model JSON, DSML,
+    /// tool calls or reasoning); the return value stays the full raw final
+    /// text for the existing normalize/parse pipeline. The default delegates
+    /// to `reason` without emitting deltas so scripted test doubles unchanged.
+    fn reason_stream(
+        &self,
+        request: &ReasonRequest,
+        _on_reply_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, String> {
+        self.reason(request)
+    }
 }
 
 /// One host observation result for a Super Bot generic subagent run.
@@ -711,6 +728,12 @@ impl Superbot {
 
     fn emit(&self) {
         self.backend.emit_changed();
+    }
+
+    /// Emit one transient main-agent stream event. Never persisted, logged or
+    /// included in events/audit/state; only the live UI consumes it.
+    pub(crate) fn emit_stream(&self, payload: Value) {
+        self.backend.emit_stream(payload);
     }
 
     /// Record the main agent turn's current operation family (session-only).
@@ -2788,7 +2811,7 @@ impl Superbot {
     fn run_turn(self: &Arc<Self>, input: &QueuedInput) {
         self.maybe_auto_compact(input.at);
         let (prompt, images) = self.build_prompt_and_images(input);
-        agent_loop::run_turn(self, prompt, images, input.at);
+        agent_loop::run_turn(self, prompt, images, input.at, input.message_id.clone());
     }
 
     fn build_prompt(&self, input: &QueuedInput) -> String {

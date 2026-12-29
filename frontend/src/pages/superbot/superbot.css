@@ -594,6 +594,42 @@ html[data-window-chrome="linux"] .sb-topbar {
   animation: sb-thinking-enter var(--motion-slow) var(--ease-emphasized) both;
 }
 
+/* Live streaming assistant draft: same bubble language as the final reply,
+   shown above the quiet busy pill until the canonical message lands. */
+.sb-message-streaming {
+  align-items: flex-start;
+}
+
+.sb-streaming-bubble {
+  min-width: 72px;
+}
+
+.sb-streaming-bubble .sb-message-text {
+  white-space: pre-wrap;
+}
+
+.sb-streaming-cursor {
+  display: inline-block;
+  width: 0.5ch;
+  height: 1em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.65;
+  animation: sb-streaming-cursor-pulse 1s var(--ease-standard) infinite;
+}
+
+@keyframes sb-streaming-cursor-pulse {
+  0%,
+  100% {
+    opacity: 0.15;
+  }
+  50% {
+    opacity: 0.75;
+  }
+}
+
 .sb-bubble-followup {
   border: 1px solid color-mix(in oklab, var(--warn) 28%, var(--border));
   border-radius: 18px;
@@ -2557,6 +2593,7 @@ body.is-resizing-rail * {
   .sb-message-thinking.is-leaving .sb-thinking-bubble,
   .sb-message-thinking.is-entering .sb-thinking-bubble,
   .sb-thinking-dot,
+  .sb-streaming-cursor,
   .sb-approval-check,
   .sb-pending-check {
     animation: none;
