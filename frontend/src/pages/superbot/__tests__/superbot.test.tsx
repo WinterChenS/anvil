@@ -1371,7 +1371,7 @@ describe('chat-first redesign', () => {
     expect(jump).toHaveTextContent('回到最新')
     const user = userEvent.setup()
     await user.click(jump)
-    expect(timeline.scrollTop).toBe(1200)
+    expect(timeline.scrollTop).toBe(800)
     expect(screen.queryByTestId('superbot-jump-latest')).toBeNull()
   })
 

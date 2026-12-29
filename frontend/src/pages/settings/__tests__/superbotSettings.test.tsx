@@ -375,7 +375,7 @@ describe('settings super bot controls', () => {
     await waitFor(() => expect(panel).toHaveAttribute('data-state', 'ready'))
     const toggle = screen.getByTestId('settings-superbot-task-debug')
     expect(toggle).toHaveAttribute('role', 'switch')
-    expect(toggle).toHaveAccessibleName('显示任务调试信息')
+    expect(toggle).toHaveAccessibleName('显示任务调试与处理过程')
     expect(toggle).toHaveAttribute('aria-checked', 'false')
     expect(toggle).toHaveAccessibleDescription(/默认关闭/)
     expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBeNull()

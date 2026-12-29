@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
+import { PREF_SUPERBOT_TASK_DEBUG, writeBoolPreference } from '../../../preferences/flags'
 import { emptySuperbotContext, type SuperbotCommand, type SuperbotSnapshot } from '../client'
 
 const NOW = 1_700_000_000_000
@@ -355,7 +356,149 @@ afterEach(() => {
 })
 
 describe('collaboration timeline cards', () => {
+  it('keeps collaboration/process cards out of the main timeline by default while the Activity panel keeps them', async () => {
+    const events = collaborationEvents()
+    events.push(
+      {
+        seq: 5,
+        kind: 'browser_blocked',
+        agent: 'browser-operator',
+        at: NOW + 3500,
+        taskId: 'task-1',
+        sessionId: 'default',
+        summary: 'login blocked',
+        payload: { payload: { reason: 'credentials_missing' } },
+        untrusted: false,
+        redacted: true,
+      },
+      {
+        seq: 6,
+        kind: 'task_status',
+        agent: 'anvi-supervisor',
+        at: NOW + 3600,
+        taskId: 'task-1',
+        sessionId: 'default',
+        summary: 'task running',
+        payload: { payload: { status: 'running' } },
+        untrusted: false,
+        redacted: true,
+      },
+      {
+        seq: 7,
+        kind: 'workspace_change',
+        agent: 'anvi-supervisor',
+        at: NOW + 3700,
+        taskId: null,
+        sessionId: null,
+        summary: 'workspace updated',
+        payload: { payload: { path: 'notes/plan.md' } },
+        untrusted: false,
+        redacted: true,
+      },
+      {
+        seq: 8,
+        kind: 'audit',
+        agent: 'browser-operator',
+        at: NOW + 3800,
+        taskId: 'task-1',
+        sessionId: 'default',
+        summary: 'browser.act',
+        payload: { payload: { tool: 'browser.act' } },
+        untrusted: false,
+        redacted: true,
+      },
+      {
+        seq: 9,
+        kind: 'tool_call',
+        agent: 'browser-operator',
+        at: NOW + 3900,
+        taskId: 'task-1',
+        sessionId: 'default',
+        summary: 'search tool',
+        payload: { payload: { tool: 'search' } },
+        untrusted: false,
+        redacted: true,
+      },
+      {
+        seq: 10,
+        kind: 'tool_result',
+        agent: 'browser-operator',
+        at: NOW + 4000,
+        taskId: 'task-1',
+        sessionId: 'default',
+        summary: 'search done',
+        payload: { payload: { ok: true } },
+        untrusted: false,
+        redacted: true,
+      },
+    )
+    installHost({
+      snapshot: baseSnapshot({
+        approvals: [
+          {
+            id: 'ap-live',
+            title: '确认动作',
+            preview: '确认执行',
+            expiresAt: NOW + 300_000,
+            anchorMessageId: 'msg-2',
+            createdAt: NOW + 2500,
+          },
+        ],
+      }),
+      anvi: anviSnapshot({ events, latestEventSeq: 10 }),
+    })
+    const { container } = renderAt()
+    await screen.findByTestId('superbot-message-msg-1')
+    expect(screen.getByTestId('superbot-message-msg-2')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-approval-ap-live')).toBeInTheDocument()
+    expect(window.localStorage.getItem(PREF_SUPERBOT_TASK_DEBUG)).toBeNull()
+
+    for (const seq of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+      expect(screen.queryByTestId(`superbot-collab-event-${seq}`)).toBeNull()
+    }
+    expect(container.querySelector('[data-role="collab"]')).toBeNull()
+
+    // Switching the preference on the Settings page reaches the mounted Anvi
+    // timeline through the preference event.
+    act(() => {
+      writeBoolPreference(PREF_SUPERBOT_TASK_DEBUG, true)
+    })
+    expect(await screen.findByTestId('superbot-collab-event-1')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-collab-event-5')).toBeInTheDocument()
+    expect(screen.getByTestId('superbot-collab-event-10')).toBeInTheDocument()
+
+    act(() => {
+      writeBoolPreference(PREF_SUPERBOT_TASK_DEBUG, false)
+    })
+    await waitFor(() => expect(screen.queryByTestId('superbot-collab-event-1')).toBeNull())
+    expect(screen.getByTestId('superbot-approval-ap-live')).toBeInTheDocument()
+
+    // The right-hand Activity panel still lists every persisted event.
+    await openTab('audit')
+    await screen.findByTestId('superbot-anvi-events')
+    for (const seq of [1, 5, 6, 7, 8, 9, 10]) {
+      expect(screen.getByTestId(`superbot-anvi-event-${seq}`)).toBeInTheDocument()
+    }
+  })
+
+  it('shows the empty welcome instead of a blank stream when only hidden process events exist', async () => {
+    installHost({
+      snapshot: baseSnapshot({ messages: [] }),
+      anvi: anviSnapshot({ events: collaborationEvents(), latestEventSeq: 4 }),
+    })
+    renderAt()
+    await screen.findByTestId('superbot-timeline-empty')
+    expect(screen.queryByTestId('superbot-collab-event-1')).toBeNull()
+
+    act(() => {
+      writeBoolPreference(PREF_SUPERBOT_TASK_DEBUG, true)
+    })
+    expect(await screen.findByTestId('superbot-collab-event-1')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-timeline-empty')).toBeNull()
+  })
+
   it('renders page report, auth negotiation, question and done cards chronologically with safe detail', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     const events = collaborationEvents()
     events[1].payload.payload = {
       ...events[1].payload.payload,
@@ -404,6 +547,7 @@ describe('collaboration timeline cards', () => {
   })
 
   it('ignores chat and unknown kinds and bounds the inline cards to the newest 50', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     const raw: Array<Record<string, any>> = Array.from({ length: 60 }, (_, index) => ({
       seq: index + 1,
       kind: 'browser_page_report',
@@ -445,6 +589,7 @@ describe('collaboration timeline cards', () => {
   })
 
   it('filters high-frequency browser_observation progress cards from the chat timeline but keeps them in audit', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     const events = collaborationEvents()
     events.push({
       seq: 5,
@@ -972,6 +1117,7 @@ describe('sidebar tabs, refresh lifecycle and privacy', () => {
   })
 
   it('keeps snapshot data out of localStorage and never renders injected HTML', async () => {
+    window.localStorage.setItem(PREF_SUPERBOT_TASK_DEBUG, '1')
     const sentinel = 'qa-arch06-display-only-sentinel-77'
     const events = collaborationEvents()
     events[0].payload.payload = {

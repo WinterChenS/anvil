@@ -278,7 +278,10 @@ html[data-window-chrome="linux"] .sb-topbar {
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: var(--space-10) 0 var(--space-8);
-  scroll-behavior: smooth;
+  /* Programmatic tail following must land right away; smooth scrolling here
+     produced intermediate scroll events that looked like the reader leaving
+     the bottom. Matches the ordinary Agent thread. */
+  scroll-behavior: auto;
   scrollbar-gutter: stable;
 }
 

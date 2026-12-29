@@ -536,11 +536,10 @@ describe('thinking placeholder', () => {
       '@keyframes sb-user-enter',
       '@keyframes sb-assistant-enter',
       '@keyframes sb-check-pop',
-      'scroll-behavior: smooth',
+      'scroll-behavior: auto',
     ]) {
       expect(css, token).toContain(token)
-    }
-    expect(css).not.toContain('sb-thinking-bounce')
+    }    expect(css).not.toContain('sb-thinking-bounce')
     expect(css).not.toMatch(/@keyframes\s+sb-thinking\s*\{/)
     expect(css).not.toContain('will-change')
 
@@ -584,6 +583,9 @@ describe('thinking placeholder', () => {
     expect(userBlock).toContain('animation: sb-user-enter')
     expect(assistantBlock).toContain('animation: sb-assistant-enter')
     expect(css).toContain('.sb-approval-choice.is-selected')
+    // The stream follows the tail immediately so an intermediate smooth-scroll
+    // event cannot be mistaken for the reader leaving the bottom.
+    expect(cssBlock(css, '.sb-stream {')).toContain('scroll-behavior: auto')
 
     const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
     expect(reduced).toContain('scroll-behavior: auto')

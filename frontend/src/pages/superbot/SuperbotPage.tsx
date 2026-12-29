@@ -98,6 +98,7 @@ import {
 import SuperbotSidebar, { type SidebarCommand, type SidebarTab } from './SuperbotSidebar'
 import { CollabEventCard } from './CollabEventCard'
 import { useAnviUi } from './useAnviUi'
+import { useStreamFollowScroll } from './useStreamFollowScroll'
 import {
   MessageMenu,
   readSuperbotReactions,
@@ -1107,7 +1108,6 @@ export default function SuperbotPage() {
   const [attachmentOpen, setAttachmentOpen] = useState(false)
   const [dropOverlay, setDropOverlay] = useState(false)
   const [now, setNow] = useState(() => Date.now())
-  const [showJump, setShowJump] = useState(false)
   const [localChoices, setLocalChoices] = useState<Record<string, LocalChoice>>({})
   const [localPendingChoices, setLocalPendingChoices] = useState<Record<string, LocalPendingChoice>>({})
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('schedules')
@@ -1160,7 +1160,25 @@ export default function SuperbotPage() {
   const anvi = useAnviUi()
   const anviRefresh = anvi.refresh
   const anviEvents = anvi.snapshot.events
-  const collabEvents = useMemo(() => selectTimelineCollabEvents(anviEvents), [anviEvents])
+  const allCollabEvents = useMemo(() => selectTimelineCollabEvents(anviEvents), [anviEvents])
+  // Collaboration/process cards are task-debug detail: the main conversation
+  // keeps them out unless the reader explicitly enabled the preference. The
+  // Activity panel still reads the full host event list from `anvi`.
+  const timelineCollabEvents = useMemo(
+    () => (taskDebug ? allCollabEvents : []),
+    [allCollabEvents, taskDebug],
+  )
+  // One unified chronological timeline built from host timestamps and anchors:
+  // cards stay at their original assistant reply even after later user or
+  // assistant messages arrive, tasks interleave inline and echoes sit at their
+  // real decision/message time.
+  const timeline = useMemo(
+    () =>
+      snapshot
+        ? buildSuperbotTimeline(snapshot, localChoices, localPendingChoices, timelineCollabEvents)
+        : [],
+    [snapshot, localChoices, localPendingChoices, timelineCollabEvents],
+  )
   const openBrowserPane = useCallback(() => setBrowserPaneOpen(true), [])
 
   const downloadsByMessage = useMemo(() => {
@@ -1278,7 +1296,7 @@ export default function SuperbotPage() {
   const composingRef = useRef(false)
   const sizerRef = useRef<HTMLDivElement>(null)
   const streamRef = useRef<HTMLDivElement>(null)
-  const stickToBottomRef = useRef(true)
+  const streamInnerRef = useRef<HTMLDivElement>(null)
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
 
   useAutoGrow(textareaRef, sizerRef, composer)
@@ -1902,48 +1920,6 @@ export default function SuperbotPage() {
     return () => window.clearInterval(timer)
   }, [approvalCount])
 
-  // The conversation follows new work while the reader stays near the tail;
-  // scrolling up into history leaves the position alone. A disabled page
-  // always starts at its welcome explanation, even when old records remain.
-  const streamContentKey = snapshot
-    ? `${snapshot.enabled ? 'on' : 'off'}:${snapshot.messages.length}:${snapshot.tasks.length}:${snapshot.approvals.length}:${snapshot.pending.length}:${snapshot.pendingHistory.length}`
-    : ''
-  const lastEnabledRef = useRef<boolean | null>(null)
-  useEffect(() => {
-    const stream = streamRef.current
-    if (!stream || !snapshot) return
-    if (!snapshot.enabled) {
-      stream.scrollTop = 0
-      lastEnabledRef.current = false
-      setShowJump(false)
-      return
-    }
-    if (lastEnabledRef.current !== true) {
-      stickToBottomRef.current = true
-      lastEnabledRef.current = true
-    }
-    if (stickToBottomRef.current) {
-      stream.scrollTop = stream.scrollHeight
-      setShowJump(false)
-    }
-  }, [streamContentKey])
-
-  const onStreamScroll = () => {
-    const stream = streamRef.current
-    if (!stream) return
-    const distance = stream.scrollHeight - stream.scrollTop - stream.clientHeight
-    stickToBottomRef.current = distance <= 80
-    setShowJump(distance > 160 && stream.scrollHeight > stream.clientHeight + 80)
-  }
-
-  const jumpToLatest = () => {
-    const stream = streamRef.current
-    if (!stream) return
-    stream.scrollTop = stream.scrollHeight
-    stickToBottomRef.current = true
-    setShowJump(false)
-  }
-
   // Only the disabled welcome CTA uses this page-level toggle; enabling and
   // disabling once running live in 设置 → Anvi.
   const toggleEnabled = () => {
@@ -2371,7 +2347,7 @@ export default function SuperbotPage() {
     snapshot.approvals.length === 0 &&
     snapshot.pending.length === 0 &&
     snapshot.pendingHistory.length === 0 &&
-    collabEvents.length === 0 &&
+    timelineCollabEvents.length === 0 &&
     Object.keys(localChoices).length === 0 &&
     Object.keys(localPendingChoices).length === 0
 
@@ -2398,17 +2374,33 @@ export default function SuperbotPage() {
       ? busyOperationEmoji(snapshot)
       : BUSY_OPERATION_EMOJI.thinking
 
-  // One unified chronological timeline built from host timestamps and anchors:
-  // cards stay at their original assistant reply even after later user or
-  // assistant messages arrive, tasks interleave inline and echoes sit at their
-  // real decision/message time.
-  const timeline = useMemo(
-    () =>
-      snapshot
-        ? buildSuperbotTimeline(snapshot, localChoices, localPendingChoices, collabEvents)
-        : [],
-    [snapshot, localChoices, localPendingChoices, collabEvents],
-  )
+  // The conversation follows new work while the reader stays near the tail;
+  // scrolling up into history leaves the position alone. The key refreshes the
+  // follow on content/layout changes whose height cannot be known in jsdom;
+  // the hook also observes real layout with ResizeObserver and rAF.
+  const streamContentKey = [
+    snapshot ? (snapshot.enabled ? 'on' : 'off') : 'loading',
+    snapshot?.busy ? 'busy' : 'idle',
+    showThinking ? 'thinking' : 'settled',
+    taskDebug ? 'debug' : 'plain',
+    layoutClass,
+    railWidth,
+  ].join(':')
+  const {
+    showJump,
+    onScroll: onStreamScroll,
+    onWheel: onStreamWheel,
+    onTouchStart: onStreamTouchStart,
+    onTouchMove: onStreamTouchMove,
+    onPointerDown: onStreamPointerDown,
+    jumpToLatest,
+  } = useStreamFollowScroll({
+    streamRef,
+    innerRef: streamInnerRef,
+    enabled,
+    contentKey: streamContentKey,
+    revision: timeline,
+  })
   const taskGroupCount = timeline.filter((entry) => entry.kind === 'tasks').length
   const syntheticApprovalCount = timeline.filter(
     (entry) => entry.kind === 'synthetic' && entry.approvals.length > 0,
@@ -2952,8 +2944,12 @@ export default function SuperbotPage() {
               data-testid="superbot-timeline"
               ref={streamRef}
               onScroll={onStreamScroll}
+              onWheel={onStreamWheel}
+              onTouchStart={onStreamTouchStart}
+              onTouchMove={onStreamTouchMove}
+              onPointerDown={onStreamPointerDown}
             >
-              <div className="sb-stream-inner">
+              <div className="sb-stream-inner" ref={streamInnerRef}>
                 {!snapshot.enabled ? (
                   <div className="sb-welcome" data-testid="superbot-welcome" data-mode="disabled">
                     <div className="sb-welcome-card sb-welcome-disabled" role="status" data-testid="superbot-disabled">
