@@ -123,7 +123,22 @@ import './superbot.css'
 /** Minimum interval between `{type:'activity'}` timestamps while proactive is on. */
 export const ACTIVITY_THROTTLE_MS = 30_000
 
+/**
+ * How long the previous processing pill spends leaving before the replacement
+ * keyed by the newest follow-up user message enters. Slightly longer than the
+ * exit CSS animation so the old pill is fully gone before the swap.
+ */
+export const THINKING_REPLACE_EXIT_MS = 160
+
 type ReadFailure = { kind: 'host' } | { kind: 'error'; message: string }
+
+type ThinkingPhase = 'entering' | 'leaving'
+
+interface ThinkingFrame {
+  /** Newest user message id the processing pill belongs to. */
+  key: string
+  phase: ThinkingPhase
+}
 
 const ROLE_KEYS: Record<SuperbotSnapshot['messages'][number]['role'], MessageKey> = {
   user: 'superbot.role.user',
@@ -1124,6 +1139,10 @@ export default function SuperbotPage() {
   const [messageMenu, setMessageMenu] = useState<MessageMenuTarget | null>(null)
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [thinkingFrame, setThinkingFrame] = useState<ThinkingFrame | null>(null)
+  const thinkingDisplayedRef = useRef<string | null>(null)
+  const thinkingPendingRef = useRef<string | null>(null)
+  const thinkingTimerRef = useRef<number | null>(null)
   const imageCacheRef = useRef(new Map<string, Promise<string>>())
   const [browserTabs, setBrowserTabs] = useState<BrowserTabInfo[]>([])
   const [browserActiveId, setBrowserActiveId] = useState<string | null>(null)
@@ -2373,6 +2392,69 @@ export default function SuperbotPage() {
     showThinking && snapshot !== null
       ? busyOperationEmoji(snapshot)
       : BUSY_OPERATION_EMOJI.thinking
+  const lastUserMessage =
+    snapshot !== null && lastUserIndex >= 0 ? (snapshot.messages[lastUserIndex] ?? null) : null
+  // A processing pill belongs to the newest user turn. Legacy hosts without a
+  // message id fall back to its stable index/timestamp so it still keys cleanly.
+  const thinkingTargetKey = lastUserMessage
+    ? lastUserMessage.id || `user-${lastUserIndex}-${lastUserMessage.at}`
+    : null
+
+  // Muse-style replacement: when a follow-up user message lands while the turn
+  // is still busy, the pill of the previous turn leaves first and a fresh pill
+  // keyed by the newest user message enters in its place. Repeated follow-ups
+  // retarget the single pending timer, so only the latest key ever enters and
+  // no stale timer survives. Settling, disabling, read failures and unmount
+  // drop the pending timer instead of animating a turn that no longer exists.
+  useLayoutEffect(() => {
+    if (!showThinking || !thinkingTargetKey) {
+      if (thinkingTimerRef.current !== null) {
+        window.clearTimeout(thinkingTimerRef.current)
+        thinkingTimerRef.current = null
+      }
+      thinkingDisplayedRef.current = null
+      thinkingPendingRef.current = null
+      setThinkingFrame((current) => (current === null ? current : null))
+      return
+    }
+    const displayed = thinkingDisplayedRef.current
+    if (displayed === null) {
+      thinkingDisplayedRef.current = thinkingTargetKey
+      thinkingPendingRef.current = null
+      setThinkingFrame((current) =>
+        current && current.key === thinkingTargetKey && current.phase === 'entering'
+          ? current
+          : { key: thinkingTargetKey, phase: 'entering' },
+      )
+      return
+    }
+    if (displayed === thinkingTargetKey) return
+    thinkingPendingRef.current = thinkingTargetKey
+    setThinkingFrame((current) =>
+      current && current.key === displayed && current.phase === 'leaving'
+        ? current
+        : { key: displayed, phase: 'leaving' },
+    )
+    if (thinkingTimerRef.current !== null) return
+    thinkingTimerRef.current = window.setTimeout(() => {
+      thinkingTimerRef.current = null
+      const next = thinkingPendingRef.current
+      if (!next) return
+      thinkingPendingRef.current = null
+      thinkingDisplayedRef.current = next
+      setThinkingFrame({ key: next, phase: 'entering' })
+    }, THINKING_REPLACE_EXIT_MS)
+  }, [showThinking, thinkingTargetKey])
+
+  useEffect(
+    () => () => {
+      if (thinkingTimerRef.current !== null) {
+        window.clearTimeout(thinkingTimerRef.current)
+        thinkingTimerRef.current = null
+      }
+    },
+    [],
+  )
 
   // The conversation follows new work while the reader stays near the tail;
   // scrolling up into history leaves the position alone. The key refreshes the
@@ -2382,6 +2464,7 @@ export default function SuperbotPage() {
     snapshot ? (snapshot.enabled ? 'on' : 'off') : 'loading',
     snapshot?.busy ? 'busy' : 'idle',
     showThinking ? 'thinking' : 'settled',
+    thinkingFrame ? `${thinkingFrame.key}:${thinkingFrame.phase}` : 'none',
     taskDebug ? 'debug' : 'plain',
     layoutClass,
     railWidth,
@@ -3001,11 +3084,14 @@ export default function SuperbotPage() {
                   </ol>
                 ) : null}
 
-                {showThinking ? (
+                {showThinking && thinkingFrame ? (
                   <div
-                    className="sb-message sb-message-assistant sb-message-thinking"
+                    key={thinkingFrame.key}
+                    className={`sb-message sb-message-assistant sb-message-thinking is-${thinkingFrame.phase}`}
                     data-role="assistant"
                     data-testid="superbot-thinking-placeholder"
+                    data-processing-key={thinkingFrame.key}
+                    data-phase={thinkingFrame.phase}
                   >
                     <div className="sb-bubble-wrap">
                       <span className="sb-sr-only sb-role">{t('superbot.role.assistant')}</span>

@@ -561,6 +561,39 @@ html[data-window-chrome="linux"] .sb-topbar {
   }
 }
 
+/* Follow-up while busy: the processing pill of the previous turn collapses
+   away, then the pill keyed by the newest user message enters. Transform and
+   opacity only, so the stream keeps its height and the composer never jumps. */
+@keyframes sb-thinking-leave {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.92);
+  }
+}
+
+@keyframes sb-thinking-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.sb-message-thinking.is-leaving .sb-thinking-bubble {
+  animation: sb-thinking-leave var(--motion-base) var(--ease-standard) both;
+}
+
+.sb-message-thinking.is-entering .sb-thinking-bubble {
+  animation: sb-thinking-enter var(--motion-slow) var(--ease-emphasized) both;
+}
+
 .sb-bubble-followup {
   border: 1px solid color-mix(in oklab, var(--warn) 28%, var(--border));
   border-radius: 18px;
@@ -2521,6 +2554,8 @@ body.is-resizing-rail * {
   .sb-attach-schedule-panel,
   .sb-message-user .sb-bubble-user,
   .sb-message-assistant .sb-bubble-assistant,
+  .sb-message-thinking.is-leaving .sb-thinking-bubble,
+  .sb-message-thinking.is-entering .sb-thinking-bubble,
   .sb-thinking-dot,
   .sb-approval-check,
   .sb-pending-check {

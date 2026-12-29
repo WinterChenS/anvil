@@ -1,11 +1,17 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppRoutes } from '../../../App'
 import type { TauriInternals } from '../../../host/tauri'
-import { emptySuperbotContext, type SuperbotSnapshot, type SuperbotTask } from '../client'
+import {
+  emptySuperbotContext,
+  type SuperbotCommand,
+  type SuperbotSnapshot,
+  type SuperbotTask,
+} from '../client'
+import { THINKING_REPLACE_EXIT_MS } from '../SuperbotPage'
 import {
   BUSY_OPERATION_EMOJI,
   busyOperation,
@@ -55,7 +61,10 @@ function liveTask(overrides: Partial<SuperbotTask> = {}): SuperbotTask {
   }
 }
 
-function installHost(initial: SuperbotSnapshot) {
+function installHost(
+  initial: SuperbotSnapshot,
+  onCommand?: (request: SuperbotCommand, current: SuperbotSnapshot) => SuperbotSnapshot,
+) {
   let current = clone(initial)
   let failSnapshot: string | null = null
   const callbacks = new Map<number, (event: unknown) => void>()
@@ -75,7 +84,11 @@ function installHost(initial: SuperbotSnapshot) {
       if (failSnapshot) throw new Error(failSnapshot)
       return clone(current)
     }
-    if (command === 'superbot_command') return clone(current)
+    if (command === 'superbot_command') {
+      const request = args?.request as SuperbotCommand
+      if (onCommand) current = clone(onCommand(request, clone(current)))
+      return clone(current)
+    }
     if (command === 'schedule_overview') {
       return {
         schedules: [],
@@ -144,6 +157,39 @@ function thinkingDotSpans(placeholder: Element): Element[] {
   return Array.from(placeholder.querySelectorAll('.sb-thinking-dots .sb-thinking-dot'))
 }
 
+async function flushAsync(times = 8) {
+  await act(async () => {
+    for (let index = 0; index < times; index += 1) await Promise.resolve()
+  })
+}
+
+/** Host whose `send` command starts/continues a busy turn with the new user message. */
+function installFollowUpHost(initial: SuperbotSnapshot) {
+  let userCount = initial.messages.filter((message) => message.role === 'user').length
+  return installHost(initial, (request, current) => {
+    if (request.type !== 'send') return current
+    userCount += 1
+    return {
+      ...current,
+      busy: true,
+      messages: [
+        ...current.messages,
+        {
+          id: `msg-user-${userCount}`,
+          role: 'user',
+          text: request.text,
+          at: 2000 + userCount,
+        },
+      ],
+    }
+  })
+}
+
+function typeAndSend(text: string) {
+  fireEvent.change(screen.getByTestId('superbot-composer'), { target: { value: text } })
+  fireEvent.click(screen.getByTestId('superbot-send'))
+}
+
 function cssBlock(css: string, selector: string): string {
   const start = css.indexOf(selector)
   if (start < 0) throw new Error(`missing CSS selector: ${selector}`)
@@ -168,6 +214,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
@@ -610,5 +657,265 @@ describe('thinking placeholder', () => {
       }
     }
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab|lab|lch)\(/)
+  })
+})
+
+describe('processing pill replacement on a busy follow-up', () => {
+  it('lets the previous pill leave, enters a new pill keyed by the follow-up, then settles on the reply', async () => {
+    const host = installFollowUpHost(snapshot({ busy: true, messages: [USER_MESSAGE] }))
+    renderAt()
+    const initial = await screen.findByTestId('superbot-thinking-placeholder')
+    expect(initial).toHaveAttribute('data-processing-key', 'u1')
+    expect(initial).toHaveAttribute('data-phase', 'entering')
+    expect(initial).toHaveClass('is-entering')
+    expect(initial).not.toHaveClass('is-leaving')
+    expect(thinkingEmoji(initial)).toBe('🤔')
+    expect(thinkingDotSpans(initial)).toHaveLength(3)
+
+    // Follow-up while the turn is busy: the old pill leaves and a new message lands.
+    typeAndSend('算了，关掉这个页面吧')
+    await flushAsync()
+    expect(screen.getByTestId('superbot-message-msg-user-2')).toHaveTextContent('算了，关掉这个页面吧')
+    expect(screen.getByTestId('superbot-composer')).toHaveValue('')
+    const leaving = screen.getByTestId('superbot-thinking-placeholder')
+    expect(leaving).toHaveAttribute('data-processing-key', 'u1')
+    expect(leaving).toHaveAttribute('data-phase', 'leaving')
+    expect(leaving).toHaveClass('is-leaving')
+    expect(leaving).not.toHaveClass('is-entering')
+    expect(leaving.querySelector('.sb-thinking-bubble')).toHaveAttribute('role', 'status')
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+
+    // After the exit window the latest key enters as a fresh node.
+    await waitFor(() =>
+      expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+        'data-processing-key',
+        'msg-user-2',
+      ),
+    )
+    const entered = screen.getByTestId('superbot-thinking-placeholder')
+    expect(entered).not.toBe(leaving)
+    expect(entered).toHaveAttribute('data-phase', 'entering')
+    expect(entered).toHaveClass('is-entering')
+    expect(entered).not.toHaveClass('is-leaving')
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+    expect(thinkingDotSpans(entered)).toHaveLength(3)
+    expect(visibleText(entered)).toBe('🤔')
+    expect(entered.textContent).not.toContain('算了，关掉这个页面吧')
+
+    // The new assistant reply settles the replacement; nothing lingers.
+    host.setSnapshot(
+      snapshot({
+        busy: false,
+        messages: [
+          USER_MESSAGE,
+          { id: 'msg-user-2', role: 'user', text: '算了，关掉这个页面吧', at: 2001 },
+          { id: 'a2', role: 'assistant', text: '好的，已停止。', at: 3000 },
+        ],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await waitFor(() =>
+      expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull(),
+    )
+    expect(screen.queryByTestId('superbot-jump-latest')).toBeNull()
+  })
+
+  it('settles on the latest follow-up key when another message is sent during the exit animation', async () => {
+    installFollowUpHost(snapshot({ busy: true, messages: [USER_MESSAGE] }))
+    renderAt()
+    await screen.findByTestId('superbot-thinking-placeholder')
+
+    vi.useFakeTimers()
+    typeAndSend('第二条')
+    await flushAsync()
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-phase',
+      'leaving',
+    )
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-processing-key',
+      'u1',
+    )
+
+    // Part-way through the exit, a third message arrives.
+    await act(async () => {
+      vi.advanceTimersByTime(60)
+    })
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-phase',
+      'leaving',
+    )
+    typeAndSend('第三条')
+    await flushAsync()
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-processing-key',
+      'u1',
+    )
+
+    // The single exit timer still lands on the newest key, never the superseded one.
+    await act(async () => {
+      vi.advanceTimersByTime(THINKING_REPLACE_EXIT_MS - 60)
+    })
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+    const latest = screen.getByTestId('superbot-thinking-placeholder')
+    expect(latest).toHaveAttribute('data-processing-key', 'msg-user-3')
+    expect(latest).toHaveAttribute('data-phase', 'entering')
+    expect(latest).toHaveClass('is-entering')
+    expect(screen.queryByTestId('superbot-message-msg-user-3')).toHaveTextContent('第三条')
+    expect(screen.queryByTestId('superbot-message-msg-user-2')).toHaveTextContent('第二条')
+
+    // No stale timer resurrects the superseded key afterwards.
+    await act(async () => {
+      vi.advanceTimersByTime(1_000)
+    })
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-processing-key',
+      'msg-user-3',
+    )
+  })
+
+  it('drops the pending replacement when the turn settles and enters the next turn cleanly', async () => {
+    const host = installFollowUpHost(snapshot({ busy: true, messages: [USER_MESSAGE] }))
+    renderAt()
+    await screen.findByTestId('superbot-thinking-placeholder')
+
+    vi.useFakeTimers()
+    typeAndSend('第二条')
+    await flushAsync()
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-phase',
+      'leaving',
+    )
+
+    // The host settles before the exit timer fires: no pill at all.
+    host.setSnapshot(
+      snapshot({
+        busy: false,
+        messages: [
+          USER_MESSAGE,
+          { id: 'msg-user-2', role: 'user', text: '第二条', at: 2001 },
+          { id: 'a2', role: 'assistant', text: '已处理完。', at: 3000 },
+        ],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull()
+
+    // A new busy turn afterwards enters directly for its own user message.
+    host.setSnapshot(
+      snapshot({
+        busy: true,
+        messages: [
+          USER_MESSAGE,
+          { id: 'msg-user-2', role: 'user', text: '第二条', at: 2001 },
+          { id: 'a2', role: 'assistant', text: '已处理完。', at: 3000 },
+          { id: 'u3', role: 'user', text: '新任务', at: 4000 },
+        ],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await flushAsync()
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-processing-key',
+      'u3',
+    )
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-phase',
+      'entering',
+    )
+
+    // The discarded exit timer for `msg-user-2` cannot take over the new turn.
+    await act(async () => {
+      vi.advanceTimersByTime(1_000)
+    })
+    expect(screen.getAllByTestId('superbot-thinking-placeholder')).toHaveLength(1)
+    expect(screen.getByTestId('superbot-thinking-placeholder')).toHaveAttribute(
+      'data-processing-key',
+      'u3',
+    )
+  })
+
+  it('enters directly on a non-busy send with no exit phase for a previous pill', async () => {
+    const host = installFollowUpHost(
+      snapshot({
+        busy: false,
+        messages: [
+          USER_MESSAGE,
+          { id: 'a1', role: 'assistant', text: '第一轮已完成。', at: 2000 },
+        ],
+      }),
+    )
+    renderAt()
+    await screen.findByTestId('superbot-message-a1')
+    expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull()
+
+    typeAndSend('继续昨天的任务')
+    await flushAsync()
+    const entered = screen.getByTestId('superbot-thinking-placeholder')
+    expect(entered).toHaveAttribute('data-processing-key', 'msg-user-2')
+    expect(entered).toHaveAttribute('data-phase', 'entering')
+    expect(entered).toHaveClass('is-entering')
+    expect(entered).not.toHaveClass('is-leaving')
+
+    host.setSnapshot(
+      snapshot({
+        busy: false,
+        messages: [
+          USER_MESSAGE,
+          { id: 'a1', role: 'assistant', text: '第一轮已完成。', at: 2000 },
+          { id: 'msg-user-2', role: 'user', text: '继续昨天的任务', at: 3000 },
+          { id: 'a2', role: 'assistant', text: '继续完成。', at: 4000 },
+        ],
+      }),
+    )
+    await act(async () => {
+      host.triggerChanged()
+    })
+    await waitFor(() =>
+      expect(screen.queryByTestId('superbot-thinking-placeholder')).toBeNull(),
+    )
+    expect(screen.getByTestId('superbot-message-a2')).toHaveTextContent('继续完成。')
+  })
+
+  it('defines leave/enter keyframes and disables them under reduced motion', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/pages/superbot/superbot.css'), 'utf8')
+    expect(THINKING_REPLACE_EXIT_MS).toBeGreaterThanOrEqual(120)
+    expect(THINKING_REPLACE_EXIT_MS).toBeLessThanOrEqual(220)
+
+    const leaveBlock = cssBlock(css, '.sb-message-thinking.is-leaving .sb-thinking-bubble {')
+    expect(leaveBlock).toContain('animation: sb-thinking-leave')
+    expect(leaveBlock).toContain('var(--motion-base)')
+    const enterBlock = cssBlock(css, '.sb-message-thinking.is-entering .sb-thinking-bubble {')
+    expect(enterBlock).toContain('animation: sb-thinking-enter')
+    expect(enterBlock).toContain('var(--motion-slow)')
+
+    // Both replacement keyframes only animate transform/opacity.
+    for (const keyframe of ['sb-thinking-leave', 'sb-thinking-enter']) {
+      const block = cssBlock(css, `@keyframes ${keyframe} {`)
+      const properties = [...block.matchAll(/([a-z-]+)\s*:/g)].map((match) => match[1])
+      expect(properties.length, keyframe).toBeGreaterThan(0)
+      for (const property of properties) {
+        expect(['opacity', 'transform'], `${keyframe}:${property}`).toContain(property)
+      }
+    }
+
+    // The static pill stays static: phases live on the keyed message row.
+    const bubbleBlock = cssBlock(css, '.sb-thinking-bubble {')
+    expect(bubbleBlock).not.toMatch(/animation|transform|translate|scale|rotate|will-change/)
+
+    const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'))
+    expect(reduced).toContain('.sb-message-thinking.is-leaving .sb-thinking-bubble')
+    expect(reduced).toContain('.sb-message-thinking.is-entering .sb-thinking-bubble')
+    expect(reduced).toContain('animation: none')
   })
 })
