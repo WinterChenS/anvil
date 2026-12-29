@@ -2,7 +2,7 @@
 
 日期：2026-12-29
 工作树：`/Volumes/work/anvil-wt/anvi-streaming`，分支 `feature/anvi-streaming`，base `6e6d4c1`（包含 `BROWSER-DIRECT-01`、`TURN-STEER-01`、`LOADING-REPLACE-01`、`MODEL-DSML-01`、`BUSY-EMOJI-DYNAMIC-01`）。
-提交：`[STREAMING-01] Stream Anvi replies from Pi text deltas with live busy status`（commit hash 见最终回复）。
+提交：`[STREAMING-01] Stream Anvi replies from Pi text deltas with live busy status`（`a540fa8`）；集成与真实桌面验收见 `docs/evidence/superbot-ui/final-streaming-busy-steer-acceptance.md`。
 
 ## 现状 vs 流式
 
