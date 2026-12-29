@@ -197,14 +197,16 @@ fn outcome_json(result: Result<CallReply, BrowserError>) -> String {
 
 /// Methods a dedicated bound browser target may invoke through the bridge.
 /// Tab management, host policy/audit/handoff, screenshots, paste/upload/
-/// download, storage/cookies, dialogs and history actions are rejected so the
-/// bound path can never fall back to active_tab. The superbot planner's own
-/// allow-list is narrower still.
+/// download, storage/cookies and dialogs are rejected so the bound path can
+/// never fall back to active_tab. History actions (`back`/`forward`/`reload`)
+/// run through the bound page runtime's `act` verb only, never the ordinary
+/// active-tab script path. The superbot planner's own allow-list is narrower.
 const BOUND_METHODS: &[&str] = &[
     "snapshot",
     "text",
     "title",
     "url",
+    "html",
     "metrics",
     "waitFor",
     "waitForFunction",
@@ -216,6 +218,10 @@ const BOUND_METHODS: &[&str] = &[
     "press",
     "scroll",
     "hover",
+    "dblclick",
+    "back",
+    "forward",
+    "reload",
 ];
 
 /// A runtime's tool call (ordinary path: existing semantics, active-tab target).
@@ -643,6 +649,11 @@ fn execute_dispatch(
             "waitFor" => browser.wait_for_on_target(target, params),
             "waitForFunction" => browser.wait_for_function_on_target(target, params),
             "evaluate" => browser.evaluate_on_target(target, params),
+            "back" | "forward" | "reload" => browser.call_on_target(
+                target,
+                "act",
+                &json!({ "verb": method }),
+            ),
             _ => {
                 let input_mode = crate::browser::requested_input_mode(params)?;
                 if input_mode == crate::browser::InputMode::Trusted {

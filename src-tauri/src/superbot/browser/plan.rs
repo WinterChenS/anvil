@@ -17,7 +17,7 @@ use super::Limits;
 pub(super) const MAX_RAW_OUTPUT: usize = 16 * 1024;
 
 /// 只读观察方法。
-pub(super) const READ_METHODS: &[&str] = &[
+pub(crate) const READ_METHODS: &[&str] = &[
     "snapshot",
     "text",
     "title",
@@ -29,7 +29,7 @@ pub(super) const READ_METHODS: &[&str] = &[
 /// 允许宿主执行的会改变页面状态的方法。其余方法（evaluate、cookies、
 /// storage、上传下载、弹窗、切换标签、关闭标签、handOff 等）一律拒绝，
 /// 需要时由子代理输出 `handoff` 字段交还用户。
-pub(super) const ACT_METHODS: &[&str] = &[
+pub(crate) const ACT_METHODS: &[&str] = &[
     "navigate",
     "click",
     "fill",
@@ -348,7 +348,10 @@ pub(crate) fn validate_params(method: &str, params: &Value) -> Result<(), String
         "click" | "hover" | "fill" => {
             let targeted = non_empty_str(params, "ref").is_some()
                 || non_empty_str(params, "selector").is_some()
-                || non_empty_str(params, "text").is_some();
+                || non_empty_str(params, "text").is_some()
+                || (method == "click"
+                    && params.get("x").is_some_and(Value::is_number)
+                    && params.get("y").is_some_and(Value::is_number));
             if !targeted {
                 return Err(format!("{method} 需要 ref、selector 或 text 精确指定目标"));
             }
@@ -356,6 +359,15 @@ pub(crate) fn validate_params(method: &str, params: &Value) -> Result<(), String
                 return Err("fill 需要字符串 value".to_string());
             }
         }
+        "dblclick" => {
+            let targeted = non_empty_str(params, "ref").is_some()
+                || non_empty_str(params, "selector").is_some()
+                || non_empty_str(params, "text").is_some();
+            if !targeted {
+                return Err("dblclick 需要 ref、selector 或 text 精确指定目标".to_string());
+            }
+        }
+        "back" | "forward" | "reload" => {}
         "press" => {
             let key = non_empty_str(params, "key").ok_or_else(|| "press 缺少 key".to_string())?;
             if key.chars().count() > 32 {
@@ -634,6 +646,6 @@ pub(super) fn classify_failure(reply: &Value) -> FailureAction {
 }
 
 /// 校验一个步骤参数对象是否仍只包含允许字段；供测试与宿主复用。
-pub(super) fn params_are_unprivileged(params: &Value) -> bool {
+pub(crate) fn params_are_unprivileged(params: &Value) -> bool {
     forbidden_key_present(params).is_none()
 }

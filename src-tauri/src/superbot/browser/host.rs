@@ -277,7 +277,10 @@ pub(crate) fn preflight_step(owned_tab_id: &str, step: &Step) -> Result<(), Stri
 /// host-injected `__guard` (page document + snapshot identity + dedicated fast
 /// path). Reads and waitFor don't carry it so a wait may cross a navigation.
 pub(super) fn method_uses_page_guard(method: &str) -> bool {
-    matches!(method, "click" | "fill" | "press" | "hover" | "scroll" | "navigate")
+    matches!(
+        method,
+        "click" | "fill" | "press" | "hover" | "dblclick" | "scroll" | "navigate"
+    )
 }
 
 /// Build the exact bridge params for one dedicated step: the owned tabId is

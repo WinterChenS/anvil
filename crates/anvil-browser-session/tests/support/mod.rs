@@ -195,6 +195,7 @@ impl FakeTab {
             title: self.title.clone(),
             text_summary: self.text_summary.clone(),
             refs_summary: self.refs_summary.clone(),
+            refs: Vec::new(),
             auth_state: self.auth_state,
             document_id: Some(format!("doc-{}", self.tab_id)),
             snapshot_id: Some(format!("snap-{}", self.tab_id)),

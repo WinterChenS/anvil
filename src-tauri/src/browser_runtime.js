@@ -2427,6 +2427,11 @@
       return { items: document.querySelectorAll('#__anvil_context [role="menuitem"]').length };
     }
     if (method === 'text') {
+      if (params.selector) {
+        var textTarget = resolveTarget({ selector: params.selector }, true);
+        if (!textTarget) fail('target_not_found', 'text selector did not match any element');
+        return collectVisibleText(textTarget.el, 30000);
+      }
       return collectVisibleText(document.body, 30000);
     }
     if (method === 'title') return document.title;
@@ -2738,6 +2743,22 @@
       var dblPos = pointOrTarget(params);
       var dblEntry = dblPos.entry;
       if (!dblEntry) fail('target_not_found', 'dblclick requires a target');
+      var dblGuard = guardFrom(params);
+      if (dblGuard) {
+        checkGuardedTarget(dblEntry, dblGuard);
+        showAction(dblPos.topX, dblPos.topY, '双击「' + shortOf(dblEntry.el) + '」', { ripple: true });
+        return waitGuardedReady(dblEntry, dblGuard).then(function () {
+          revalidateGuardedTarget(dblEntry, dblGuard);
+          return dispatchClickSequence(dblEntry, dblPos.x, dblPos.y, { detail: 1 }).then(function () {
+            return sleep(45);
+          }).then(function () {
+            return dispatchClickSequence(dblEntry, dblPos.x, dblPos.y, { detail: 2, noClick: true });
+          }).then(function () {
+            fireMouse(dblEntry.el, 'dblclick', { x: dblPos.x, y: dblPos.y, detail: 2 });
+            return { x: dblPos.topX, y: dblPos.topY, target: describe(dblEntry.el) };
+          });
+        });
+      }
       showAction(dblPos.topX, dblPos.topY, '双击「' + shortOf(dblEntry.el) + '」', { ripple: true });
       return sleep(60).then(function () {
         return dispatchClickSequence(dblEntry, dblPos.x, dblPos.y, { detail: 1 }).then(function () {

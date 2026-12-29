@@ -591,7 +591,20 @@ fn dispatch_policy_source_stays_narrow_and_native_state_keeps_extension_controls
     // Bot dispatcher allowlist stays scout/reviewer.
     let config_text = std::fs::read_to_string(PathBuf::from(&roots.native_root).join("config.json"))
         .expect("config.json");
-    let config: Value = serde_json::from_str(&config_text).expect("config json");
+    let mut config: Value = serde_json::from_str(&config_text).expect("config json");
+    // Path fields legitimately reflect the worktree location; mask them so the
+    // surface assertion only inspects policy/config names and values.
+    for pointer in [
+        "/defaultSessionDir",
+        "/singleRunOutputBaseDir",
+        "/scheduledRuns/storeRoot",
+        "/missions/directory",
+    ] {
+        if let Some(slot) = config.pointer_mut(pointer) {
+            *slot = Value::String("<path>".into());
+        }
+    }
+    let config_text = serde_json::to_string(&config).expect("config surface");
     assert_eq!(config["autoResume"], json!(false));
     assert_eq!(config["defaultSubagentContext"], json!("fresh"));
     assert_eq!(config["asyncByDefault"], json!(false));

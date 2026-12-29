@@ -29,6 +29,18 @@ pub(crate) trait BrowserToolBackend: Send + Sync {
     fn observe(&self, args: &Value) -> Result<Value, String>;
     /// `browser.act`: one guarded action on the owned page (sensitive write).
     fn act(&self, args: &Value) -> Result<Value, String>;
+    /// `browser.text`: bounded visible page text for the owned page.
+    fn text(&self, _args: &Value) -> Result<Value, String> {
+        Err(unavailable_error("browser.text"))
+    }
+    /// `browser.html`: bounded page HTML for the owned page.
+    fn html(&self, _args: &Value) -> Result<Value, String> {
+        Err(unavailable_error("browser.html"))
+    }
+    /// `browser.close`: explicitly close the owned tab/session binding.
+    fn close(&self, _args: &Value) -> Result<Value, String> {
+        Err(unavailable_error("browser.close"))
+    }
     /// `browser.operator.start`: start/continue one operator activation.
     fn operator_start(&self, args: &Value) -> Result<Value, String>;
     /// `browser.operator.send`: send continue/steer/answer/stop to the operator.
@@ -61,6 +73,18 @@ impl BrowserToolBackend for UnavailableBrowserToolBackend {
 
     fn act(&self, _args: &Value) -> Result<Value, String> {
         Err(unavailable_error("browser.act"))
+    }
+
+    fn text(&self, _args: &Value) -> Result<Value, String> {
+        Err(unavailable_error("browser.text"))
+    }
+
+    fn html(&self, _args: &Value) -> Result<Value, String> {
+        Err(unavailable_error("browser.html"))
+    }
+
+    fn close(&self, _args: &Value) -> Result<Value, String> {
+        Err(unavailable_error("browser.close"))
     }
 
     fn operator_start(&self, _args: &Value) -> Result<Value, String> {

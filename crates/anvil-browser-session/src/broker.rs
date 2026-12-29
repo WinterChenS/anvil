@@ -50,6 +50,64 @@ impl BrowserTabBinding {
     }
 }
 
+/// One structured, value-free interactive reference in a bounded
+/// [`BrowserObservation`]. Never carries input values, selected option text or
+/// raw DOM.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserObservationRef {
+    /// Snapshot ref id (`@1`, `@2`, ...).
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    /// Element tag name (bounded).
+    pub tag: String,
+    /// Accessible role (bounded).
+    pub role: String,
+    /// Accessible name (bounded, sanitized).
+    pub name: String,
+    /// Input kind / type attribute (bounded).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Snapshot visibility flag.
+    #[serde(default)]
+    pub visible: bool,
+    /// Disabled state from the snapshot row.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Checked state for checkable controls only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    /// Selected state for option/select controls only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+}
+
+impl fmt::Debug for BrowserObservationRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserObservationRef")
+            .field("ref", &self.ref_id)
+            .field("tag", &self.tag)
+            .field("role", &self.role)
+            .field("name", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("visible", &self.visible)
+            .field("disabled", &self.disabled)
+            .field("checked", &self.checked)
+            .field("selected", &self.selected)
+            .finish()
+    }
+}
+
+impl BrowserObservationRef {
+    fn sanitize(&mut self) {
+        self.ref_id = redact_and_bound(self.ref_id.trim(), 24);
+        self.tag = redact_and_bound(self.tag.trim(), 20);
+        self.role = redact_and_bound(self.role.trim(), 30);
+        self.name = redact_and_bound(self.name.trim(), 80);
+        self.kind = redact_and_bound(self.kind.trim(), 24);
+    }
+}
+
 /// Bounded page observation shared between operator and supervisor.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +121,9 @@ pub struct BrowserObservation {
     /// Optional refs metadata summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refs_summary: Option<String>,
+    /// Structured value-free refs for direct page actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<BrowserObservationRef>,
     /// Detected authentication state.
     pub auth_state: PageAuthState,
     /// AX document guard id.
@@ -97,6 +158,52 @@ impl fmt::Debug for BrowserObservation {
 }
 
 impl BrowserObservation {
+    /// Whether the named observed ref is a credential-shaped input
+    /// (password, identity/email/phone or OTP/code) based on its
+    /// structural metadata. Never inspects input values.
+    pub fn ref_is_credential_input(&self, ref_id: &str) -> bool {
+        self.refs.iter().any(|entry| {
+            entry.ref_id == ref_id
+                && entry.visible
+                && (matches!(
+                    entry.kind.to_ascii_lowercase().as_str(),
+                    "password" | "email" | "tel" | "otp" | "code"
+                ) || {
+                    let input_like = matches!(
+                        entry.tag.to_ascii_lowercase().as_str(),
+                        "input" | "textarea"
+                    ) || matches!(
+                        entry.role.to_ascii_lowercase().as_str(),
+                        "textbox" | "searchbox" | "combobox" | "spinbutton"
+                    );
+                    let haystack = format!(
+                        "{} {} {}",
+                        entry.name.to_lowercase(),
+                        entry.kind.to_lowercase(),
+                        entry.role.to_lowercase()
+                    );
+                    input_like
+                        && [
+                            "password",
+                            "passwd",
+                            "密码",
+                            "email",
+                            "邮箱",
+                            "phone",
+                            "手机",
+                            "otp",
+                            "验证码",
+                            "account",
+                            "账号",
+                            "username",
+                            "用户名",
+                        ]
+                        .iter()
+                        .any(|needle| haystack.contains(needle))
+                })
+        })
+    }
+
     /// Sanitizes and bounds everything that can carry page text.
     pub fn sanitize(&mut self) {
         self.url = redact_and_bound(&self.url, MAX_URL_LEN);
@@ -106,6 +213,10 @@ impl BrowserObservation {
             .refs_summary
             .take()
             .map(|text| redact_and_bound(&text, crate::protocol::MAX_SUMMARY_LEN));
+        self.refs.truncate(64);
+        for entry in &mut self.refs {
+            entry.sanitize();
+        }
         self.document_id = self
             .document_id
             .take()
@@ -198,6 +309,51 @@ pub enum ScrollDirection {
     Right,
 }
 
+/// Target selector for a direct browser action. Ref targets bind to the current
+/// snapshot guard; selector/text targets are resolved on the owned page.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ActTarget {
+    /// AX ref id from the latest observation.
+    Ref {
+        /// Snapshot ref id (`@1`, ...).
+        #[serde(rename = "ref")]
+        r#ref: String,
+    },
+    /// CSS selector resolved on the owned page.
+    Selector {
+        /// Non-empty CSS selector (bounded).
+        selector: String,
+    },
+    /// Visible text used to resolve one interactive control.
+    Text {
+        /// Non-empty target text (bounded, redacted in summaries).
+        text: String,
+    },
+    /// Viewport coordinates (bounded integers).
+    Point {
+        /// X coordinate in CSS pixels.
+        x: i64,
+        /// Y coordinate in CSS pixels.
+        y: i64,
+    },
+}
+
+impl fmt::Debug for ActTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ActTarget::Ref { .. } => f.write_str("Ref(<redacted>)"),
+            ActTarget::Selector { .. } => f.write_str("Selector(<redacted>)"),
+            ActTarget::Text { .. } => f.write_str("Text(<redacted>)"),
+            ActTarget::Point { x, y } => write!(f, "Point({x},{y})"),
+        }
+    }
+}
+
 /// Public browser action accepted by the broker.
 ///
 /// `Fill` is for non-secret form input only; `validate_public` rejects values
@@ -215,6 +371,11 @@ pub enum BrowserAct {
         #[serde(rename = "ref")]
         r#ref: String,
     },
+    /// Click any validated target (ref, selector, text or coordinates).
+    ClickTarget {
+        /// Click target.
+        target: ActTarget,
+    },
     /// Fill/toggle/select a non-secret form field.
     Fill {
         /// AX ref id of the input.
@@ -222,6 +383,23 @@ pub enum BrowserAct {
         r#ref: String,
         /// Non-secret value.
         value: FillValue,
+    },
+    /// Fill/toggle/select any validated non-credential target.
+    FillTarget {
+        /// Target control.
+        target: ActTarget,
+        /// Non-secret value.
+        value: FillValue,
+    },
+    /// Hover a validated target.
+    Hover {
+        /// Hover target.
+        target: ActTarget,
+    },
+    /// Double-click a validated target.
+    DblClick {
+        /// Double-click target.
+        target: ActTarget,
     },
     /// Press a key on the focused element.
     Press {
@@ -249,6 +427,27 @@ pub enum BrowserAct {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u32>,
     },
+    /// Structured wait condition (selector/text/url) for direct tools.
+    WaitForTarget {
+        /// Optional CSS selector to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selector: Option<String>,
+        /// Optional visible text to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// Optional URL fragment/substring to wait for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        /// Optional timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u32>,
+    },
+    /// Navigate the owned page back in history.
+    Back,
+    /// Navigate the owned page forward in history.
+    Forward,
+    /// Reload the owned page.
+    Reload,
 }
 
 fn looks_like_credential_ref(value: &str) -> bool {
@@ -264,21 +463,51 @@ fn looks_like_credential_ref(value: &str) -> bool {
         "captcha",
         "credential",
         "verification_code",
+        "email",
+        "e-mail",
+        "phone",
+        "mobile",
+        "tel",
+        "account",
+        "username",
+        "login",
+        "密码",
+        "验证码",
+        "邮箱",
+        "手机",
+        "账号",
     ]
     .iter()
     .any(|keyword| lower.contains(keyword))
+}
+
+fn target_summary(target: &ActTarget) -> String {
+    match target {
+        ActTarget::Ref { r#ref } => format!("ref={}", r#ref),
+        ActTarget::Selector { selector } => format!(
+            "selector={}",
+            selector.chars().take(80).collect::<String>()
+        ),
+        ActTarget::Text { .. } => "text=<redacted>".into(),
+        ActTarget::Point { x, y } => format!("x={x} y={y}"),
+    }
 }
 
 impl BrowserAct {
     /// Human-readable action kind for summaries/audit.
     pub fn kind_name(&self) -> &'static str {
         match self {
-            BrowserAct::Click { .. } => "click",
-            BrowserAct::Fill { .. } => "fill",
+            BrowserAct::Click { .. } | BrowserAct::ClickTarget { .. } => "click",
+            BrowserAct::Fill { .. } | BrowserAct::FillTarget { .. } => "fill",
             BrowserAct::Press { .. } => "press",
+            BrowserAct::Hover { .. } => "hover",
+            BrowserAct::DblClick { .. } => "dblclick",
             BrowserAct::Scroll { .. } => "scroll",
             BrowserAct::Navigate { .. } => "navigate",
-            BrowserAct::WaitFor { .. } => "wait_for",
+            BrowserAct::WaitFor { .. } | BrowserAct::WaitForTarget { .. } => "wait_for",
+            BrowserAct::Back => "back",
+            BrowserAct::Forward => "forward",
+            BrowserAct::Reload => "reload",
         }
     }
 
@@ -288,8 +517,17 @@ impl BrowserAct {
             BrowserAct::Click { .. }
             | BrowserAct::Scroll { .. }
             | BrowserAct::Navigate { .. }
-            | BrowserAct::WaitFor { .. } => crate::protocol::RiskClass::Read,
-            BrowserAct::Fill { .. } | BrowserAct::Press { .. } => crate::protocol::RiskClass::Write,
+            | BrowserAct::WaitFor { .. }
+            | BrowserAct::WaitForTarget { .. }
+            | BrowserAct::Back
+            | BrowserAct::Forward
+            | BrowserAct::Reload => crate::protocol::RiskClass::Read,
+            BrowserAct::Fill { .. }
+            | BrowserAct::FillTarget { .. }
+            | BrowserAct::ClickTarget { .. }
+            | BrowserAct::Press { .. }
+            | BrowserAct::Hover { .. }
+            | BrowserAct::DblClick { .. } => crate::protocol::RiskClass::Write,
         }
     }
 
@@ -297,11 +535,27 @@ impl BrowserAct {
     pub fn args_summary(&self) -> String {
         match self {
             BrowserAct::Click { r#ref } => format!("click ref={}", r#ref),
+            BrowserAct::ClickTarget { target } => {
+                format!("click {}", target_summary(target))
+            }
             BrowserAct::Fill { r#ref, value } => match value {
                 FillValue::Text { .. } => format!("fill ref={} text=<redacted>", r#ref),
                 FillValue::Toggle { checked } => format!("fill ref={} toggle={checked}", r#ref),
                 FillValue::Select { .. } => format!("fill ref={} select=<redacted>", r#ref),
             },
+            BrowserAct::FillTarget { target, value } => match value {
+                FillValue::Text { .. } => {
+                    format!("fill {} text=<redacted>", target_summary(target))
+                }
+                FillValue::Toggle { checked } => {
+                    format!("fill {} toggle={checked}", target_summary(target))
+                }
+                FillValue::Select { .. } => {
+                    format!("fill {} select=<redacted>", target_summary(target))
+                }
+            },
+            BrowserAct::Hover { target } => format!("hover {}", target_summary(target)),
+            BrowserAct::DblClick { target } => format!("dblclick {}", target_summary(target)),
             BrowserAct::Press { key } => format!("press key={key}"),
             BrowserAct::Scroll { direction, amount } => {
                 format!("scroll {direction:?} amount={amount:?}")
@@ -313,6 +567,20 @@ impl BrowserAct {
             } => {
                 format!("wait_for condition={condition} timeoutMs={timeout_ms:?}")
             }
+            BrowserAct::WaitForTarget {
+                selector,
+                text,
+                url,
+                timeout_ms,
+            } => format!(
+                "wait_for selector={:?} text={:?} url={:?} timeoutMs={timeout_ms:?}",
+                selector.as_deref().map(|value| value.chars().take(80).collect::<String>()),
+                text.as_ref().map(|_| "<redacted>"),
+                url.as_deref().is_some(),
+            ),
+            BrowserAct::Back => "back".into(),
+            BrowserAct::Forward => "forward".into(),
+            BrowserAct::Reload => "reload".into(),
         }
     }
 
@@ -335,41 +603,108 @@ impl BrowserAct {
         Ok(())
     }
 
-    /// Validates the public act and rejects credential-like fills / secrets.
-    ///
-    /// This is a host enforcement hook, not a suggestion: the state machine
-    /// calls it before every broker `act`.
-    pub fn validate_public(&self) -> Result<(), BrokerError> {
-        match self {
-            BrowserAct::Click { r#ref } | BrowserAct::Fill { r#ref, .. } => {
+    fn validate_fill_value(value: &FillValue) -> Result<(), BrokerError> {
+        let (text, label) = match value {
+            FillValue::Text { value } => (value.as_str(), "fill value"),
+            FillValue::Select { option } => (option.as_str(), "select option"),
+            FillValue::Toggle { .. } => ("", "toggle"),
+        };
+        if !text.is_empty() {
+            Self::validate_text(label, text)?;
+            if contains_secret_marker(text) {
+                return Err(BrokerError::InvalidAct(
+                    "credential values must be injected by the host credential broker".into(),
+                ));
+            }
+        } else if matches!(value, FillValue::Text { .. }) {
+            return Err(BrokerError::InvalidAct(
+                "fill value must not be empty".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_target(target: &ActTarget, fill: bool, allow_point: bool) -> Result<(), BrokerError> {
+        match target {
+            ActTarget::Ref { r#ref } => {
                 Self::validate_text("ref", r#ref)?;
                 if looks_like_credential_ref(r#ref) {
                     return Err(BrokerError::InvalidAct(
                         "credential fields must be filled by the host credential broker".into(),
                     ));
                 }
-                if let BrowserAct::Fill { value, .. } = self {
-                    let (text, label) = match value {
-                        FillValue::Text { value } => (value.as_str(), "fill value"),
-                        FillValue::Select { option } => (option.as_str(), "select option"),
-                        FillValue::Toggle { .. } => ("", "toggle"),
-                    };
-                    if !text.is_empty() {
-                        Self::validate_text(label, text)?;
-                        if contains_secret_marker(text) {
-                            return Err(BrokerError::InvalidAct(
-                                "credential values must be injected by the host credential broker"
-                                    .into(),
-                            ));
-                        }
-                    } else if matches!(value, FillValue::Toggle { .. }) {
-                        // Boolean toggle carries no secret text.
-                    } else if matches!(value, FillValue::Text { value } if value.is_empty()) {
-                        return Err(BrokerError::InvalidAct(
-                            "fill value must not be empty".into(),
-                        ));
-                    }
+            }
+            ActTarget::Selector { selector } => {
+                Self::validate_text("selector", selector)?;
+                if fill && looks_like_credential_ref(selector) {
+                    return Err(BrokerError::InvalidAct(
+                        "credential fields must be filled by the host credential broker".into(),
+                    ));
                 }
+            }
+            ActTarget::Text { text } => {
+                Self::validate_text("text", text)?;
+                if fill && looks_like_credential_ref(text) {
+                    return Err(BrokerError::InvalidAct(
+                        "credential fields must be filled by the host credential broker".into(),
+                    ));
+                }
+            }
+            ActTarget::Point { x, y } => {
+                if !allow_point {
+                    return Err(BrokerError::InvalidAct(
+                        "coordinates are only supported for click".into(),
+                    ));
+                }
+                if !(0..=1_000_000).contains(x) || !(0..=1_000_000).contains(y) {
+                    return Err(BrokerError::InvalidAct(
+                        "click coordinates are out of bounds".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the public act and rejects credential-like fills / secrets.
+    ///
+    /// This is a host enforcement hook, not a suggestion: the state machine
+    /// calls it before every broker `act`.
+    pub fn validate_public(&self) -> Result<(), BrokerError> {
+        match self {
+            BrowserAct::Click { r#ref } => {
+                Self::validate_text("ref", r#ref)?;
+                if looks_like_credential_ref(r#ref) {
+                    return Err(BrokerError::InvalidAct(
+                        "credential fields must be filled by the host credential broker".into(),
+                    ));
+                }
+            }
+            BrowserAct::ClickTarget { target } => {
+                Self::validate_target(target, false, true)?;
+            }
+            BrowserAct::Fill { r#ref, value } => {
+                Self::validate_text("ref", r#ref)?;
+                if looks_like_credential_ref(r#ref) {
+                    return Err(BrokerError::InvalidAct(
+                        "credential fields must be filled by the host credential broker".into(),
+                    ));
+                }
+                Self::validate_fill_value(value)?;
+            }
+            BrowserAct::FillTarget { target, value } => {
+                Self::validate_target(target, true, false)?;
+                if matches!(value, FillValue::Toggle { .. })
+                    && !matches!(target, ActTarget::Ref { .. })
+                {
+                    return Err(BrokerError::InvalidAct(
+                        "toggle fill requires a snapshot ref".into(),
+                    ));
+                }
+                Self::validate_fill_value(value)?;
+            }
+            BrowserAct::Hover { target } | BrowserAct::DblClick { target } => {
+                Self::validate_target(target, false, false)?;
             }
             BrowserAct::Press { key } => {
                 Self::validate_text("key", key)?;
@@ -397,6 +732,33 @@ impl BrowserAct {
             BrowserAct::WaitFor { condition, .. } => {
                 Self::validate_text("condition", condition)?;
             }
+            BrowserAct::WaitForTarget {
+                selector,
+                text,
+                url,
+                ..
+            } => {
+                if selector.is_none() && text.is_none() && url.is_none() {
+                    return Err(BrokerError::InvalidAct(
+                        "wait condition requires selector, text or url".into(),
+                    ));
+                }
+                for (label, value) in [
+                    ("selector", selector.as_deref()),
+                    ("text", text.as_deref()),
+                    ("url", url.as_deref()),
+                ] {
+                    if let Some(value) = value {
+                        Self::validate_text(label, value)?;
+                    }
+                }
+                if url.as_deref().is_some_and(contains_secret_marker) {
+                    return Err(BrokerError::InvalidAct(
+                        "url must not contain credentials".into(),
+                    ));
+                }
+            }
+            BrowserAct::Back | BrowserAct::Forward | BrowserAct::Reload => {}
         }
         Ok(())
     }
@@ -408,10 +770,27 @@ impl fmt::Debug for BrowserAct {
             BrowserAct::Click { r#ref: _ } => {
                 f.debug_struct("Click").field("ref", &"<redacted>").finish()
             }
+            BrowserAct::ClickTarget { target } => f
+                .debug_struct("ClickTarget")
+                .field("target", target)
+                .finish(),
             BrowserAct::Fill { value, .. } => f
                 .debug_struct("Fill")
                 .field("ref", &"<redacted>")
                 .field("value", value)
+                .finish(),
+            BrowserAct::FillTarget { target, value } => f
+                .debug_struct("FillTarget")
+                .field("target", target)
+                .field("value", value)
+                .finish(),
+            BrowserAct::Hover { target } => f
+                .debug_struct("Hover")
+                .field("target", target)
+                .finish(),
+            BrowserAct::DblClick { target } => f
+                .debug_struct("DblClick")
+                .field("target", target)
                 .finish(),
             BrowserAct::Press { key: _ } => {
                 f.debug_struct("Press").field("key", &"<redacted>").finish()
@@ -433,8 +812,89 @@ impl fmt::Debug for BrowserAct {
                 .field("condition", &"<redacted>")
                 .field("timeout_ms", timeout_ms)
                 .finish(),
+            BrowserAct::WaitForTarget { timeout_ms, .. } => f
+                .debug_struct("WaitForTarget")
+                .field("selector", &"<redacted>")
+                .field("text", &"<redacted>")
+                .field("url", &"<redacted>")
+                .field("timeout_ms", timeout_ms)
+                .finish(),
+            BrowserAct::Back => f.write_str("Back"),
+            BrowserAct::Forward => f.write_str("Forward"),
+            BrowserAct::Reload => f.write_str("Reload"),
         }
     }
+}
+
+/// Bounded page content returned by direct `text` / `html` reads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageContent {
+    /// Page text or HTML (untrusted, bounded by the broker).
+    pub content: String,
+    /// `true` when the page returned more than the broker bound.
+    pub truncated: bool,
+    /// Optional selector used to scope the read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
+impl fmt::Debug for PageContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageContent")
+            .field(
+                "content",
+                &format_args!("<redacted {} chars>", self.content.chars().count()),
+            )
+            .field("truncated", &self.truncated)
+            .field("selector", &self.selector)
+            .finish()
+    }
+}
+
+/// Value-free metadata for a login page observed by the direct browser path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectLoginPage {
+    /// Exact canonical http/https origin.
+    pub origin: String,
+    /// Display site for the trusted UI.
+    pub display_site: String,
+    /// Bounded credential field metadata (no values).
+    #[serde(default)]
+    pub fields: Vec<CredentialFieldMeta>,
+}
+
+/// Outcome of one host-side saved-login auto-fill attempt on the direct path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum DirectAutoLoginOutcome {
+    /// The page is not a visible login form.
+    NotLogin,
+    /// Saved credentials were injected; only field keys are returned.
+    Filled {
+        /// Field keys that were filled (never values).
+        fields: Vec<String>,
+    },
+    /// A saved credential was structurally rejected (for example origin mismatch).
+    Rejected,
+    /// Captcha/verification fields are present; no fill was attempted.
+    VerificationRequired {
+        /// Bounded verification field metadata.
+        #[serde(default)]
+        fields: Option<Vec<CredentialFieldMeta>>,
+    },
+    /// No usable saved credential exists; the host may show a credential card.
+    Missing {
+        /// Value-free login page metadata for the card.
+        page: DirectLoginPage,
+    },
+    /// Auto-fill is temporarily unavailable (panel closed, guard missing, ...).
+    Unavailable,
 }
 
 /// Host-internal credential fill request. Carries field metadata only.
@@ -622,6 +1082,39 @@ pub trait BrowserBroker {
     ) -> Result<FillOutcome, BrokerError>;
     /// Explicitly closes the session's owned tab.
     fn close(&mut self, session: &BrowserSessionId) -> Result<(), BrokerError>;
+    /// Reads bounded visible page text for the direct main-agent path.
+    fn page_text(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        let _ = (session, selector);
+        Err(BrokerError::unavailable(
+            "page text is not supported by this browser broker",
+        ))
+    }
+    /// Reads bounded page HTML for the direct main-agent path.
+    fn page_html(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        let _ = (session, selector);
+        Err(BrokerError::unavailable(
+            "page html is not supported by this browser broker",
+        ))
+    }
+    /// Host-only saved login auto-fill for the direct main-agent path.
+    ///
+    /// Implementations must never return credential values; only field keys,
+    /// value-free metadata or a bounded outcome.
+    fn direct_auto_login(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<DirectAutoLoginOutcome, BrokerError> {
+        let _ = session;
+        Ok(DirectAutoLoginOutcome::NotLogin)
+    }
     /// Optional status query.
     fn status(&mut self, session: &BrowserSessionId) -> Result<Option<BrokerStatus>, BrokerError> {
         let _ = session;
@@ -881,6 +1374,7 @@ mod tests {
             title: format!("Title token={sentinel}"),
             text_summary: format!("password={sentinel}"),
             refs_summary: Some(format!("Bearer {sentinel}")),
+            refs: Vec::new(),
             auth_state: PageAuthState::LoginDetected,
             document_id: Some("doc-1".into()),
             snapshot_id: Some("snap-1".into()),

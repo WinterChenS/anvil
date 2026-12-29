@@ -51,7 +51,10 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "task.list",
     "browser.open",
     "browser.observe",
+    "browser.text",
+    "browser.html",
     "browser.act",
+    "browser.close",
     "browser.operator.start",
     "browser.operator.send",
     "browser.operator.wait",
@@ -1013,7 +1016,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.open",
-            "Open or navigate the workspace-owned browser page.",
+            "Open https/http URL in Anvi's persistent owned isolated page (reuses same tab; never shared tabs).",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1026,7 +1029,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.observe",
-            "Observe the persistent browser page (bounded accessibility summary; no secrets).",
+            "Observe the owned page: structured value-free refs plus bounded summary (never input values/secrets).",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1039,15 +1042,66 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
             "browser",
         ),
         spec(
-            "browser.act",
-            "Perform one guarded action on the owned browser page (write action; never accepts credential values).",
+            "browser.text",
+            "Read bounded visible page text from the owned page (untrusted; for logs/tables/results).",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
-                    "action": enum_prop(&["click", "fill", "press", "scroll", "navigate", "waitFor"]),
+                    "selector": string_prop(512),
+                    "maxChars": integer_prop(200, 12_000)
+                }),
+                &[],
+            ),
+            ToolRisk::Read,
+            "browser",
+        ),
+        spec(
+            "browser.html",
+            "Read bounded redacted HTML from the owned page/selector (untrusted; form value attributes redacted).",
+            object_schema(
+                json!({
+                    "sessionId": string_prop(128),
+                    "selector": string_prop(512),
+                    "maxChars": integer_prop(200, 8_000)
+                }),
+                &[],
+            ),
+            ToolRisk::Read,
+            "browser",
+        ),
+        spec(
+            "browser.act",
+            "Act directly on the owned page: click/fill/press/hover/dblclick/scroll/waitFor/navigate/back/forward/reload/close (never credential values).",
+            object_schema(
+                json!({
+                    "sessionId": string_prop(128),
+                    "action": enum_prop(&[
+                        "click",
+                        "dblclick",
+                        "fill",
+                        "select",
+                        "press",
+                        "hover",
+                        "scroll",
+                        "waitFor",
+                        "navigate",
+                        "back",
+                        "forward",
+                        "reload",
+                        "close"
+                    ]),
                     "ref": string_prop(128),
+                    "selector": string_prop(512),
                     "text": string_prop(4_096),
                     "url": string_prop(2_048),
+                    "key": string_prop(64),
+                    "option": string_prop(256),
+                    "checked": { "type": "boolean" },
+                    "condition": string_prop(512),
+                    "direction": enum_prop(&["up", "down", "left", "right"]),
+                    "amount": integer_prop(1, 10_000_000),
+                    "x": integer_prop(0, 1_000_000),
+                    "y": integer_prop(0, 1_000_000),
                     "timeoutMs": integer_prop(0, 60_000)
                 }),
                 &["action"],
@@ -1056,8 +1110,20 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
             "browser",
         ),
         spec(
+            "browser.close",
+            "Close Anvi's owned page binding; the next browser.open creates a fresh isolated page.",
+            object_schema(
+                json!({
+                    "sessionId": string_prop(128)
+                }),
+                &[],
+            ),
+            ToolRisk::Write,
+            "browser",
+        ),
+        spec(
             "browser.operator.start",
-            "Start or continue a browser-operator activation in the persistent session.",
+            "Deprecated/disabled for the main Anvi agent: use browser.open/observe/text/html/act/close directly.",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1071,7 +1137,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.operator.send",
-            "Send a supervisor message (answer/steer/continue or authDecision) to the browser operator.",
+            "Deprecated/disabled for the main Anvi agent: use browser.open/observe/text/html/act/close directly.",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1087,7 +1153,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.operator.wait",
-            "Poll for the next browser-operator event or message (cursor based; the host owns timeouts).",
+            "Deprecated/disabled for the main Anvi agent: use browser.observe/text/act directly.",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1101,7 +1167,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "browser.operator.stop",
-            "Stop the active browser-operator run while keeping the owned page.",
+            "Deprecated/disabled for the main Anvi agent: browser.close closes the owned page explicitly.",
             object_schema(
                 json!({
                     "sessionId": string_prop(128),
@@ -1285,6 +1351,77 @@ mod tests {
         let browser_act = registry.get("browser.act").expect("browser.act");
         assert_eq!(browser_act.risk, ToolRisk::Write);
         assert!(browser_act.requires_approval);
+    }
+
+    #[test]
+    fn direct_browser_tools_schema_and_risk_metadata() {
+        let registry = ToolRegistry::with_builtin_catalog().expect("catalog");
+        let text = registry.get("browser.text").expect("browser.text");
+        assert_eq!(text.risk, ToolRisk::Read);
+        assert!(!text.requires_approval);
+        let html = registry.get("browser.html").expect("browser.html");
+        assert_eq!(html.risk, ToolRisk::Read);
+        let close = registry.get("browser.close").expect("browser.close");
+        assert_eq!(close.risk, ToolRisk::Write);
+        let act = registry.get("browser.act").expect("browser.act");
+        assert_eq!(act.risk, ToolRisk::Write);
+        let actions = act.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("actions");
+        for action in [
+            "click",
+            "dblclick",
+            "fill",
+            "select",
+            "press",
+            "hover",
+            "scroll",
+            "waitFor",
+            "navigate",
+            "back",
+            "forward",
+            "reload",
+            "close",
+        ] {
+            assert!(
+                actions.iter().any(|value| value == &json!(action)),
+                "missing browser.act action {action}"
+            );
+        }
+        for tool in [
+            "browser.operator.start",
+            "browser.operator.send",
+            "browser.operator.wait",
+            "browser.operator.stop",
+        ] {
+            let spec = registry.get(tool).expect("deprecated operator spec");
+            assert!(spec.description.contains("Deprecated/disabled"), "{tool}");
+        }
+        for (name, arguments) in [
+            ("browser.text", json!({ "selector": "#log", "maxChars": 12_000 })),
+            ("browser.html", json!({ "selector": "main", "maxChars": 8_000 })),
+            (
+                "browser.act",
+                json!({ "action": "click", "selector": "#go", "x": 10, "y": 20 }),
+            ),
+            (
+                "browser.act",
+                json!({ "action": "fill", "ref": "@1", "checked": true }),
+            ),
+            ("browser.act", json!({ "action": "waitFor", "selector": ".done" })),
+            ("browser.close", json!({})),
+        ] {
+            let call = ToolCall::new("call-direct", name, arguments);
+            registry
+                .validate_call(&call)
+                .unwrap_or_else(|error| panic!("{name} rejected: {error}"));
+        }
+        let bad_max = ToolCall::new(
+            "call-text-max",
+            "browser.text",
+            json!({ "maxChars": 99_999 }),
+        );
+        assert!(registry.validate_call(&bad_max).is_err());
     }
 
     #[test]

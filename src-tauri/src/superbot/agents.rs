@@ -16,8 +16,7 @@
 //!   `worker` role has unrestricted write/bash tools and no Anvi-workspace-only
 //!   filesystem sandbox exists; the result says `writesEnabled: false` instead
 //!   of pretending a worker can write files;
-//! * `browser` is refused with guidance to use `browser.operator.start` /
-//!   `browser.observe`, so the two spawn paths never race the browser
+//! * `browser` is refused with guidance to use direct `browser.*` tools, so the two spawn paths never race the browser
 //!   single-flight and isolation guarantees.
 //!
 //! Concurrency is bounded to [`MAX_ACTIVE_AGENTS`] (2, matching the native
@@ -89,18 +88,18 @@ pub(crate) enum AgentRole {
 
 impl AgentRole {
     /// Parse the host role. `browser` is refused with explicit guidance so a
-    /// generic spawn never bypasses `browser.operator.*`.
+    /// generic spawn never bypasses the direct owned browser tools.
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "researcher" => Ok(Self::Researcher),
             "worker" => Ok(Self::Worker),
             "browser" => Err(
-                "agent.spawn 不支持 browser 角色：浏览器任务必须通过 browser.operator.start（或 browser.observe）\
-                 —— 宿主不会让 agent.spawn 绕过浏览器 single-flight 与隔离标签；agent.spawn 没有启动任何任务"
+                "agent.spawn 不支持 browser 角色：浏览器页面请由主模型直接用 browser.open/observe/text/html/act/close 操作\
+                 —— 宿主不会让 agent.spawn 绕过浏览器隔离标签；agent.spawn 没有启动任何任务"
                     .to_string(),
             ),
             other => Err(format!(
-                "agent.spawn 的 role 无效：{other}；只允许 researcher 或 worker（浏览器任务请用 browser.operator.*）"
+                "agent.spawn 的 role 无效：{other}；只允许 researcher 或 worker（浏览器页面请直接用 browser.* 工具）"
             )),
         }
     }

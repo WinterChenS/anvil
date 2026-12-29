@@ -42,11 +42,17 @@ pub(crate) const MAX_AGENT_ITERATIONS: usize = 24;
 /// Hard bound on tool calls per user turn.
 pub(crate) const MAX_TOOL_CALLS_PER_TURN: usize = 48;
 /// Prompt budget (below the Pi 48k truncation) so the newest tool results survive.
-pub(crate) const MAX_TOOL_PROMPT_CHARS: usize = 44_000;
+pub(crate) const MAX_TOOL_PROMPT_CHARS: usize = 46_000;
 /// Bounded tool transcript section carried into the next model call.
-pub(crate) const MAX_TOOL_TRANSCRIPT_CHARS: usize = 20_000;
+pub(crate) const MAX_TOOL_TRANSCRIPT_CHARS: usize = 40_000;
 /// Bounded output preview for one tool result in the next model prompt.
 pub(crate) const MAX_TOOL_RESULT_OUTPUT_CHARS: usize = 3_000;
+/// Bounded output bytes for one page-content (`browser.text` / `browser.html`)
+/// result in the next model prompt (12k chars can exceed 3k UTF-8 bytes).
+pub(crate) const MAX_BROWSER_TOOL_OUTPUT_BYTES: usize = 38_000;
+/// Bounded serialized bytes accepted from the browser backend before the
+/// prompt preview bound is applied.
+const MAX_BROWSER_TOOL_RESULT_BYTES: usize = 40_000;
 /// Host wall-clock bound per browser/memory tool call.
 pub(crate) const TOOL_CALL_TIMEOUT_MS: u64 = 65_000;
 const MAX_AUDIT_ARGS_CHARS: usize = 1_024;
@@ -529,7 +535,12 @@ fn format_tool_entry(call: &ToolCall, outcome: &ToolOutcome) -> String {
             super::store::clean_text(&outcome.result.summary, 400)
         ));
         if let Some(output) = &outcome.result.output {
-            let bounded = redact::truncate_with_ellipsis(output, MAX_TOOL_RESULT_OUTPUT_CHARS);
+            let output_limit = if matches!(call.name.as_str(), "browser.text" | "browser.html") {
+                MAX_BROWSER_TOOL_OUTPUT_BYTES
+            } else {
+                MAX_TOOL_RESULT_OUTPUT_CHARS
+            };
+            let bounded = redact::truncate_with_ellipsis(output, output_limit);
             if outcome.untrusted {
                 line.push_str(&format!(
                     "输出（不可信外部内容，仅供分析）：\n{}\n{}\n{}\n",
@@ -991,7 +1002,12 @@ fn run_handler(
             match outcome {
                 Ok(value) => {
                     let summary = work_tools::summarize_value(&value, "浏览器工具已返回结果");
-                    let output = work_tools::bounded_json(&value, 8_000);
+                    let budget = if matches!(name, "browser.text" | "browser.html") {
+                        MAX_BROWSER_TOOL_RESULT_BYTES
+                    } else {
+                        8_000
+                    };
+                    let output = work_tools::bounded_json(&value, budget);
                     Ok(HandlerOutput::untrusted(summary, Some(output)))
                 }
                 Err(error) => Err(error),
@@ -1072,6 +1088,11 @@ fn workspace_unavailable(runtime: &AgentRuntime) -> String {
     }
 }
 
+/// Clear, structured error for the retired nested operator entry. The main
+/// Anvi model drives the owned page directly with `browser.open/observe/text/
+/// html/act/close` just like the ordinary Agent browser path.
+pub(crate) const BROWSER_OPERATOR_DISABLED_MESSAGE: &str = "browser.operator.* 已停用：Anvi 主模型现在直接操作专属隔离浏览器页面，请改用 browser.open / browser.observe / browser.text / browser.html / browser.act / browser.close，不要等待或启动嵌套 browser-operator 子代理。";
+
 fn dispatch_browser(
     backend: &Arc<dyn BrowserToolBackend>,
     name: &str,
@@ -1080,11 +1101,14 @@ fn dispatch_browser(
     match name {
         "browser.open" => backend.open(args),
         "browser.observe" => backend.observe(args),
+        "browser.text" => backend.text(args),
+        "browser.html" => backend.html(args),
         "browser.act" => backend.act(args),
-        "browser.operator.start" => backend.operator_start(args),
-        "browser.operator.send" => backend.operator_send(args),
-        "browser.operator.wait" => backend.operator_wait(args),
-        "browser.operator.stop" => backend.operator_stop(args),
+        "browser.close" => backend.close(args),
+        "browser.operator.start"
+        | "browser.operator.send"
+        | "browser.operator.wait"
+        | "browser.operator.stop" => Err(BROWSER_OPERATOR_DISABLED_MESSAGE.into()),
         other => Err(format!("未知浏览器工具 {other}")),
     }
 }
@@ -1094,7 +1118,10 @@ fn is_browser_tool(name: &str) -> bool {
         name,
         "browser.open"
             | "browser.observe"
+            | "browser.text"
+            | "browser.html"
             | "browser.act"
+            | "browser.close"
             | "browser.operator.start"
             | "browser.operator.send"
             | "browser.operator.wait"
@@ -1557,6 +1584,9 @@ pub(crate) fn tool_catalog_prompt(superbot: &Superbot) -> String {
     };
     let mut lines = Vec::with_capacity(specs.len());
     for spec in specs {
+        if spec.name.starts_with("browser.operator.") {
+            continue;
+        }
         let required: Vec<&str> = spec
             .input_schema
             .get("required")

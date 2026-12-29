@@ -107,8 +107,10 @@ pub fn classify_descriptor(action: &ActionDescriptor) -> AnviRiskClass {
         .map(|(kind, _)| kind)
         .unwrap_or(args.as_str());
     let classified = match kind {
-        "click" | "fill" | "press" | "hover" => AnviRiskClass::Write,
-        "scroll" | "navigate" | "wait_for" => AnviRiskClass::Read,
+        "click" | "fill" | "press" | "hover" | "dblclick" => AnviRiskClass::Write,
+        "scroll" | "navigate" | "wait_for" | "back" | "forward" | "reload" => {
+            AnviRiskClass::Read
+        }
         // Unknown/operator-provided shapes keep the declared class; no page
         // keyword heuristics are added here.
         _ => return action.declared_risk,

@@ -175,6 +175,7 @@ mod tests {
             title: "Example Page".into(),
             text_summary: "bounded summary".into(),
             refs_summary: Some("@1 button \"Go\"".into()),
+            refs: Vec::new(),
             auth_state: PageAuthState::None,
             document_id: Some("doc-1".into()),
             snapshot_id: Some("7".into()),

@@ -29,10 +29,10 @@ use std::time::{Duration, Instant};
 use anvil_agent::events::EventKind;
 use anvil_browser_session::protocol::{bound_text, redact_and_bound};
 use anvil_browser_session::{
-    ActivationStarted, ActivationStatus, ActivationSummary, AuthDecisionKind, BrowserAct,
-    BrowserBroker, BrowserObservation, BrowserSessionId, BrowserSessionRecord, EventBatch,
-    FillValue, MachineOutcome, MessageId, OpenOutcome, OperatorEvent, RequestId, ScrollDirection,
-    SessionError, SupervisorAction, SupervisorCommand,
+    ActTarget, ActivationStarted, ActivationStatus, ActivationSummary, AuthDecisionKind,
+    BrowserAct, BrowserBroker, BrowserObservation, BrowserSessionId, BrowserSessionRecord,
+    EventBatch, FillValue, MachineOutcome, MessageId, OpenOutcome, OperatorEvent, PageContent,
+    RequestId, ScrollDirection, SessionError, SupervisorAction, SupervisorCommand,
 };
 use serde_json::{Value, json};
 use tauri::AppHandle;
@@ -58,16 +58,6 @@ const MAX_DETAIL_CHARS: usize = 300;
 /// (real Tauri broker or a fake broker in tests).
 pub(crate) trait AnviSupervisorRuntime: Send + Sync + 'static {
     fn default_session(&self) -> BrowserSessionId;
-    fn open(&self, session: &BrowserSessionId, url: &str) -> Result<OpenOutcome, SessionError>;
-    fn observe_current(
-        &self,
-        session: &BrowserSessionId,
-    ) -> Result<BrowserObservation, SessionError>;
-    fn act(
-        &self,
-        session: &BrowserSessionId,
-        act: BrowserAct,
-    ) -> Result<BrowserObservation, SessionError>;
     fn start_operator(
         &self,
         session: &BrowserSessionId,
@@ -128,6 +118,37 @@ pub(crate) trait AnviSupervisorRuntime: Send + Sync + 'static {
         runtime: &Arc<Self>,
         session: &BrowserSessionId,
     ) -> Arc<dyn OperatorCollaboration>;
+    /// Direct open with host login preparation.
+    fn direct_open(
+        &self,
+        session: &BrowserSessionId,
+        url: &str,
+    ) -> Result<(OpenOutcome, super::DirectLoginPreparation), SessionError>;
+    /// Direct observation with host login preparation.
+    fn direct_observe(
+        &self,
+        session: &BrowserSessionId,
+    ) -> Result<(BrowserObservation, super::DirectLoginPreparation), SessionError>;
+    /// Direct guarded action with host login preparation.
+    fn direct_act(
+        &self,
+        session: &BrowserSessionId,
+        act: BrowserAct,
+    ) -> Result<(BrowserObservation, super::DirectLoginPreparation), SessionError>;
+    /// Direct bounded page text read with host login preparation.
+    fn direct_page_text(
+        &self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<(PageContent, BrowserObservation, super::DirectLoginPreparation), SessionError>;
+    /// Direct bounded page HTML read with host login preparation.
+    fn direct_page_html(
+        &self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<(PageContent, BrowserObservation, super::DirectLoginPreparation), SessionError>;
+    /// Direct explicit close of the owned page binding.
+    fn direct_close(&self, session: &BrowserSessionId) -> Result<bool, SessionError>;
 }
 
 impl<B: BrowserBroker + Send + 'static> AnviSupervisorRuntime
@@ -135,25 +156,6 @@ impl<B: BrowserBroker + Send + 'static> AnviSupervisorRuntime
 {
     fn default_session(&self) -> BrowserSessionId {
         super::AnviBrowserRuntime::default_session(self)
-    }
-
-    fn open(&self, session: &BrowserSessionId, url: &str) -> Result<OpenOutcome, SessionError> {
-        super::AnviBrowserRuntime::open(self, session, url)
-    }
-
-    fn observe_current(
-        &self,
-        session: &BrowserSessionId,
-    ) -> Result<BrowserObservation, SessionError> {
-        super::AnviBrowserRuntime::observe_current(self, session)
-    }
-
-    fn act(
-        &self,
-        session: &BrowserSessionId,
-        act: BrowserAct,
-    ) -> Result<BrowserObservation, SessionError> {
-        super::AnviBrowserRuntime::act(self, session, act)
     }
 
     fn start_operator(
@@ -245,6 +247,49 @@ impl<B: BrowserBroker + Send + 'static> AnviSupervisorRuntime
         session: &BrowserSessionId,
     ) -> Arc<dyn OperatorCollaboration> {
         super::AnviBrowserRuntime::collaboration_for(runtime, session)
+    }
+
+    fn direct_open(
+        &self,
+        session: &BrowserSessionId,
+        url: &str,
+    ) -> Result<(OpenOutcome, super::DirectLoginPreparation), SessionError> {
+        super::AnviBrowserRuntime::direct_open(self, session, url)
+    }
+
+    fn direct_observe(
+        &self,
+        session: &BrowserSessionId,
+    ) -> Result<(BrowserObservation, super::DirectLoginPreparation), SessionError> {
+        super::AnviBrowserRuntime::direct_observe(self, session)
+    }
+
+    fn direct_act(
+        &self,
+        session: &BrowserSessionId,
+        act: BrowserAct,
+    ) -> Result<(BrowserObservation, super::DirectLoginPreparation), SessionError> {
+        super::AnviBrowserRuntime::direct_act(self, session, act)
+    }
+
+    fn direct_page_text(
+        &self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<(PageContent, BrowserObservation, super::DirectLoginPreparation), SessionError> {
+        super::AnviBrowserRuntime::direct_page_text(self, session, selector)
+    }
+
+    fn direct_page_html(
+        &self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<(PageContent, BrowserObservation, super::DirectLoginPreparation), SessionError> {
+        super::AnviBrowserRuntime::direct_page_html(self, session, selector)
+    }
+
+    fn direct_close(&self, session: &BrowserSessionId) -> Result<bool, SessionError> {
+        super::AnviBrowserRuntime::direct_close(self, session)
     }
 }
 
@@ -351,6 +396,195 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
     }
 }
 
+const MAX_BROWSER_TEXT_CHARS: usize = 12_000;
+const MAX_BROWSER_HTML_CHARS: usize = 8_000;
+
+enum ParsedBrowserAct {
+    Act(BrowserAct),
+    Close,
+}
+
+fn apply_login_preparation(value: &mut Value, prep: &super::DirectLoginPreparation) {
+    if let Some(status) = prep.status {
+        match status {
+            super::DirectLoginStatus::Filled => {
+                value["credentialsAutoFilled"] = json!(prep.auto_filled);
+            }
+            super::DirectLoginStatus::CardRequested => {
+                value["credentialCardRequested"] = json!(true);
+                if let Some(request_id) = &prep.card_request_id {
+                    value["credentialCardRequestId"] = json!(bound_text(request_id, 128));
+                }
+            }
+            super::DirectLoginStatus::VerificationRequired => {
+                value["loginStatus"] = json!("verification_required");
+            }
+            super::DirectLoginStatus::Rejected => {
+                value["loginStatus"] = json!("rejected");
+            }
+            super::DirectLoginStatus::Unavailable => {
+                value["loginStatus"] = json!("unavailable");
+            }
+        }
+    }
+    if let Some(note) = &prep.note {
+        value["note"] = json!(redact_and_bound(note, 400));
+    }
+}
+
+fn sanitize_text_content(raw: &str, max_chars: usize) -> (String, bool) {
+    let truncated = raw.chars().count() > max_chars;
+    let cleaned = crate::superbot::browser::observation::sanitize_page_text(raw, max_chars);
+    (redact_and_bound(&cleaned, max_chars), truncated)
+}
+
+/// Redacts form value attributes and textarea contents from page HTML before
+/// returning it to the model, and neutralizes control chars / fence labels.
+fn sanitize_html_content(raw: &str, max_chars: usize) -> (String, bool) {
+    let redacted = redact_html_credential_values(raw);
+    let truncated = raw.chars().count() > max_chars || redacted.chars().count() > max_chars;
+    let mut cleaned = String::with_capacity(max_chars.min(redacted.len()));
+    let mut count = 0usize;
+    for ch in redacted.chars() {
+        if count >= max_chars {
+            break;
+        }
+        let mapped = match ch {
+            '\u{0000}'..='\u{0008}' | '\u{000b}' | '\u{000c}' | '\u{000e}'..='\u{001f}' | '\u{007f}' => ' ',
+            '\r' => ' ',
+            other => other,
+        };
+        cleaned.push(mapped);
+        count += 1;
+    }
+    let cleaned = cleaned
+        .replace("untrusted-content", "untrusted-page-content")
+        .replace("UNTRUSTED-CONTENT", "UNTRUSTED-PAGE-CONTENT");
+    (redact_and_bound(&cleaned, max_chars), truncated)
+}
+
+/// Replaces `value="..."` / `value='...'` attributes and `<textarea>` bodies
+/// with `[redacted]`. Host-only defense in depth: credential values never need
+/// to be shown as page markup.
+fn redact_html_credential_values(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let next_value = find_value_attr(&lower, i);
+        let next_textarea = lower[i..].find("<textarea").map(|offset| i + offset);
+        let next_opening = match (next_value, next_textarea) {
+            (Some(value_at), Some(textarea_at)) => {
+                Some((value_at <= textarea_at).then_some(value_at).or(Some(textarea_at)))
+            }
+            (Some(value_at), None) => Some(Some(value_at)),
+            (None, Some(textarea_at)) => Some(Some(textarea_at)),
+            (None, None) => None,
+        };
+        let Some(Some(open_at)) = next_opening else {
+            out.push_str(&raw[i..]);
+            break;
+        };
+        if next_value == Some(open_at) {
+            out.push_str(&raw[i..open_at]);
+            let mut j = open_at + 5;
+            while j < raw.len() && matches!(raw.as_bytes()[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j >= raw.len() || raw.as_bytes()[j] != b'=' {
+                out.push_str(&raw[open_at..j]);
+                i = j;
+                continue;
+            }
+            j += 1;
+            while j < raw.len() && matches!(raw.as_bytes()[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j >= raw.len() {
+                out.push_str(&raw[open_at..]);
+                break;
+            }
+            let closing = match raw.as_bytes()[j] {
+                b'"' => Some('"'),
+                b'\'' => Some('\''),
+                _ => None,
+            };
+            if let Some(closing) = closing {
+                let content_start = j + 1;
+                let Some(rel_end) = raw[content_start..].find(closing) else {
+                    out.push_str(&raw[open_at..]);
+                    break;
+                };
+                let content_end = content_start + rel_end;
+                out.push_str(&raw[open_at..content_start]);
+                out.push_str("[redacted]");
+                out.push_str(&raw[content_end..=content_end]);
+                i = content_end + 1;
+            } else {
+                let end = raw[j..]
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .map(|offset| j + offset)
+                    .unwrap_or(raw.len());
+                out.push_str(&raw[open_at..j]);
+                out.push_str("[redacted]");
+                i = end;
+            }
+            continue;
+        }
+        if next_textarea == Some(open_at) {
+            out.push_str(&raw[i..open_at]);
+            let Some(rel_open) = raw[open_at..].find('>') else {
+                out.push_str(&raw[open_at..]);
+                break;
+            };
+            let open_end = open_at + rel_open + 1;
+            if raw[open_at..open_end].ends_with("/>") {
+                out.push_str(&raw[open_at..open_end]);
+                i = open_end;
+                continue;
+            }
+            if let Some(rel_close) = lower[open_end..].find("</textarea>") {
+                let close_start = open_end + rel_close;
+                out.push_str(&raw[open_at..open_end]);
+                out.push_str("[redacted]");
+                out.push_str(&raw[close_start..close_start + "</textarea>".len()]);
+                i = close_start + "</textarea>".len();
+            } else {
+                out.push_str(&raw[open_at..open_end]);
+                out.push_str("[redacted]");
+                i = raw.len();
+            }
+            continue;
+        }
+        out.push_str(&raw[i..]);
+        break;
+    }
+    out
+}
+
+fn find_value_attr(lower: &str, from: usize) -> Option<usize> {
+    let mut cursor = from;
+    while cursor < lower.len() {
+        let offset = lower[cursor..].find("value")?;
+        let at = cursor + offset;
+        let prev = lower[..at].chars().next_back();
+        let boundary = prev.is_none_or(|c| c.is_whitespace() || c == '<');
+        let after = at + 5;
+        if boundary {
+            let mut j = after;
+            let bytes = lower.as_bytes();
+            while j < lower.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                j += 1;
+            }
+            if j < lower.len() && bytes[j] == b'=' {
+                return Some(at);
+            }
+        }
+        cursor = after;
+    }
+    None
+}
+
 struct OperatorHandle {
     generation: u64,
     sender: Sender<Value>,
@@ -362,6 +596,10 @@ pub(crate) struct AnviRuntimeBrowserToolBackend<R: AnviSupervisorRuntime, L: Col
 {
     runtime: Arc<R>,
     launcher: Arc<L>,
+    /// `false` (production default) disables the legacy nested operator entry
+    /// and routes the main model to direct browser tools. Tests for the old
+    /// collaborative operator seam opt in with `with_operator_compat`.
+    operators_enabled: bool,
     operators: Arc<Mutex<HashMap<String, OperatorHandle>>>,
     workspace_cursors: Mutex<HashMap<String, u64>>,
     next_generation: AtomicU64,
@@ -374,10 +612,24 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
         Self {
             runtime,
             launcher,
+            operators_enabled: false,
             operators: Arc::new(Mutex::new(HashMap::new())),
             workspace_cursors: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_operator_compat(runtime: Arc<R>, launcher: Arc<L>) -> Self {
+        let mut backend = Self::new(runtime, launcher);
+        backend.operators_enabled = true;
+        backend
+    }
+
+    fn operator_disabled_error() -> String {
+        String::from(
+            "browser.operator.* 已停用：Anvi 主模型现在直接操作专属隔离浏览器页面，请改用 browser.open / browser.observe / browser.text / browser.html / browser.act / browser.close，不要等待或启动嵌套 browser-operator 子代理。",
+        )
     }
 
     fn session_from_args(&self, args: &Value) -> Result<BrowserSessionId, String> {
@@ -411,6 +663,20 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
             .ok_or_else(|| format!("缺少非空字符串参数 {key}"))
+    }
+
+    fn http_url(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        let lowered = trimmed.to_ascii_lowercase();
+        if !(lowered.starts_with("http://") || lowered.starts_with("https://")) {
+            return Err(String::from("浏览器只允许 http/https 地址"));
+        }
+        let parsed = crate::browser::parse_url(trimmed)
+            .map_err(|_| String::from("浏览器地址格式无效"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(String::from("浏览器只允许 http/https 地址"));
+        }
+        Ok(trimmed.to_string())
     }
 
     fn tab_id_for(&self, session: &BrowserSessionId) -> Option<String> {
@@ -452,6 +718,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
         session: &BrowserSessionId,
         tab_id: Option<String>,
         observation: &BrowserObservation,
+        prep: Option<&super::DirectLoginPreparation>,
     ) -> Value {
         let mut value = json!({
             "ok": true,
@@ -460,51 +727,130 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
             "url": redact_and_bound(&observation.url, 512),
             "title": redact_and_bound(&observation.title, 160),
             "textSummary": redact_and_bound(&observation.text_summary, 1_200),
+            "refs": observation.refs,
             "authState": observation.auth_state,
             "untrusted": true,
         });
         if let Some(refs) = &observation.refs_summary {
             value["refsSummary"] = json!(redact_and_bound(refs, 600));
         }
+        if let Some(document_id) = &observation.document_id {
+            value["documentId"] = json!(redact_and_bound(document_id, 64));
+        }
+        if let Some(snapshot_id) = &observation.snapshot_id {
+            value["snapshotId"] = json!(redact_and_bound(snapshot_id, 64));
+        }
+        if let Some(prep) = prep {
+            apply_login_preparation(&mut value, prep);
+        }
         value
     }
 
-    fn parse_act(args: &Value) -> Result<BrowserAct, String> {
+    fn optional_selector(args: &Value) -> Result<Option<String>, String> {
+        Ok(Self::optional_text(args, "selector")?
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty()))
+    }
+
+    fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(format!("参数 {key} 必须是布尔值")),
+        }
+    }
+
+    fn parse_target(args: &Value, action: &str, allow_point: bool) -> Result<ActTarget, String> {
+        if let Some(reference) = Self::optional_text(args, "ref")?
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+        {
+            return Ok(ActTarget::Ref { r#ref: reference });
+        }
+        if let Some(selector) = Self::optional_selector(args)? {
+            return Ok(ActTarget::Selector { selector });
+        }
+        if allow_point {
+            let x = args.get("x").and_then(Value::as_i64);
+            let y = args.get("y").and_then(Value::as_i64);
+            if let (Some(x), Some(y)) = (x, y) {
+                return Ok(ActTarget::Point { x, y });
+            }
+        }
+        Err(format!(
+            "browser.act {action} 需要 ref、selector{} 参数",
+            if allow_point { "、x/y" } else { "" }
+        ))
+    }
+
+    fn parse_fill_value(args: &Value) -> Result<FillValue, String> {
+        if let Some(checked) = Self::optional_bool(args, "checked")? {
+            return Ok(FillValue::Toggle { checked });
+        }
+        if let Some(option) = Self::optional_text(args, "option")?
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+        {
+            return Ok(FillValue::Select { option });
+        }
+        if let Some(text) = Self::optional_text(args, "text")? {
+            return Ok(FillValue::Text { value: text });
+        }
+        if let Some(value) = Self::optional_text(args, "value")? {
+            return Ok(FillValue::Text { value });
+        }
+        Err(String::from(
+            "browser.act fill 需要 text、option 或 checked 参数（凭证字段只能由宿主凭证代理填写）",
+        ))
+    }
+
+    fn parse_act(args: &Value) -> Result<ParsedBrowserAct, String> {
         let action = Self::required_text(args, "action")?;
         let timeout_ms = args
             .get("timeoutMs")
             .and_then(Value::as_u64)
             .map(|value| u32::try_from(value.min(u64::from(u32::MAX))).unwrap_or(u32::MAX));
         match action.as_str() {
-            "click" => Ok(BrowserAct::Click {
-                r#ref: Self::required_text(args, "ref")?,
-            }),
-            "fill" => {
-                let r#ref = Self::required_text(args, "ref")?;
-                let text = Self::optional_text(args, "text")?.ok_or_else(|| {
-                    "browser.act fill 需要 text 参数（凭证字段只能由宿主凭证代理填写）"
-                        .to_string()
-                })?;
-                // Credential-like refs or secret markers fail closed in
-                // `BrowserAct::validate_public` inside the state machine before
-                // reaching any broker; only plain non-secret text is accepted.
-                Ok(BrowserAct::Fill {
-                    r#ref,
-                    value: FillValue::Text { value: text },
-                })
+            "click" => Ok(ParsedBrowserAct::Act(BrowserAct::ClickTarget {
+                target: Self::parse_target(args, "click", true)?,
+            })),
+            "dblclick" | "double_click" => Ok(ParsedBrowserAct::Act(BrowserAct::DblClick {
+                target: Self::parse_target(args, "dblclick", false)?,
+            })),
+            "hover" => Ok(ParsedBrowserAct::Act(BrowserAct::Hover {
+                target: Self::parse_target(args, "hover", false)?,
+            })),
+            "fill" => Ok(ParsedBrowserAct::Act(BrowserAct::FillTarget {
+                target: Self::parse_target(args, "fill", false)?,
+                value: Self::parse_fill_value(args)?,
+            })),
+            "select" => {
+                let target = Self::parse_target(args, "select", false)?;
+                let option = Self::optional_text(args, "option")?
+                    .or(Self::optional_text(args, "text")?)
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| String::from("browser.act select 需要 option 或 text 参数"))?;
+                Ok(ParsedBrowserAct::Act(BrowserAct::FillTarget {
+                    target,
+                    value: FillValue::Select { option },
+                }))
             }
-            "press" => Ok(BrowserAct::Press {
-                key: Self::required_text(args, "text")?,
-            }),
+            "press" => {
+                let key = Self::optional_text(args, "key")?
+                    .or(Self::optional_text(args, "text")?)
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| String::from("browser.act press 需要 key 或 text 参数"))?;
+                Ok(ParsedBrowserAct::Act(BrowserAct::Press { key }))
+            }
             "scroll" => {
-                let direction = match args
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("down")
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
+                let raw_direction = Self::optional_text(args, "direction")?
+                    .or(Self::optional_text(args, "text")?)
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let direction = match raw_direction.as_str() {
                     "up" => ScrollDirection::Up,
                     "down" | "" => ScrollDirection::Down,
                     "left" => ScrollDirection::Left,
@@ -516,18 +862,49 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
                         ));
                     }
                 };
-                Ok(BrowserAct::Scroll {
+                let amount = args
+                    .get("amount")
+                    .and_then(Value::as_u64)
+                    .or_else(|| timeout_ms.map(u64::from))
+                    .map(|value| u32::try_from(value.min(10_000_000)).unwrap_or(10_000_000));
+                Ok(ParsedBrowserAct::Act(BrowserAct::Scroll {
                     direction,
-                    amount: timeout_ms,
-                })
+                    amount,
+                }))
             }
-            "navigate" => Ok(BrowserAct::Navigate {
-                url: Self::required_text(args, "url")?,
-            }),
-            "waitFor" | "wait_for" => Ok(BrowserAct::WaitFor {
-                condition: Self::required_text(args, "text")?,
-                timeout_ms,
-            }),
+            "navigate" => Ok(ParsedBrowserAct::Act(BrowserAct::Navigate {
+                url: Self::http_url(&Self::required_text(args, "url")?)?,
+            })),
+            "waitFor" | "wait_for" => {
+                let selector = Self::optional_selector(args)?;
+                let text = Self::optional_text(args, "text")?
+                    .or(Self::optional_text(args, "condition")?)
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty());
+                let url = Self::optional_text(args, "url")?
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty());
+                if selector.is_some() || url.is_some() {
+                    Ok(ParsedBrowserAct::Act(BrowserAct::WaitForTarget {
+                        selector,
+                        text,
+                        url,
+                        timeout_ms,
+                    }))
+                } else {
+                    let condition = text.ok_or_else(|| {
+                        String::from("browser.act waitFor 需要 text、condition、selector 或 url 参数")
+                    })?;
+                    Ok(ParsedBrowserAct::Act(BrowserAct::WaitFor {
+                        condition,
+                        timeout_ms,
+                    }))
+                }
+            }
+            "back" => Ok(ParsedBrowserAct::Act(BrowserAct::Back)),
+            "forward" => Ok(ParsedBrowserAct::Act(BrowserAct::Forward)),
+            "reload" => Ok(ParsedBrowserAct::Act(BrowserAct::Reload)),
+            "close" => Ok(ParsedBrowserAct::Close),
             other => Err(format!(
                 "不支持的浏览器动作：{}",
                 bound_text(other, 40)
@@ -769,10 +1146,21 @@ fn action_summary(action: &SupervisorAction) -> Value {
 }
 
 fn session_error(action: &str, error: SessionError) -> String {
-    format!(
-        "浏览器{action}失败：{}",
-        bound_text(&error.to_string(), MAX_ERROR_CHARS)
-    )
+    match &error {
+        SessionError::Broker(anvil_browser_session::BrokerError::Unavailable(_)) => format!(
+            "浏览器{action}失败：浏览器面板未打开或页面暂不可用，请让用户打开浏览器面板或稍后重试"
+        ),
+        SessionError::Broker(anvil_browser_session::BrokerError::TabClosed) => format!(
+            "浏览器{action}失败：Anvi 专属浏览器页面已关闭，请重新 browser.open"
+        ),
+        SessionError::Broker(anvil_browser_session::BrokerError::NotFound) => {
+            format!("浏览器{action}失败：会话还没有打开的页面，请先 browser.open")
+        }
+        _ => format!(
+            "浏览器{action}失败：{}",
+            bound_text(&error.to_string(), MAX_ERROR_CHARS)
+        ),
+    }
 }
 
 /// Workspace events that should wake a waiting supervisor: operator page
@@ -803,33 +1191,125 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
 {
     fn open(&self, args: &Value) -> Result<Value, String> {
         let session = self.session_from_args(args)?;
-        let url = Self::required_text(args, "url")?;
-        let outcome = self
+        let url = Self::http_url(&Self::required_text(args, "url")?)?;
+        let (outcome, prep) = self
             .runtime
-            .open(&session, &url)
+            .direct_open(&session, &url)
             .map_err(|error| session_error("打开页面", error))?;
         let tab_id = Some(outcome.tab.tab_id.clone()).filter(|id| !id.trim().is_empty());
-        Ok(self.observation_result(&session, tab_id, &outcome.observation))
+        Ok(self.observation_result(&session, tab_id, &outcome.observation, Some(&prep)))
     }
 
     fn observe(&self, args: &Value) -> Result<Value, String> {
         let session = self.session_from_args(args)?;
-        let observation = self
+        let (observation, prep) = self
             .runtime
-            .observe_current(&session)
+            .direct_observe(&session)
             .map_err(|error| session_error("观察页面", error))?;
         let tab_id = self.tab_id_for(&session);
-        Ok(self.observation_result(&session, tab_id, &observation))
+        Ok(self.observation_result(&session, tab_id, &observation, Some(&prep)))
+    }
+
+    fn text(&self, args: &Value) -> Result<Value, String> {
+        let session = self.session_from_args(args)?;
+        let selector = Self::optional_selector(args)?;
+        let (content, observation, prep) = self
+            .runtime
+            .direct_page_text(&session, selector.as_deref())
+            .map_err(|error| session_error("读取页面文本", error))?;
+        let max_chars = args
+            .get("maxChars")
+            .and_then(Value::as_u64)
+            .map(|value| usize::try_from(value).unwrap_or(MAX_BROWSER_TEXT_CHARS))
+            .unwrap_or(MAX_BROWSER_TEXT_CHARS)
+            .clamp(200, MAX_BROWSER_TEXT_CHARS);
+        let (text, content_truncated) = sanitize_text_content(&content.content, max_chars);
+        let truncated = content.truncated || content_truncated;
+        let mut value = json!({
+            "ok": true,
+            "sessionId": session.as_str(),
+            "tabId": self.tab_id_for(&session),
+            "url": redact_and_bound(&observation.url, 512),
+            "title": redact_and_bound(&observation.title, 160),
+            "text": text,
+            "truncated": truncated,
+            "chars": text.chars().count(),
+            "untrusted": true,
+        });
+        if let Some(selector) = selector {
+            value["selector"] = json!(bound_text(&selector, 512));
+        }
+        apply_login_preparation(&mut value, &prep);
+        Ok(value)
+    }
+
+    fn html(&self, args: &Value) -> Result<Value, String> {
+        let session = self.session_from_args(args)?;
+        let selector = Self::optional_selector(args)?;
+        let (content, observation, prep) = self
+            .runtime
+            .direct_page_html(&session, selector.as_deref())
+            .map_err(|error| session_error("读取页面 HTML", error))?;
+        let max_chars = args
+            .get("maxChars")
+            .and_then(Value::as_u64)
+            .map(|value| usize::try_from(value).unwrap_or(MAX_BROWSER_HTML_CHARS))
+            .unwrap_or(MAX_BROWSER_HTML_CHARS)
+            .clamp(200, MAX_BROWSER_HTML_CHARS);
+        let (html, content_truncated) = sanitize_html_content(&content.content, max_chars);
+        let truncated = content.truncated || content_truncated;
+        let mut value = json!({
+            "ok": true,
+            "sessionId": session.as_str(),
+            "tabId": self.tab_id_for(&session),
+            "url": redact_and_bound(&observation.url, 512),
+            "title": redact_and_bound(&observation.title, 160),
+            "html": html,
+            "truncated": truncated,
+            "chars": html.chars().count(),
+            "untrusted": true,
+        });
+        if let Some(selector) = selector {
+            value["selector"] = json!(bound_text(&selector, 512));
+        }
+        apply_login_preparation(&mut value, &prep);
+        Ok(value)
+    }
+
+    fn close(&self, args: &Value) -> Result<Value, String> {
+        let session = self.session_from_args(args)?;
+        let closed = self
+            .runtime
+            .direct_close(&session)
+            .map_err(|error| session_error("关闭页面", error))?;
+        Ok(json!({
+            "ok": true,
+            "sessionId": session.as_str(),
+            "action": "close",
+            "closed": closed,
+            "note": if closed {
+                "已关闭 Anvi 专属浏览器页面；下次 browser.open 会新建隔离页面。"
+            } else {
+                "当前没有打开的 Anvi 专属浏览器页面。"
+            },
+        }))
     }
 
     fn act(&self, args: &Value) -> Result<Value, String> {
         let session = self.session_from_args(args)?;
-        let act = Self::parse_act(args)?;
+        let parsed = Self::parse_act(args)?;
+        if matches!(parsed, ParsedBrowserAct::Close) {
+            return self.close(args);
+        }
+        let ParsedBrowserAct::Act(act) = parsed else {
+            unreachable!("close handled above")
+        };
         let kind = act.kind_name();
-        match self.runtime.act(&session, act) {
-            Ok(observation) => {
+        match self.runtime.direct_act(&session, act) {
+            Ok((observation, prep)) => {
                 let tab_id = self.tab_id_for(&session);
-                let mut value = self.observation_result(&session, tab_id, &observation);
+                let mut value =
+                    self.observation_result(&session, tab_id, &observation, Some(&prep));
                 value["action"] = json!(kind);
                 Ok(value)
             }
@@ -846,6 +1326,9 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
     }
 
     fn operator_start(&self, args: &Value) -> Result<Value, String> {
+        if !self.operators_enabled {
+            return Err(Self::operator_disabled_error());
+        }
         let session = self.session_from_args(args)?;
         let goal = Self::required_text(args, "goal")?;
         let url = Self::optional_text(args, "url")?
@@ -923,6 +1406,9 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
     }
 
     fn operator_send(&self, args: &Value) -> Result<Value, String> {
+        if !self.operators_enabled {
+            return Err(Self::operator_disabled_error());
+        }
         let session = self.session_from_args(args)?;
         let instruction = Self::optional_text(args, "instruction")?
             .map(|text| text.trim().to_string())
@@ -1024,6 +1510,9 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
     }
 
     fn operator_wait(&self, args: &Value) -> Result<Value, String> {
+        if !self.operators_enabled {
+            return Err(Self::operator_disabled_error());
+        }
         let session = self.session_from_args(args)?;
         // Local cursor advances across drained events (including progress-only
         // batches) so repeated waits never re-read the same flood.
@@ -1110,6 +1599,9 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
     }
 
     fn operator_stop(&self, args: &Value) -> Result<Value, String> {
+        if !self.operators_enabled {
+            return Err(Self::operator_disabled_error());
+        }
         let session = self.session_from_args(args)?;
         let reason = Self::optional_text(args, "reason")?
             .map(|text| text.trim().to_string())

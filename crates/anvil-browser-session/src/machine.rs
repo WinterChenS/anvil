@@ -1471,6 +1471,47 @@ fn validate_supervisor_command_ids(command: &SupervisorCommand) -> Result<(), Se
     Ok(())
 }
 
+use std::hash::{Hash, Hasher};
+
+fn hash_act_target<H: Hasher>(target: &crate::broker::ActTarget, hasher: &mut H) {
+    match target {
+        crate::broker::ActTarget::Ref { r#ref } => {
+            0u8.hash(hasher);
+            r#ref.hash(hasher);
+        }
+        crate::broker::ActTarget::Selector { selector } => {
+            1u8.hash(hasher);
+            selector.hash(hasher);
+        }
+        crate::broker::ActTarget::Text { text } => {
+            2u8.hash(hasher);
+            text.hash(hasher);
+        }
+        crate::broker::ActTarget::Point { x, y } => {
+            3u8.hash(hasher);
+            x.hash(hasher);
+            y.hash(hasher);
+        }
+    }
+}
+
+fn hash_fill_value<H: Hasher>(value: &FillValue, hasher: &mut H) {
+    match value {
+        FillValue::Text { value } => {
+            0u8.hash(hasher);
+            value.hash(hasher);
+        }
+        FillValue::Toggle { checked } => {
+            1u8.hash(hasher);
+            checked.hash(hasher);
+        }
+        FillValue::Select { option } => {
+            2u8.hash(hasher);
+            option.hash(hasher);
+        }
+    }
+}
+
 fn act_signature(act: &BrowserAct) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -1479,22 +1520,17 @@ fn act_signature(act: &BrowserAct) -> String {
     act.kind_name().hash(&mut hasher);
     match act {
         BrowserAct::Click { r#ref } => r#ref.hash(&mut hasher),
+        BrowserAct::ClickTarget { target } => hash_act_target(target, &mut hasher),
         BrowserAct::Fill { r#ref, value } => {
             r#ref.hash(&mut hasher);
-            match value {
-                FillValue::Text { value } => {
-                    0u8.hash(&mut hasher);
-                    value.hash(&mut hasher);
-                }
-                FillValue::Toggle { checked } => {
-                    1u8.hash(&mut hasher);
-                    checked.hash(&mut hasher);
-                }
-                FillValue::Select { option } => {
-                    2u8.hash(&mut hasher);
-                    option.hash(&mut hasher);
-                }
-            }
+            hash_fill_value(value, &mut hasher);
+        }
+        BrowserAct::FillTarget { target, value } => {
+            hash_act_target(target, &mut hasher);
+            hash_fill_value(value, &mut hasher);
+        }
+        BrowserAct::Hover { target } | BrowserAct::DblClick { target } => {
+            hash_act_target(target, &mut hasher);
         }
         BrowserAct::Press { key } => key.hash(&mut hasher),
         BrowserAct::Scroll { direction, amount } => {
@@ -1509,6 +1545,18 @@ fn act_signature(act: &BrowserAct) -> String {
             condition.hash(&mut hasher);
             timeout_ms.hash(&mut hasher);
         }
+        BrowserAct::WaitForTarget {
+            selector,
+            text,
+            url,
+            timeout_ms,
+        } => {
+            selector.hash(&mut hasher);
+            text.hash(&mut hasher);
+            url.hash(&mut hasher);
+            timeout_ms.hash(&mut hasher);
+        }
+        BrowserAct::Back | BrowserAct::Forward | BrowserAct::Reload => {}
     }
     format!("{}:{:016x}", act.kind_name(), hasher.finish())
 }
@@ -1728,6 +1776,80 @@ where
         let now = self.clock.now_ms();
         self.store_observation(session, &observation, now)?;
         Ok(observation)
+    }
+
+    /// Reads bounded visible page text through the broker for direct main-agent
+    /// tools. Does not mutate the session record beyond validating the session.
+    pub fn page_text(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<crate::broker::PageContent, SessionError> {
+        self.runtime_mut(session)?;
+        self.broker
+            .page_text(session, selector)
+            .map_err(SessionError::Broker)
+    }
+
+    /// Reads bounded page HTML through the broker for direct main-agent tools.
+    pub fn page_html(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<crate::broker::PageContent, SessionError> {
+        self.runtime_mut(session)?;
+        self.broker
+            .page_html(session, selector)
+            .map_err(SessionError::Broker)
+    }
+
+    /// Host-only saved-login auto-fill attempt for the direct main-agent path.
+    pub fn direct_auto_login(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<crate::broker::DirectAutoLoginOutcome, SessionError> {
+        self.runtime_mut(session)?;
+        self.broker
+            .direct_auto_login(session)
+            .map_err(SessionError::Broker)
+    }
+
+    /// Closes the owned page binding while keeping the session active so a
+    /// later `open_page` creates a fresh owned tab for the same session id.
+    /// Returns `true` when an owned tab/observation was cleared.
+    pub fn close_page(&mut self, session: &BrowserSessionId) -> Result<bool, SessionError> {
+        validate_id(session.as_str(), "session")?;
+        let now = self.clock.now_ms();
+        let had_page = match self.runtime_any(session) {
+            Ok(rt) => {
+                if rt.record.state == crate::broker::SessionState::Closed {
+                    return Ok(false);
+                }
+                let had = rt.record.tab.is_some() || rt.record.last_observation.is_some();
+                rt.record.tab = None;
+                rt.record.last_observation = None;
+                rt.record.last_url.clear();
+                rt.record.last_title.clear();
+                rt.record.updated_at = now;
+                if let Some(activation_id) = rt.active.clone() {
+                    finish_activation(
+                        rt,
+                        &activation_id,
+                        ActivationStatus::Stopped,
+                        now,
+                        WaitDisposition::Cancelled,
+                    );
+                }
+                had
+            }
+            Err(SessionError::UnknownSession(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        self.persist(session)?;
+        match self.broker.close(session) {
+            Ok(()) | Err(BrokerError::TabClosed) | Err(BrokerError::NotFound) => Ok(had_page),
+            Err(error) => Err(SessionError::Broker(error)),
+        }
     }
 
     fn store_observation(
@@ -2370,6 +2492,7 @@ where
                         title: title.clone(),
                         text_summary: text_summary.clone(),
                         refs_summary: refs_summary.clone(),
+                        refs: Vec::new(),
                         auth_state: auth,
                         document_id: None,
                         snapshot_id: None,
@@ -3399,6 +3522,26 @@ where
     ) -> Result<BrowserObservation, SessionError> {
         validate_id(session.as_str(), "session")?;
         act.validate_public().map_err(map_act_error)?;
+        if let Some(ref_id) = match &act {
+            BrowserAct::Fill { r#ref, .. } => Some(r#ref.as_str()),
+            BrowserAct::FillTarget {
+                target: crate::broker::ActTarget::Ref { r#ref },
+                ..
+            } => Some(r#ref.as_str()),
+            _ => None,
+        } {
+            let rt = self.runtime_any(session)?;
+            if rt
+                .record
+                .last_observation
+                .as_ref()
+                .is_some_and(|observation| observation.ref_is_credential_input(ref_id))
+            {
+                return Err(SessionError::InvalidPayload(
+                    "credential fields must be filled by the host credential broker".into(),
+                ));
+            }
+        }
         let now = self.clock.now_ms();
         let expires_at = now.saturating_add(self.wait_timeout_ms);
         let (activation_id, task_id, untrusted, scope_key) = {

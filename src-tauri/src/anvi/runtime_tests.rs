@@ -13,9 +13,10 @@ use anvil_browser_session::protocol::{
     PageAuthState, RequestId, RiskClass, SupervisorCommand,
 };
 use anvil_browser_session::{
-    BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation, BrowserSessionId,
-    BrowserSessionStore, BrowserTabBinding, CredentialFillRequest, CredentialState, FillOutcome,
-    OpenOutcome, ScrollDirection, SessionClock, SessionError,
+    BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation,
+    BrowserObservationRef, BrowserSessionId, BrowserSessionStore, BrowserTabBinding,
+    CredentialFillRequest, CredentialState, DirectAutoLoginOutcome, DirectLoginPage, FillOutcome,
+    OpenOutcome, PageContent, ScrollDirection, SessionClock, SessionError,
 };
 
 use super::{
@@ -66,11 +67,20 @@ struct FakeState {
     next_tab: u64,
     open_calls: u64,
     fresh_tabs: u64,
+    close_calls: u64,
     acts: Vec<String>,
+    act_summaries: Vec<String>,
     credential_requests: Vec<CredentialFillRequest>,
     fill_outcomes: VecDeque<FillOutcome>,
     observation: BrowserObservation,
     last_fill_outcome: Option<FillOutcome>,
+    text_content: String,
+    html_content: String,
+    text_truncated: bool,
+    html_truncated: bool,
+    direct_login_outcomes: VecDeque<DirectAutoLoginOutcome>,
+    direct_login_errors: VecDeque<BrokerError>,
+    direct_login_calls: u64,
 }
 
 #[derive(Clone)]
@@ -86,11 +96,20 @@ impl FakeBrowserBroker {
                 next_tab: 0,
                 open_calls: 0,
                 fresh_tabs: 0,
+                close_calls: 0,
                 acts: Vec::new(),
+                act_summaries: Vec::new(),
                 credential_requests: Vec::new(),
                 fill_outcomes: VecDeque::new(),
                 observation: fake_observation(url),
                 last_fill_outcome: None,
+                text_content: String::from("qa visible page text"),
+                html_content: String::from("<main>qa page</main>"),
+                text_truncated: false,
+                html_truncated: false,
+                direct_login_outcomes: VecDeque::new(),
+                direct_login_errors: VecDeque::new(),
+                direct_login_calls: 0,
             })),
         }
     }
@@ -122,6 +141,42 @@ impl FakeBrowserBroker {
     fn push_fill_outcome(&self, outcome: FillOutcome) {
         self.lock().fill_outcomes.push_back(outcome);
     }
+
+    fn close_calls(&self) -> u64 {
+        self.lock().close_calls
+    }
+
+    fn act_summaries(&self) -> Vec<String> {
+        self.lock().act_summaries.clone()
+    }
+
+    fn set_text(&self, content: &str, truncated: bool) {
+        let mut state = self.lock();
+        state.text_content = content.into();
+        state.text_truncated = truncated;
+    }
+
+    fn set_html(&self, content: &str, truncated: bool) {
+        let mut state = self.lock();
+        state.html_content = content.into();
+        state.html_truncated = truncated;
+    }
+
+    fn set_observation(&self, observation: BrowserObservation) {
+        self.lock().observation = observation;
+    }
+
+    fn push_direct_login_outcome(&self, outcome: DirectAutoLoginOutcome) {
+        self.lock().direct_login_outcomes.push_back(outcome);
+    }
+
+    fn push_direct_login_error(&self, error: BrokerError) {
+        self.lock().direct_login_errors.push_back(error);
+    }
+
+    fn direct_login_calls(&self) -> u64 {
+        self.lock().direct_login_calls
+    }
 }
 
 fn fake_observation(url: &str) -> BrowserObservation {
@@ -130,6 +185,7 @@ fn fake_observation(url: &str) -> BrowserObservation {
         title: "Example page".into(),
         text_summary: "qa example text".into(),
         refs_summary: Some("@1 button \"Go\"".into()),
+        refs: Vec::new(),
         auth_state: PageAuthState::None,
         document_id: Some("doc-1".into()),
         snapshot_id: Some("7".into()),
@@ -184,7 +240,58 @@ impl BrowserBroker for FakeBrowserBroker {
             return Err(BrokerError::TabClosed);
         }
         state.acts.push(act.kind_name().to_string());
+        state.act_summaries.push(act.args_summary());
         Ok(state.observation.clone())
+    }
+
+    fn page_text(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        let state = self.lock();
+        if !state.pages.contains_key(session.as_str()) {
+            return Err(BrokerError::TabClosed);
+        }
+        Ok(PageContent {
+            content: state.text_content.clone(),
+            truncated: state.text_truncated,
+            selector: selector.map(str::to_string),
+        })
+    }
+
+    fn page_html(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        let state = self.lock();
+        if !state.pages.contains_key(session.as_str()) {
+            return Err(BrokerError::TabClosed);
+        }
+        Ok(PageContent {
+            content: state.html_content.clone(),
+            truncated: state.html_truncated,
+            selector: selector.map(str::to_string),
+        })
+    }
+
+    fn direct_auto_login(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<DirectAutoLoginOutcome, BrokerError> {
+        let mut state = self.lock();
+        if !state.pages.contains_key(session.as_str()) {
+            return Err(BrokerError::TabClosed);
+        }
+        state.direct_login_calls += 1;
+        if let Some(error) = state.direct_login_errors.pop_front() {
+            return Err(error);
+        }
+        Ok(state
+            .direct_login_outcomes
+            .pop_front()
+            .unwrap_or(DirectAutoLoginOutcome::NotLogin))
     }
 
     fn inject_credential_fill(
@@ -212,7 +319,9 @@ impl BrowserBroker for FakeBrowserBroker {
     }
 
     fn close(&mut self, session: &BrowserSessionId) -> Result<(), BrokerError> {
-        self.lock().pages.remove(session.as_str());
+        let mut state = self.lock();
+        state.close_calls += 1;
+        state.pages.remove(session.as_str());
         Ok(())
     }
 
@@ -1494,7 +1603,7 @@ fn tool_backend_services_browser_and_operator_tools_against_real_runtime() {
     let broker = FakeBrowserBroker::new("https://example.test/a");
     let runtime = make_runtime(&dir, broker.clone(), &clock, None);
     let launcher = FakeCollaborativeLauncher::with_question();
-    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let backend = AnviRuntimeBrowserToolBackend::with_operator_compat(runtime.clone(), launcher.clone());
 
     // browser.open returns the bounded public observation shape.
     let opened = backend
@@ -1668,7 +1777,7 @@ fn tool_backend_operator_send_maps_auth_decision_and_missing_auth_is_visible() {
     let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
     let runtime = make_runtime(&dir, broker.clone(), &clock, None);
     let launcher = FakeCollaborativeLauncher::with_auth_required();
-    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let backend = AnviRuntimeBrowserToolBackend::with_operator_compat(runtime.clone(), launcher.clone());
 
     let started = backend
         .operator_start(&serde_json::json!({
@@ -1904,7 +2013,7 @@ fn tool_backend_operator_wait_skips_progress_only_floods_and_advances_cursor() {
     let broker = FakeBrowserBroker::new("https://example.test/page");
     let runtime = make_runtime(&dir, broker.clone(), &clock, None);
     let launcher = FakeCollaborativeLauncher::with_progress_only(12);
-    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let backend = AnviRuntimeBrowserToolBackend::with_operator_compat(runtime.clone(), launcher.clone());
     let started = backend
         .operator_start(&serde_json::json!({
             "goal": "inspect page",
@@ -1996,7 +2105,7 @@ fn tool_backend_operator_wait_returns_on_meaningful_event_after_skipping_progres
     let broker = FakeBrowserBroker::new("https://example.test/page");
     let runtime = make_runtime(&dir, broker.clone(), &clock, None);
     let launcher = FakeCollaborativeLauncher::with_delayed_page_report(10, 400);
-    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let backend = AnviRuntimeBrowserToolBackend::with_operator_compat(runtime.clone(), launcher.clone());
     let started = backend
         .operator_start(&serde_json::json!({
             "goal": "inspect page",
@@ -2076,7 +2185,7 @@ fn tool_backend_stop_active_operators_keeps_page_and_allows_same_tab_restart() {
     let broker = FakeBrowserBroker::new("https://example.test/page");
     let runtime = make_runtime(&dir, broker.clone(), &clock, None);
     let launcher = FakeCollaborativeLauncher::with_progress_only(4);
-    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+    let backend = AnviRuntimeBrowserToolBackend::with_operator_compat(runtime.clone(), launcher.clone());
     let started = backend
         .operator_start(&serde_json::json!({
             "goal": "inspect page",
@@ -2321,5 +2430,485 @@ fn runtime_card_sink_fires_only_for_missing_credentials_and_stays_value_free() {
     )
     .expect("serialize");
     assert!(!events_text.contains(sentinel));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ───────────────── Direct main-agent browser tools (BROWSER-DIRECT-01) ─────────────────
+
+fn direct_page_observation(url: &str) -> BrowserObservation {
+    let mut observation = fake_observation(url);
+    observation.url = url.into();
+    observation.title = "Example Page".into();
+    observation.text_summary = "qa example text".into();
+    observation.refs = vec![
+        BrowserObservationRef {
+            ref_id: "@1".into(),
+            tag: "input".into(),
+            role: "textbox".into(),
+            name: "Search".into(),
+            kind: "text".into(),
+            visible: true,
+            disabled: false,
+            checked: None,
+            selected: None,
+        },
+        BrowserObservationRef {
+            ref_id: "@2".into(),
+            tag: "input".into(),
+            role: "textbox".into(),
+            name: "password".into(),
+            kind: "password".into(),
+            visible: true,
+            disabled: false,
+            checked: None,
+            selected: None,
+        },
+        BrowserObservationRef {
+            ref_id: "@3".into(),
+            tag: "input".into(),
+            role: "checkbox".into(),
+            name: "Remember".into(),
+            kind: "checkbox".into(),
+            visible: true,
+            disabled: false,
+            checked: Some(false),
+            selected: None,
+        },
+    ];
+    observation
+}
+
+fn direct_login_observation(url: &str, document_id: &str) -> BrowserObservation {
+    let mut observation = fake_observation(url);
+    observation.url = url.into();
+    observation.title = "Sign in".into();
+    observation.text_summary = "login form".into();
+    observation.auth_state = PageAuthState::LoginDetected;
+    observation.document_id = Some(document_id.into());
+    observation.snapshot_id = Some(format!("snap-{document_id}"));
+    observation.refs_summary = Some("@1 textbox \"Phone\"\n@2 textbox \"Password\"".into());
+    observation.refs = vec![
+        BrowserObservationRef {
+            ref_id: "@1".into(),
+            tag: "input".into(),
+            role: "textbox".into(),
+            name: "Phone".into(),
+            kind: "tel".into(),
+            visible: true,
+            disabled: false,
+            checked: None,
+            selected: None,
+        },
+        BrowserObservationRef {
+            ref_id: "@2".into(),
+            tag: "input".into(),
+            role: "textbox".into(),
+            name: "Password".into(),
+            kind: "password".into(),
+            visible: true,
+            disabled: false,
+            checked: None,
+            selected: None,
+        },
+    ];
+    observation
+}
+
+#[test]
+fn tool_backend_direct_browser_tools_cover_text_html_actions_limits_and_operator_disable() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("direct-tools");
+    let clock = TestClock::new(20_000);
+    let broker = FakeBrowserBroker::new("https://example.test/page");
+    broker.set_observation(direct_page_observation("https://example.test/page"));
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let launcher = FakeCollaborativeLauncher::with_progress_only(0);
+    let backend = AnviRuntimeBrowserToolBackend::new(runtime.clone(), launcher.clone());
+
+    // Production default: nested operator entry is disabled with clear guidance.
+    for (name, result) in [
+        ("start", backend.operator_start(&serde_json::json!({ "goal": "x" }))),
+        ("send", backend.operator_send(&serde_json::json!({ "instruction": "x" }))),
+        ("wait", backend.operator_wait(&serde_json::json!({ "timeoutMs": 0 }))),
+        ("stop", backend.operator_stop(&serde_json::json!({}))),
+    ] {
+        let error = result.expect_err("browser.operator.* must be disabled");
+        assert!(error.contains("已停用"), "{name}: {error}");
+        assert!(error.contains("browser.open"), "{name}: {error}");
+        assert!(error.contains("browser.text"), "{name}: {error}");
+    }
+    assert!(launcher.launches().is_empty(), "no nested operator launched");
+
+    // Direct browser tools only accept http/https URLs.
+    for bad_url in ["file:///tmp/page.html", "about:blank", "javascript:alert(1)"] {
+        let error = backend
+            .open(&serde_json::json!({ "url": bad_url }))
+            .expect_err("non-http open rejected");
+        assert!(error.contains("http/https"), "{bad_url}: {error}");
+        let error = backend
+            .act(&serde_json::json!({ "action": "navigate", "url": bad_url }))
+            .expect_err("non-http navigate rejected");
+        assert!(error.contains("http/https"), "{bad_url}: {error}");
+    }
+
+    // Direct open/observe return structured, value-free refs.
+    let opened = backend
+        .open(&serde_json::json!({ "url": "https://example.test/page" }))
+        .expect("open");
+    assert_eq!(opened["ok"], serde_json::json!(true));
+    assert_eq!(opened["tabId"], serde_json::json!("t1"));
+    assert_eq!(opened["untrusted"], serde_json::json!(true));
+    let refs = opened["refs"].as_array().expect("structured refs");
+    assert_eq!(refs.len(), 3);
+    assert_eq!(refs[0]["ref"], serde_json::json!("@1"));
+    assert_eq!(refs[0]["role"], serde_json::json!("textbox"));
+    assert_eq!(refs[0]["name"], serde_json::json!("Search"));
+    assert_eq!(refs[0]["type"], serde_json::json!("text"));
+    assert_eq!(refs[0]["visible"], serde_json::json!(true));
+    assert_eq!(refs[2]["checked"], serde_json::json!(false));
+    assert!(refs[0].get("value").is_none());
+    let observed = backend.observe(&serde_json::json!({})).expect("observe");
+    assert_eq!(observed["sessionId"], serde_json::json!("default"));
+    assert_eq!(observed["refs"].as_array().map(Vec::len), Some(3));
+    assert_eq!(observed["authState"], serde_json::json!("none"));
+
+    // Long visible text is returned bounded (12k chars) and marked truncated.
+    let long_text: String = (0..500)
+        .map(|index| format!("log-row-{index:04}: synthetic page result\n"))
+        .collect();
+    broker.set_text(&long_text, false);
+    let text = backend
+        .text(&serde_json::json!({}))
+        .expect("direct text");
+    assert_eq!(text["ok"], serde_json::json!(true));
+    assert_eq!(text["untrusted"], serde_json::json!(true));
+    assert_eq!(text["truncated"], serde_json::json!(true));
+    let body = text["text"].as_str().expect("text body");
+    assert!(body.chars().count() <= 12_000, "{}", body.chars().count());
+    assert!(body.contains("log-row-0000"));
+    assert!(body.contains("log-row-0300"), "long logs must remain readable");
+    let small_text = backend
+        .text(&serde_json::json!({ "selector": "#log", "maxChars": 500 }))
+        .expect("selector text");
+    assert_eq!(small_text["selector"], serde_json::json!("#log"));
+    assert_eq!(small_text["truncated"], serde_json::json!(true));
+    assert!(small_text["text"].as_str().unwrap().chars().count() <= 500);
+
+    // HTML is bounded, untrusted and redacts form values/textarea contents and
+    // fence-like markers.
+    let long_html = format!(
+        "<main><input name=\"title\" value=\"html-value-sentinel\"><textarea>html-textarea-sentinel</textarea><script>const x = \"untrusted-content\";</script>{}</main>",
+        "x".repeat(10_000)
+    );
+    broker.set_html(&long_html, false);
+    let html = backend.html(&serde_json::json!({})).expect("direct html");
+    assert_eq!(html["ok"], serde_json::json!(true));
+    assert_eq!(html["untrusted"], serde_json::json!(true));
+    assert_eq!(html["truncated"], serde_json::json!(true));
+    let body = html["html"].as_str().expect("html body");
+    assert!(body.chars().count() <= 8_000, "{}", body.chars().count());
+    assert!(body.contains("<main>"), "{body}");
+    assert!(body.contains("value=\"[redacted]\""), "{body}");
+    assert!(!body.contains("html-value-sentinel"), "{body}");
+    assert!(!body.contains("html-textarea-sentinel"), "{body}");
+    assert!(body.contains("untrusted-page-content"), "{body}");
+    assert!(!body.contains("untrusted-content\""), "{body}");
+    let small_html = backend
+        .html(&serde_json::json!({ "selector": "main", "maxChars": 300 }))
+        .expect("selector html");
+    assert_eq!(small_html["selector"], serde_json::json!("main"));
+    assert_eq!(small_html["truncated"], serde_json::json!(true));
+
+    // Direct actions map to the bound bridge step/action families.
+    let click = backend
+        .act(&serde_json::json!({ "action": "click", "ref": "@1" }))
+        .expect("click ref");
+    assert_eq!(click["action"], serde_json::json!("click"));
+    backend
+        .act(&serde_json::json!({ "action": "click", "selector": "#go" }))
+        .expect("click selector");
+    backend
+        .act(&serde_json::json!({ "action": "click", "x": 12, "y": 34 }))
+        .expect("click point");
+    backend
+        .act(&serde_json::json!({ "action": "hover", "ref": "@1" }))
+        .expect("hover");
+    backend
+        .act(&serde_json::json!({ "action": "dblclick", "selector": ".row" }))
+        .expect("dblclick");
+    let fill_text = backend
+        .act(&serde_json::json!({ "action": "fill", "selector": "#search", "text": "hello" }))
+        .expect("fill text");
+    assert_eq!(fill_text["action"], serde_json::json!("fill"));
+    backend
+        .act(&serde_json::json!({ "action": "select", "selector": "select#lang", "option": "中文" }))
+        .expect("select option");
+    let toggle = backend
+        .act(&serde_json::json!({ "action": "fill", "ref": "@3", "checked": true }))
+        .expect("toggle fill");
+    assert_eq!(toggle["action"], serde_json::json!("fill"));
+    backend
+        .act(&serde_json::json!({ "action": "press", "key": "Enter" }))
+        .expect("press");
+    backend
+        .act(&serde_json::json!({ "action": "scroll", "direction": "up", "amount": 300 }))
+        .expect("scroll");
+    backend
+        .act(&serde_json::json!({ "action": "waitFor", "text": "Loaded", "timeoutMs": 2000 }))
+        .expect("waitFor text");
+    backend
+        .act(&serde_json::json!({ "action": "waitFor", "selector": ".done" }))
+        .expect("waitFor selector");
+    backend
+        .act(&serde_json::json!({ "action": "navigate", "url": "https://example.test/next" }))
+        .expect("navigate");
+    backend
+        .act(&serde_json::json!({ "action": "back" }))
+        .expect("back");
+    backend
+        .act(&serde_json::json!({ "action": "forward" }))
+        .expect("forward");
+    backend
+        .act(&serde_json::json!({ "action": "reload" }))
+        .expect("reload");
+
+    let summaries = broker.act_summaries();
+    assert!(summaries.len() >= 15, "{summaries:?}");
+    assert!(summaries.iter().any(|summary| summary == "click ref=@1"));
+    assert!(summaries.iter().any(|summary| summary == "click selector=#go"));
+    assert!(summaries.iter().any(|summary| summary == "click x=12 y=34"));
+    assert!(summaries.iter().any(|summary| summary == "hover ref=@1"));
+    assert!(summaries.iter().any(|summary| summary == "dblclick selector=.row"));
+    assert!(summaries.iter().any(|summary| summary == "fill selector=#search text=<redacted>"));
+    assert!(summaries.iter().any(|summary| summary == "fill selector=select#lang select=<redacted>"));
+    assert!(summaries.iter().any(|summary| summary == "fill ref=@3 toggle=true"));
+    assert!(summaries.iter().any(|summary| summary == "press key=Enter"));
+    assert!(summaries.iter().any(|summary| summary.contains("scroll Up amount=Some(300)")));
+    assert!(summaries.iter().any(|summary| summary.contains("wait_for condition=Loaded")));
+    assert!(summaries.iter().any(|summary| summary.contains("wait_for selector=")));
+    assert!(summaries.iter().any(|summary| summary.contains("navigate url=https://example.test/next")));
+    assert_eq!(summaries.iter().filter(|summary| *summary == "back").count(), 1);
+    assert_eq!(summaries.iter().filter(|summary| *summary == "forward").count(), 1);
+    assert_eq!(summaries.iter().filter(|summary| *summary == "reload").count(), 1);
+
+    // Credential fields / secret-like values fail closed before the broker.
+    let before = broker.acts().len();
+    let credential_ref = backend
+        .act(&serde_json::json!({ "action": "fill", "ref": "@2", "text": "typed" }))
+        .expect_err("credential ref fill rejected");
+    assert!(credential_ref.contains("credential") || credential_ref.contains("凭证"), "{credential_ref}");
+    let credential_selector = backend
+        .act(&serde_json::json!({ "action": "fill", "selector": "input[type=password]", "text": "typed" }))
+        .expect_err("credential selector fill rejected");
+    assert!(credential_selector.contains("credential") || credential_selector.contains("凭证"), "{credential_selector}");
+    let secret_value = backend
+        .act(&serde_json::json!({ "action": "fill", "selector": "#search", "text": "token=abc123" }))
+        .expect_err("secret-like value rejected");
+    assert!(secret_value.contains("credential") || secret_value.contains("凭证"), "{secret_value}");
+    assert_eq!(broker.acts().len(), before, "rejected fills never reach the broker");
+
+    // Explicit close closes the owned binding; a later open creates a new tab.
+    let closed = backend.close(&serde_json::json!({})).expect("close");
+    assert_eq!(closed["closed"], serde_json::json!(true));
+    assert_eq!(broker.close_calls(), 1);
+    let after_close = backend.observe(&serde_json::json!({}));
+    assert!(after_close.is_err(), "{after_close:?}");
+    let error = after_close.expect_err("closed page observe fails");
+    assert!(error.contains("已关闭"), "{error}");
+    assert!(!error.contains("broker unavailable"), "{error}");
+    let reopened = backend
+        .open(&serde_json::json!({ "url": "https://example.test/next" }))
+        .expect("reopen");
+    assert_eq!(reopened["tabId"], serde_json::json!("t2"));
+    assert_eq!(broker.fresh_tabs(), 2);
+    assert_eq!(broker.open_calls(), 2);
+
+    // browser.act action close maps to the same explicit close path.
+    let closed_via_act = backend
+        .act(&serde_json::json!({ "action": "close" }))
+        .expect("act close");
+    assert_eq!(closed_via_act["closed"], serde_json::json!(true));
+    assert_eq!(broker.close_calls(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_browser_login_autofill_and_missing_credential_card_are_value_free() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("direct-login");
+    let clock = TestClock::new(21_000);
+    let broker = FakeBrowserBroker::new("https://accounts.example.test/signin");
+    broker.set_observation(direct_login_observation(
+        "https://accounts.example.test/signin",
+        "doc-login-1",
+    ));
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let sink = Arc::new(RecordingCardSink {
+        requests: Mutex::new(Vec::new()),
+    });
+    runtime.set_collaborative_credential_card_sink(sink.clone());
+    let backend = AnviRuntimeBrowserToolBackend::new(
+        runtime.clone(),
+        FakeCollaborativeLauncher::with_progress_only(0),
+    );
+    let secret_sentinel = "synthetic-direct-secret-42";
+
+    // Saved credentials: host fills once per document; only field keys surface.
+    broker.push_direct_login_outcome(DirectAutoLoginOutcome::Filled {
+        fields: vec!["phone".into(), "password".into()],
+    });
+    let opened = backend
+        .open(&serde_json::json!({ "url": "https://accounts.example.test/signin" }))
+        .expect("open login");
+    assert_eq!(
+        opened["credentialsAutoFilled"],
+        serde_json::json!(["phone", "password"])
+    );
+    let note = opened["note"].as_str().unwrap_or_default();
+    assert!(note.contains("自动填写"), "{note}");
+    assert!(note.contains("不会显示给你"), "{note}");
+    assert_eq!(broker.direct_login_calls(), 1);
+    let serialized = opened.to_string();
+    assert!(!serialized.contains(secret_sentinel));
+    assert!(serialized.contains("credentialsAutoFilled"));
+    assert!(!serialized.contains("\"value\""));
+
+    // Same document is never auto-filled repeatedly.
+    let second = backend.observe(&serde_json::json!({})).expect("observe again");
+    assert_eq!(broker.direct_login_calls(), 1);
+    assert!(second.get("credentialsAutoFilled").is_none());
+
+    // Missing credentials request one real trusted card with value-free fields.
+    broker.set_observation(direct_login_observation(
+        "https://accounts.example.test/signin",
+        "doc-login-2",
+    ));
+    let fields = login_fields();
+    broker.push_direct_login_outcome(DirectAutoLoginOutcome::Missing {
+        page: DirectLoginPage {
+            origin: ORIGIN.into(),
+            display_site: "accounts.example.test".into(),
+            fields: fields.clone(),
+        },
+    });
+    let card_result = backend.observe(&serde_json::json!({})).expect("missing observe");
+    assert_eq!(card_result["credentialCardRequested"], serde_json::json!(true));
+    assert!(
+        card_result["note"].as_str().unwrap_or_default().contains("凭证卡"),
+        "{card_result}"
+    );
+    let requests = sink.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].origin, ORIGIN);
+    assert!(requests[0].request_id.as_str().starts_with("direct-"));
+    assert_eq!(requests[0].fields.len(), 2);
+    assert!(requests[0].fields[1].secret);
+    let request_debug = format!("{:?}", requests[0]);
+    assert!(!request_debug.contains(secret_sentinel));
+
+    // A repeated missing observation reuses the deterministic card request id.
+    broker.push_direct_login_outcome(DirectAutoLoginOutcome::Missing {
+        page: DirectLoginPage {
+            origin: ORIGIN.into(),
+            display_site: "accounts.example.test".into(),
+            fields,
+        },
+    });
+    let repeated = backend.observe(&serde_json::json!({})).expect("repeat missing");
+    assert_eq!(repeated["credentialCardRequested"], serde_json::json!(true));
+    let requests = sink.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].request_id, requests[1].request_id);
+
+    // Verification/captcha page never auto-fills or creates a card.
+    broker.set_observation(direct_login_observation(
+        "https://accounts.example.test/signin",
+        "doc-login-3",
+    ));
+    broker.push_direct_login_outcome(DirectAutoLoginOutcome::VerificationRequired { fields: None });
+    let verification = backend.observe(&serde_json::json!({})).expect("verification");
+    assert_eq!(verification["loginStatus"], serde_json::json!("verification_required"));
+    assert!(verification.get("credentialCardRequested").is_none());
+    assert_eq!(sink.requests.lock().unwrap().len(), 2);
+
+    // Rejected saved credential: no re-prompt card, value-free guidance only.
+    broker.set_observation(direct_login_observation(
+        "https://accounts.example.test/signin",
+        "doc-login-4",
+    ));
+    broker.push_direct_login_outcome(DirectAutoLoginOutcome::Rejected);
+    let rejected = backend.observe(&serde_json::json!({})).expect("rejected");
+    assert_eq!(rejected["loginStatus"], serde_json::json!("rejected"));
+    assert!(rejected.get("credentialCardRequested").is_none());
+    assert_eq!(sink.requests.lock().unwrap().len(), 2);
+
+    // Auto-fill broker failure becomes safe structured guidance, not a raw
+    // English broker error and never a credential card.
+    broker.set_observation(direct_login_observation(
+        "https://accounts.example.test/signin",
+        "doc-login-5",
+    ));
+    broker.push_direct_login_error(BrokerError::unavailable("browser panel is not open"));
+    let unavailable = backend.observe(&serde_json::json!({})).expect("unavailable observe");
+    assert_eq!(unavailable["loginStatus"], serde_json::json!("unavailable"));
+    let note = unavailable["note"].as_str().unwrap_or_default();
+    assert!(note.contains("浏览器面板"), "{note}");
+    assert!(!note.contains("broker unavailable"), "{note}");
+    assert_eq!(sink.requests.lock().unwrap().len(), 2);
+
+    // Workspace events stay value-free and mark direct-browser auth metadata.
+    let events = runtime.workspace_events_since(0, 200).expect("events");
+    let events_text = serde_json::to_string(&events).expect("events json");
+    assert!(!events_text.contains(secret_sentinel));
+    assert!(events_text.contains("direct_browser"), "{events_text}");
+    assert!(events_text.contains("ask_user_for_credentials"), "{events_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_browser_reuses_owned_tab_across_calls_and_close_requires_new_open() {
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    use super::tool_backend::AnviRuntimeBrowserToolBackend;
+    let dir = scratch("direct-tab");
+    let clock = TestClock::new(22_000);
+    let broker = FakeBrowserBroker::new("https://example.test/a");
+    broker.set_observation(direct_page_observation("https://example.test/a"));
+    let runtime = make_runtime(&dir, broker.clone(), &clock, None);
+    let backend = AnviRuntimeBrowserToolBackend::new(
+        runtime.clone(),
+        FakeCollaborativeLauncher::with_progress_only(0),
+    );
+
+    let first = backend
+        .open(&serde_json::json!({ "url": "https://example.test/a" }))
+        .expect("open a");
+    assert_eq!(first["tabId"], serde_json::json!("t1"));
+    let second = backend
+        .open(&serde_json::json!({ "url": "https://example.test/b" }))
+        .expect("open b reuses tab");
+    assert_eq!(second["tabId"], serde_json::json!("t1"));
+    assert_eq!(broker.fresh_tabs(), 1, "same owned tab reused");
+
+    // A lost live binding fails safely; the next open creates one new tab.
+    broker.forget_live_pages();
+    let lost = backend.observe(&serde_json::json!({}));
+    assert!(lost.is_err(), "{lost:?}");
+    let recovered = backend
+        .open(&serde_json::json!({ "url": "https://example.test/b" }))
+        .expect("reopen after loss");
+    assert_eq!(recovered["tabId"], serde_json::json!("t2"));
+    assert_eq!(broker.fresh_tabs(), 2);
+
+    // Explicit close keeps the session active so the next open creates a new tab.
+    let closed = backend.close(&serde_json::json!({})).expect("close");
+    assert_eq!(closed["closed"], serde_json::json!(true));
+    let again = backend
+        .open(&serde_json::json!({ "url": "https://example.test/b" }))
+        .expect("open after close");
+    assert_eq!(again["tabId"], serde_json::json!("t3"));
+    assert_eq!(broker.fresh_tabs(), 3);
+    assert_eq!(broker.open_calls(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }

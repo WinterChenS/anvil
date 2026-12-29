@@ -56,6 +56,49 @@ pub use gate::{AnviActionGate, PolicyApprovalResolution, SharedActionGate};
 pub use operator_bridge::AnviBrowserControl;
 pub use store::{MAX_WORKSPACE_SESSIONS, SESSIONS_FILE, WorkspaceBrowserSessionStore};
 
+/// Outcome status of one direct-path saved-login preparation step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectLoginStatus {
+    /// Saved credentials were injected by the host; only field keys are exposed.
+    Filled,
+    /// No usable saved credential; a trusted credential card was requested.
+    CardRequested,
+    /// Page requires captcha / secondary verification; nothing was filled.
+    VerificationRequired,
+    /// Saved credential was structurally rejected / unmatched; no card created.
+    Rejected,
+    /// Auto-fill or card UI is temporarily unavailable; safe retry guidance.
+    Unavailable,
+}
+
+/// Value-free summary of the host login preparation performed before/with one
+/// direct browser tool call. Never contains credential values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DirectLoginPreparation {
+    pub(crate) status: Option<DirectLoginStatus>,
+    pub(crate) auto_filled: Vec<String>,
+    pub(crate) card_requested: bool,
+    pub(crate) card_request_id: Option<String>,
+    pub(crate) note: Option<String>,
+}
+
+impl DirectLoginPreparation {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.status.is_none() && self.auto_filled.is_empty() && !self.card_requested && self.note.is_none()
+    }
+}
+
+/// Deterministic, valid request id for a direct-path credential card on one
+/// exact origin (idempotent across repeated observations).
+pub(crate) fn direct_card_request_id(origin: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in origin.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("direct-{hash:016x}")
+}
+
 pub(crate) use operator_bridge::RuntimeCollaboration;
 
 use std::collections::HashMap;
@@ -215,6 +258,12 @@ struct RuntimeCore<B: BrowserBroker + Send + 'static> {
     /// Last emitted progress fingerprint per session/activation (dedupes
     /// repeated identical progress updates).
     last_progress: HashMap<String, String>,
+    /// Last document id + origin auto-filled on the direct path per session so
+    /// the same document is never refilled repeatedly.
+    last_direct_autofill: HashMap<String, String>,
+    /// Last origin that already produced (or requested) a direct credential
+    /// card, for value-free diagnostics/deduplication.
+    last_direct_card: HashMap<String, String>,
 }
 
 /// Anvi collaborative browser runtime owning the real
@@ -295,6 +344,8 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
                 mirror_errors: 0,
                 last_page_report: HashMap::new(),
                 last_progress: HashMap::new(),
+                last_direct_autofill: HashMap::new(),
+                last_direct_card: HashMap::new(),
             }),
             session_id: config.session_id.clone(),
         }))
@@ -398,6 +449,122 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
         core.mirror_observation(session, &observation);
         core.emit_changed(session, "browser_observation");
         Ok(observation)
+    }
+
+    /// Direct main-agent observation with host-only saved-credential auto-fill.
+    /// Mirrors the final observation into the workspace event log and records
+    /// one audited read action; credential values never leave the host.
+    pub(crate) fn direct_observe(
+        &self,
+        session: &BrowserSessionId,
+    ) -> Result<(BrowserObservation, DirectLoginPreparation), SessionError> {
+        let mut core = self.lock();
+        let (observation, prep) = core.direct_login_prepare(session)?;
+        core.gate.lock().record_read_action(
+            session,
+            "browser.observe",
+            &format!("observe url={}", redacted_text(&observation.url, 200)),
+        );
+        core.mirror_observation(session, &observation);
+        core.emit_changed(session, "browser_observation");
+        Ok((observation, prep))
+    }
+
+    /// Direct open: reuse the persistent owned tab, navigate if needed, then
+    /// run host login preparation and return the fresh observation.
+    pub(crate) fn direct_open(
+        &self,
+        session: &BrowserSessionId,
+        url: &str,
+    ) -> Result<(OpenOutcome, DirectLoginPreparation), SessionError> {
+        let outcome = self.open(session, url)?;
+        let (observation, prep) = self.direct_observe(session)?;
+        Ok((
+            OpenOutcome {
+                tab: outcome.tab,
+                observation,
+            },
+            prep,
+        ))
+    }
+
+    /// Direct bounded visible text read after host login preparation.
+    pub(crate) fn direct_page_text(
+        &self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<(anvil_browser_session::PageContent, BrowserObservation, DirectLoginPreparation), SessionError> {
+        let mut core = self.lock();
+        let (observation, prep) = core.direct_login_prepare(session)?;
+        let content = core.machine.page_text(session, selector)?;
+        core.gate.lock().record_read_action(
+            session,
+            "browser.text",
+            &format!("text url={}", redacted_text(&observation.url, 200)),
+        );
+        core.mirror_observation(session, &observation);
+        core.emit_changed(session, "browser_observation");
+        Ok((content, observation, prep))
+    }
+
+    /// Direct bounded HTML read after host login preparation.
+    pub(crate) fn direct_page_html(
+        &self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<(anvil_browser_session::PageContent, BrowserObservation, DirectLoginPreparation), SessionError> {
+        let mut core = self.lock();
+        let (observation, prep) = core.direct_login_prepare(session)?;
+        let content = core.machine.page_html(session, selector)?;
+        core.gate.lock().record_read_action(
+            session,
+            "browser.html",
+            &format!("html url={}", redacted_text(&observation.url, 200)),
+        );
+        core.mirror_observation(session, &observation);
+        core.emit_changed(session, "browser_observation");
+        Ok((content, observation, prep))
+    }
+
+    /// Direct action: host login preparation first (so a login submit click
+    /// sees auto-filled fields), then the guarded machine act (gate/audit and
+    /// approval-required semantics unchanged).
+    pub(crate) fn direct_act(
+        &self,
+        session: &BrowserSessionId,
+        act: anvil_browser_session::BrowserAct,
+    ) -> Result<(BrowserObservation, DirectLoginPreparation), SessionError> {
+        let prep = {
+            let mut core = self.lock();
+            let (_observation, prep) = core.direct_login_prepare(session)?;
+            prep
+        };
+        let observation = self.act(session, act)?;
+        Ok((observation, prep))
+    }
+
+    /// Direct explicit close of the owned tab/binding; the session stays
+    /// active so a later `browser.open` creates a fresh owned tab.
+    pub(crate) fn direct_close(&self, session: &BrowserSessionId) -> Result<bool, SessionError> {
+        let mut core = self.lock();
+        let closed = core.machine.close_page(session)?;
+        core.last_direct_autofill.remove(session.as_str());
+        core.last_direct_card.remove(session.as_str());
+        core.gate.lock().record_read_action(
+            session,
+            "browser.close",
+            if closed { "close owned page" } else { "close owned page (none)" },
+        );
+        core.append_event(
+            EventKind::BrowserBlocked,
+            EventAgentId::host(),
+            None,
+            session,
+            false,
+            serde_json::json!({ "reason": "owned browser page closed by direct tool", "source": "direct_browser" }),
+        );
+        core.emit_changed(session, "browser_closed");
+        Ok(closed)
     }
 
     /// Supervisor direct browser action. Read actions execute immediately;
@@ -1190,6 +1357,170 @@ pub fn mirror_payload_for_delivery(delivery: &OperatorDelivery) -> serde_json::V
 }
 
 impl<B: BrowserBroker + Send + 'static> RuntimeCore<B> {
+    /// Host-only direct-path login preparation: observe, and when the page is
+    /// a visible login form on an exact canonical origin, auto-fill saved
+    /// credentials once per document or request one trusted credential card.
+    /// Every returned string is value-free (field keys/metadata only).
+    fn direct_login_prepare(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<(BrowserObservation, DirectLoginPreparation), SessionError> {
+        let observation = self.machine.observe_current(session)?;
+        let mut prep = DirectLoginPreparation::default();
+        if observation.auth_state != PageAuthState::LoginDetected {
+            if observation.auth_state == PageAuthState::VerificationRequired {
+                prep.status = Some(DirectLoginStatus::VerificationRequired);
+                prep.note = Some(
+                    "页面需要验证码或二次验证，宿主未自动填写凭证；请查看页面并让用户完成验证。"
+                        .into(),
+                );
+            }
+            return Ok((observation, prep));
+        }
+        let Some((origin, display_site)) =
+            crate::superbot::browser::observation::credential_site(&observation.url)
+        else {
+            return Ok((observation, prep));
+        };
+        let document_id = observation.document_id.clone().unwrap_or_default();
+        if document_id.is_empty() {
+            prep.status = Some(DirectLoginStatus::Unavailable);
+            prep.note = Some(
+                "当前页面没有可用的文档标识，宿主未自动填写凭证；请重新观察或提示用户打开浏览器面板后重试。"
+                    .into(),
+            );
+            return Ok((observation, prep));
+        }
+        let key = format!("{document_id}|{origin}");
+        if self.last_direct_autofill.get(session.as_str()) == Some(&key) {
+            return Ok((observation, prep));
+        }
+        let policy_state = self.policy.lock().status(&origin).state;
+        if policy_state == CredentialState::Rejected {
+            prep.status = Some(DirectLoginStatus::Rejected);
+            prep.note = Some(
+                "已保存的登录凭证被标记为不可用，宿主未自动填写；请查看页面提示并让用户确认或更新凭证。"
+                    .into(),
+            );
+            return Ok((observation, prep));
+        }
+        let outcome = match self.machine.direct_auto_login(session) {
+            Ok(outcome) => outcome,
+            Err(SessionError::Broker(
+                anvil_browser_session::BrokerError::TabClosed
+                | anvil_browser_session::BrokerError::NotFound,
+            )) => {
+                prep.status = Some(DirectLoginStatus::Unavailable);
+                prep.note = Some(
+                    "专属浏览器页面当前不可用，宿主未自动填写凭证；请重新 browser.open 或提示用户打开浏览器面板后重试。"
+                        .into(),
+                );
+                return Ok((observation, prep));
+            }
+            Err(_) => {
+                prep.status = Some(DirectLoginStatus::Unavailable);
+                prep.note = Some(
+                    "宿主暂时无法自动填写已保存凭证（可能浏览器面板未打开或页面未就绪）；请提示用户打开浏览器面板或稍后重试，不要编造已填写。"
+                        .into(),
+                );
+                return Ok((observation, prep));
+            }
+        };
+        match outcome {
+            anvil_browser_session::DirectAutoLoginOutcome::NotLogin => {}
+            anvil_browser_session::DirectAutoLoginOutcome::Filled { fields } => {
+                self.last_direct_autofill
+                    .insert(session.as_str().to_string(), key);
+                let keys = if fields.is_empty() {
+                    String::from("已保存凭证")
+                } else {
+                    bound_text(&fields.join("、"), 200)
+                };
+                prep.status = Some(DirectLoginStatus::Filled);
+                prep.auto_filled = fields;
+                prep.note = Some(format!(
+                    "宿主已自动填写已保存的登录凭证（字段：{keys}）；凭证值不会显示给你。请查看页面并继续下一步。"
+                ));
+                let fresh = self.machine.observe_current(session)?;
+                return Ok((fresh, prep));
+            }
+            anvil_browser_session::DirectAutoLoginOutcome::VerificationRequired { fields } => {
+                let _ = fields;
+                prep.status = Some(DirectLoginStatus::VerificationRequired);
+                prep.note = Some(
+                    "页面需要验证码或二次验证，宿主未自动填写凭证；请查看页面并让用户完成验证。"
+                        .into(),
+                );
+            }
+            anvil_browser_session::DirectAutoLoginOutcome::Missing { page } => {
+                let request_id = RequestId::new(direct_card_request_id(&page.origin));
+                let request = CollaborativeCredentialCardRequest {
+                    session_id: session.clone(),
+                    request_id: request_id.clone(),
+                    origin: page.origin.clone(),
+                    display_site: page.display_site.clone(),
+                    fields: page.fields.clone(),
+                    message: None,
+                };
+                let payload = serde_json::json!({
+                    "source": "direct_browser",
+                    "action": "ask_user_for_credentials",
+                    "requestId": request_id.as_str(),
+                    "origin": redacted_text(&page.origin, 200),
+                    "displaySite": redacted_text(&page.display_site, 120),
+                    "fields": bounded_fields(&page.fields),
+                });
+                self.append_event(
+                    EventKind::BrowserAuthRequired,
+                    EventAgentId::host(),
+                    None,
+                    session,
+                    false,
+                    payload,
+                );
+                let ensured = match self.credential_card_sink.as_ref() {
+                    Some(sink) => sink.ensure_credential_card(&request),
+                    None => false,
+                };
+                if ensured {
+                    prep.status = Some(DirectLoginStatus::CardRequested);
+                    prep.card_requested = true;
+                    prep.card_request_id = Some(request_id.as_str().to_string());
+                    prep.note = Some(
+                        "当前登录页没有可用的已保存凭证：宿主已弹出凭证卡，等待用户保存；保存后请重新 browser.observe/browser.text 或继续操作，不要编造登录成功。"
+                            .into(),
+                    );
+                    self.last_direct_card
+                        .insert(session.as_str().to_string(), page.origin);
+                } else {
+                    prep.status = Some(DirectLoginStatus::Unavailable);
+                    prep.note = Some(
+                        "当前登录页需要凭证，但凭证卡界面暂不可用；请如实告知用户需要登录或提供凭证，不要编造成功。"
+                            .into(),
+                    );
+                }
+            }
+            anvil_browser_session::DirectAutoLoginOutcome::Rejected => {
+                prep.status = Some(DirectLoginStatus::Rejected);
+                prep.note = Some(
+                    "已保存的凭证与当前登录页不匹配，宿主未自动填写；请查看页面并让用户确认凭证。"
+                        .into(),
+                );
+            }
+            anvil_browser_session::DirectAutoLoginOutcome::Unavailable => {
+                prep.status = Some(DirectLoginStatus::Unavailable);
+                prep.note = Some(
+                    "宿主暂时无法自动填写已保存凭证（可能浏览器面板未打开或页面未就绪）；请提示用户打开浏览器面板或稍后重试，不要编造已填写。"
+                        .into(),
+                );
+            }
+        }
+        // The `display_site` binding is only a value-free label; keep it out of
+        // structured output unless a card request already used it.
+        let _ = display_site;
+        Ok((observation, prep))
+    }
+
     fn emit_changed(&self, session: &BrowserSessionId, kind: &str) {
         if let Some(app) = &self.app {
             let _ = Emitter::emit(

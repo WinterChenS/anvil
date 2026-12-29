@@ -403,7 +403,7 @@ fn bridge_preflight_preserves_policy_checks_and_pins_target_post_state() {
     );
 
     // Bound path rejects methods that would manage tabs or capture active page.
-    for method in ["newTab", "selectTab", "closeTab", "screenshot", "paste", "back"] {
+    for method in ["newTab", "selectTab", "closeTab", "screenshot", "paste", "close"] {
         let error = crate::bridge::preflight_dispatch(
             &browser,
             method,

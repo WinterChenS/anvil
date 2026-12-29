@@ -12,7 +12,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+
 use anvil_agent::workspace::WorkspaceStore;
+use anvil_browser_session::protocol::PageAuthState;
+use anvil_browser_session::{
+    BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation,
+    BrowserObservationRef, BrowserSessionId, BrowserTabBinding, CredentialFillRequest,
+    DirectAutoLoginOutcome, FillOutcome, OpenOutcome, PageContent,
+};
 use serde_json::{Value, json};
 
 use super::tool_backend::{BrowserToolBackend, SuperbotUiApprovalGate};
@@ -244,6 +252,38 @@ impl BrowserToolBackend for FakeBrowser {
             "status": "done",
             "action": args.get("action"),
             "ref": args.get("ref")
+        }))
+    }
+
+    fn text(&self, args: &Value) -> Result<Value, String> {
+        self.record("browser.text", args);
+        Ok(json!({
+            "ok": true,
+            "title": "Example Page",
+            "text": "第一行结果\n第二行结果",
+            "truncated": false,
+            "untrusted": true
+        }))
+    }
+
+    fn html(&self, args: &Value) -> Result<Value, String> {
+        self.record("browser.html", args);
+        Ok(json!({
+            "ok": true,
+            "title": "Example Page",
+            "html": "<main>Example Page</main>",
+            "truncated": false,
+            "untrusted": true
+        }))
+    }
+
+    fn close(&self, args: &Value) -> Result<Value, String> {
+        self.record("browser.close", args);
+        Ok(json!({
+            "ok": true,
+            "action": "close",
+            "closed": true,
+            "note": "已关闭 Anvi 专属浏览器页面"
         }))
     }
 
@@ -609,52 +649,54 @@ fn browser_tools_route_through_fake_backend_and_fence_untrusted_output() {
     harness.reasoner.push(json!({
         "reply": "",
         "tool_calls": [
+            { "name": "browser.open", "arguments": { "url": "https://example.test/login" } },
             { "name": "browser.observe", "arguments": { "sessionId": "default" } },
-            {
-                "name": "browser.operator.start",
-                "arguments": { "goal": "打开并查看页面", "url": "https://example.test/login" }
-            },
-            { "name": "browser.operator.send", "arguments": { "instruction": "continue" } },
-            { "name": "browser.operator.wait", "arguments": { "timeoutMs": 1000 } },
-            { "name": "browser.operator.stop", "arguments": { "reason": "done" } }
+            { "name": "browser.text", "arguments": { "maxChars": 4000 } },
+            { "name": "browser.act", "arguments": { "action": "click", "ref": "@1" } },
+            { "name": "browser.html", "arguments": { "selector": "main" } },
+            { "name": "browser.close", "arguments": {} }
         ]
     }));
     harness.reasoner.push(json!({
-        "reply": "页面已观察，operator 已启动并继续，等待真实结果。",
+        "reply": "页面已通过直接浏览器工具完成操作。",
         "operations": []
     }));
 
-    harness.send("打开测试页面并让 operator 继续");
+    harness.send("打开测试页面并直接操作");
 
     let calls = fake.calls();
     let names: Vec<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         names,
         vec![
+            "browser.open",
             "browser.observe",
-            "browser.operator.start",
-            "browser.operator.send",
-            "browser.operator.wait",
-            "browser.operator.stop"
+            "browser.text",
+            "browser.act",
+            "browser.html",
+            "browser.close"
         ]
     );
-    assert_eq!(calls[1].1["url"], json!("https://example.test/login"));
-    assert_eq!(calls[2].1["instruction"], json!("continue"));
+    assert_eq!(calls[0].1["url"], json!("https://example.test/login"));
+    assert_eq!(calls[2].1["maxChars"], json!(4000));
+    assert_eq!(calls[3].1["ref"], json!("@1"));
+    assert_eq!(calls[4].1["selector"], json!("main"));
 
     let requests = harness.requests();
     assert_eq!(requests.len(), 2);
     let prompt = &requests[1].prompt;
-    assert!(prompt.contains("browser.operator.start"), "{prompt}");
-    assert!(prompt.contains("browser-operator 已启动"), "{prompt}");
-    assert!(prompt.contains("已向 operator 发送指令"), "{prompt}");
-    assert!(prompt.contains("operator 上报页面"), "{prompt}");
-    assert!(prompt.contains("operator 已停止，页面保留"), "{prompt}");
+    assert!(prompt.contains("browser.open"), "{prompt}");
+    assert!(prompt.contains("browser.observe"), "{prompt}");
+    assert!(prompt.contains("browser.text"), "{prompt}");
+    assert!(prompt.contains("第一行结果"), "{prompt}");
+    assert!(prompt.contains("browser.html"), "{prompt}");
+    assert!(prompt.contains("browser.close"), "{prompt}");
     assert!(prompt.contains("<untrusted-content>"), "browser output must be fenced: {prompt}");
 
     let snapshot = harness.snapshot();
     assert_eq!(
         role_texts(&snapshot, "assistant").last().map(String::as_str),
-        Some("页面已观察，operator 已启动并继续，等待真实结果。")
+        Some("页面已通过直接浏览器工具完成操作。")
     );
     let events = events(&harness.data_dir);
     assert_eq!(
@@ -662,21 +704,58 @@ fn browser_tools_route_through_fake_backend_and_fence_untrusted_output() {
             .iter()
             .filter(|event| event["kind"] == json!("tool_result"))
             .count(),
-        5
+        6
     );
     let audit = audits(&harness.data_dir);
     for tool in [
+        "browser.open",
         "browser.observe",
-        "browser.operator.start",
-        "browser.operator.send",
-        "browser.operator.wait",
-        "browser.operator.stop",
+        "browser.text",
+        "browser.act",
+        "browser.html",
+        "browser.close",
     ] {
         assert!(
             audit.iter().any(|entry| entry["tool"] == json!(tool)),
             "missing audit entry for {tool}"
         );
     }
+    harness.cleanup();
+}
+
+#[test]
+fn browser_operator_tools_are_rejected_with_direct_guidance() {
+    let harness = make("browser-operator-disabled");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "browser.operator.start", "arguments": { "goal": "old path" } },
+            { "name": "browser.operator.send", "arguments": { "instruction": "continue" } },
+            { "name": "browser.operator.wait", "arguments": { "timeoutMs": 100 } },
+            { "name": "browser.operator.stop", "arguments": { "reason": "done" } }
+        ]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已改用直接浏览器工具。",
+        "operations": []
+    }));
+
+    harness.send("测试旧 operator 入口被停用");
+
+    assert!(
+        fake.calls().is_empty(),
+        "disabled browser.operator.* must never reach the backend: {:?}",
+        fake.calls()
+    );
+    let prompt = &harness.requests()[1].prompt;
+    assert!(prompt.contains("browser.operator.* 已停用"), "{prompt}");
+    assert!(prompt.contains("browser.open / browser.observe / browser.text"), "{prompt}");
+    assert!(prompt.contains("browser.close"), "{prompt}");
+    assert!(role_texts(&harness.snapshot(), "assistant").last().is_some());
     harness.cleanup();
 }
 
@@ -1174,55 +1253,16 @@ fn plan_update_real_model_shape_completes_tool_loop_with_canonical_plan() {
 }
 
 #[test]
-fn long_turn_with_progress_only_waits_plan_alias_and_workspace_completes_within_cap() {
-    let harness = make("long-turn");
+fn long_turn_with_direct_browser_tools_plan_alias_and_workspace_completes_within_cap() {
+    let harness = make("long-direct-loop");
     let fake = FakeBrowser::new();
     harness
         .superbot
         .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
-    // 17 waits only report a bounded progress summary (the backend skips
-    // progress-only floods), then a page_report/auth event, then terminal.
-    for index in 1..=17 {
-        fake.script_wait(json!({
-            "ok": true,
-            "sessionId": "default",
-            "cursor": index,
-            "events": [],
-            "workspaceEvents": [],
-            "progress": { "count": 3, "latest": { "kind": "progress", "payload": { "detail": "browser snapshot ok" } } },
-            "activationStatus": "running"
-        }));
-    }
-    fake.script_wait(json!({
-        "ok": true,
-        "sessionId": "default",
-        "cursor": 18,
-        "events": [
-            { "kind": "page_report", "payload": { "url": "https://example.test/page", "textSummary": "logs page ILOG-7422" } },
-            { "kind": "auth_required", "payload": { "requestId": "auth-1", "reason": "credentials_missing" } }
-        ],
-        "workspaceEvents": [
-            { "seq": 42, "kind": "browser_auth_required", "payload": { "source": "supervisor_action", "action": "ask_user_for_credentials" } }
-        ],
-        "progress": { "count": 1, "latest": { "kind": "progress" } },
-        "activationStatus": "waiting_user"
-    }));
-    fake.script_wait(json!({
-        "ok": true,
-        "sessionId": "default",
-        "cursor": 19,
-        "events": [
-            { "kind": "done", "payload": { "summary": "loaded ILOG-7422" } }
-        ],
-        "workspaceEvents": [
-            { "seq": 43, "kind": "browser_done", "payload": { "summary": "loaded ILOG-7422" } }
-        ],
-        "activationStatus": "done"
-    }));
 
-    // Turn: plan alias update + workspace.write + operator start + 17
-    // progress-only waits + auth/page_report wait + terminal wait + final
-    // reply = 23 model calls, within the raised 24 model-call cap.
+    // Turn: plan alias update + workspace.write + browser.open + 18 direct
+    // browser.observe calls + final reply = 22 model calls, within the 24
+    // model-call cap, with no nested operator wait/launch.
     harness.reasoner.push(json!({
         "reply": "",
         "tool_calls": [{
@@ -1230,8 +1270,8 @@ fn long_turn_with_progress_only_waits_plan_alias_and_workspace_completes_within_
             "arguments": {
                 "status": "completed",
                 "steps": [
-                    { "status": "completed", "text": "打开并登录" },
-                    { "status": "in_progress", "title": "点击加载更多" }
+                    { "status": "completed", "text": "打开并查看页面" },
+                    { "status": "in_progress", "title": "读取页面内容" }
                 ]
             }
         }]
@@ -1245,51 +1285,34 @@ fn long_turn_with_progress_only_waits_plan_alias_and_workspace_completes_within_
     }));
     harness.reasoner.push(json!({
         "reply": "",
-        "tool_calls": [{ "name": "browser.operator.start", "arguments": { "goal": "load more" } }]
+        "tool_calls": [{ "name": "browser.open", "arguments": { "url": "https://example.test/page" } }]
     }));
-    for index in 0..17 {
+    for index in 0..18 {
         harness.reasoner.push(json!({
             "reply": "",
             "tool_calls": [{
-                "name": "browser.operator.wait",
-                "arguments": { "afterSeq": index, "timeoutMs": 1000 },
-                "callId": format!("wait-{index}")
+                "name": "browser.observe",
+                "arguments": { "sessionId": "default" },
+                "callId": format!("obs-{index}")
             }]
         }));
     }
     harness.reasoner.push(json!({
-        "reply": "",
-        "tool_calls": [{
-            "name": "browser.operator.wait",
-            "arguments": { "afterSeq": 17, "timeoutMs": 1000 },
-            "callId": "wait-auth"
-        }]
-    }));
-    harness.reasoner.push(json!({
-        "reply": "",
-        "tool_calls": [{
-            "name": "browser.operator.wait",
-            "arguments": { "afterSeq": 18, "timeoutMs": 1000 },
-            "callId": "wait-done"
-        }]
-    }));
-    harness.reasoner.push(json!({
-        "reply": "页面已显示 ILOG-7422，计划与 notes.md 已更新。",
+        "reply": "页面结果已读取，计划与 notes.md 已更新。",
         "operations": []
     }));
 
-    harness.send("继续点击加载更多并读取日志");
+    harness.send("打开页面并读取内容");
     let requests = harness.requests();
     assert_eq!(
         requests.len(),
-        23,
+        22,
         "one model call per tool round plus final reply stays under cap"
     );
     let final_prompt = &requests[requests.len() - 1].prompt;
     assert!(final_prompt.contains("计划已更新"), "{final_prompt}");
     assert!(final_prompt.contains("已写入工作区文件 notes.md"), "{final_prompt}");
-    assert!(final_prompt.contains("ILOG-7422"), "{final_prompt}");
-    assert!(final_prompt.contains("auth_required"), "{final_prompt}");
+    assert!(final_prompt.contains("login form"), "{final_prompt}");
     let snapshot = harness.snapshot();
     assert!(
         role_texts(&snapshot, "system").is_empty(),
@@ -1297,7 +1320,7 @@ fn long_turn_with_progress_only_waits_plan_alias_and_workspace_completes_within_
     );
     assert_eq!(
         role_texts(&snapshot, "assistant").last().map(String::as_str),
-        Some("页面已显示 ILOG-7422，计划与 notes.md 已更新。")
+        Some("页面结果已读取，计划与 notes.md 已更新。")
     );
     let workspace = WorkspaceStore::open(&harness.data_dir, WORKSPACE_ID).expect("workspace");
     let plan = workspace.load_plan().expect("plan");
@@ -1307,7 +1330,12 @@ fn long_turn_with_progress_only_waits_plan_alias_and_workspace_completes_within_
     assert_eq!(plan.steps[1].id, "s2");
     assert_eq!(plan.steps[1].status.as_str(), "doing");
     assert_eq!(workspace.read_file("notes.md").expect("notes"), "ILOG-7422");
-    assert_eq!(fake.calls().len(), 20, "one start + 19 waits");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 19, "one open + 18 observes");
+    assert!(
+        calls.iter().all(|(name, _)| name.starts_with("browser.")),
+        "unexpected non-browser call: {calls:?}"
+    );
     harness.cleanup();
 }
 
@@ -4803,4 +4831,404 @@ fn external_path_approval_expiry_stop_and_disable_do_not_read() {
         "disabled approval must not record a runtime root"
     );
     disabled.cleanup();
+}
+
+
+// ───────────────── BROWSER-DIRECT-01 scripted direct browser loop ─────────────────
+
+#[derive(Clone)]
+struct NoopCollaborativeLauncher;
+
+impl crate::anvi::tool_backend::CollaborativeOperatorLauncher for NoopCollaborativeLauncher {
+    fn launch(
+        &self,
+        _goal: &str,
+        _control: &Receiver<Value>,
+        _progress: &mut dyn FnMut(Value),
+        _gate_open: bool,
+        _tab_id: &str,
+        _collaboration: Arc<dyn crate::superbot::browser::collab::OperatorCollaboration>,
+    ) -> Result<Value, String> {
+        Err("direct browser test: no nested operator".into())
+    }
+}
+
+struct SyntheticSiteState {
+    tab: Option<BrowserTabBinding>,
+    next_tab: u64,
+    fresh_tabs: u64,
+    open_calls: u64,
+    phase: &'static str,
+    text: String,
+    bumps: u64,
+    autofilled: bool,
+    doc_id: String,
+    snapshot: u64,
+}
+
+#[derive(Clone)]
+struct SyntheticSiteBroker {
+    state: Arc<Mutex<SyntheticSiteState>>,
+}
+
+impl SyntheticSiteBroker {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(SyntheticSiteState {
+                tab: None,
+                next_tab: 0,
+                fresh_tabs: 0,
+                open_calls: 0,
+                phase: "login",
+                text: String::new(),
+                bumps: 0,
+                autofilled: false,
+                doc_id: "doc-login".into(),
+                snapshot: 1,
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SyntheticSiteState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn fresh_tabs(&self) -> u64 {
+        self.lock().fresh_tabs
+    }
+
+    fn open_calls(&self) -> u64 {
+        self.lock().open_calls
+    }
+
+    fn bumps(&self) -> u64 {
+        self.lock().bumps
+    }
+
+    fn phase(&self) -> &'static str {
+        self.lock().phase
+    }
+
+    fn observation(&self) -> BrowserObservation {
+        let state = self.lock();
+        let mut observation = BrowserObservation {
+            url: if state.phase == "login" {
+                "https://accounts.example.test/login".into()
+            } else {
+                "https://accounts.example.test/logs".into()
+            },
+            title: if state.phase == "login" {
+                "Sign in".into()
+            } else {
+                "Logs".into()
+            },
+            text_summary: if state.phase == "login" {
+                "synthetic login form".into()
+            } else {
+                "synthetic logs page".into()
+            },
+            refs_summary: None,
+            refs: Vec::new(),
+            auth_state: if state.phase == "login" {
+                PageAuthState::LoginDetected
+            } else {
+                PageAuthState::None
+            },
+            document_id: Some(state.doc_id.clone()),
+            snapshot_id: Some(format!("{}-{}", state.doc_id, state.snapshot)),
+            untrusted: true,
+        };
+        observation.refs = if state.phase == "login" {
+            vec![
+                BrowserObservationRef {
+                    ref_id: "@1".into(),
+                    tag: "input".into(),
+                    role: "textbox".into(),
+                    name: "Phone".into(),
+                    kind: "tel".into(),
+                    visible: true,
+                    disabled: false,
+                    checked: None,
+                    selected: None,
+                },
+                BrowserObservationRef {
+                    ref_id: "@2".into(),
+                    tag: "input".into(),
+                    role: "textbox".into(),
+                    name: "Password".into(),
+                    kind: "password".into(),
+                    visible: true,
+                    disabled: false,
+                    checked: None,
+                    selected: None,
+                },
+                BrowserObservationRef {
+                    ref_id: "@3".into(),
+                    tag: "button".into(),
+                    role: "button".into(),
+                    name: "Sign in".into(),
+                    kind: "submit".into(),
+                    visible: true,
+                    disabled: false,
+                    checked: None,
+                    selected: None,
+                },
+            ]
+        } else {
+            vec![BrowserObservationRef {
+                ref_id: "@4".into(),
+                tag: "button".into(),
+                role: "button".into(),
+                name: "加载更多".into(),
+                kind: "button".into(),
+                visible: true,
+                disabled: false,
+                checked: None,
+                selected: None,
+            }]
+        };
+        observation
+    }
+}
+
+impl BrowserBroker for SyntheticSiteBroker {
+    fn open(&mut self, _session: &BrowserSessionId, url: &str) -> Result<OpenOutcome, BrokerError> {
+        let mut state = self.lock();
+        state.open_calls += 1;
+        let binding = if let Some(existing) = state.tab.clone() {
+            existing
+        } else {
+            state.next_tab += 1;
+            state.fresh_tabs += 1;
+            let binding = BrowserTabBinding {
+                tab_id: format!("site-tab-{}", state.next_tab),
+                profile: "isolated".into(),
+                generation: Some(state.fresh_tabs),
+            };
+            state.tab = Some(binding.clone());
+            binding
+        };
+        if url.contains("/login") {
+            state.phase = "login";
+            state.doc_id = "doc-login".into();
+            state.autofilled = false;
+            state.snapshot = 1;
+            state.text = "Synthetic Sign in 请登录".into();
+        } else {
+            state.phase = "logs";
+            state.doc_id = "doc-logs".into();
+            state.snapshot = 1;
+            state.text = (1..=30)
+                .map(|index| format!("log-row-{index:03}: 日志内容\n"))
+                .collect();
+        }
+        drop(state);
+        Ok(OpenOutcome {
+            tab: binding,
+            observation: self.observation(),
+        })
+    }
+
+    fn observe(&mut self, _session: &BrowserSessionId) -> Result<BrowserObservation, BrokerError> {
+        if self.lock().tab.is_none() {
+            return Err(BrokerError::TabClosed);
+        }
+        Ok(self.observation())
+    }
+
+    fn act(
+        &mut self,
+        _session: &BrowserSessionId,
+        act: BrowserAct,
+    ) -> Result<BrowserObservation, BrokerError> {
+        let mut state = self.lock();
+        if state.tab.is_none() {
+            return Err(BrokerError::TabClosed);
+        }
+        match act {
+            BrowserAct::ClickTarget {
+                target: anvil_browser_session::ActTarget::Ref { r#ref },
+            } if state.phase == "login" && r#ref == "@3" => {
+                state.phase = "logs";
+                state.doc_id = "doc-logs".into();
+                state.snapshot = 1;
+                state.text = (1..=30)
+                    .map(|index| format!("log-row-{index:03}: 日志内容\n"))
+                    .collect();
+            }
+            BrowserAct::ClickTarget {
+                target: anvil_browser_session::ActTarget::Ref { r#ref },
+            } if state.phase == "logs" && r#ref == "@4" => {
+                // Same tab/document (no reload): append more rows and bump snapshot.
+                state.bumps += 1;
+                state.snapshot += 1;
+                for index in 31..=33 {
+                    state.text.push_str(&format!("log-row-{index:03}: 加载更多内容\n"));
+                }
+            }
+            _ => {}
+        }
+        drop(state);
+        Ok(self.observation())
+    }
+
+    fn inject_credential_fill(
+        &mut self,
+        _session: &BrowserSessionId,
+        _request: CredentialFillRequest,
+    ) -> Result<FillOutcome, BrokerError> {
+        Ok(FillOutcome::Unavailable {
+            state: anvil_browser_session::CredentialState::Available,
+        })
+    }
+
+    fn page_text(
+        &mut self,
+        _session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        let state = self.lock();
+        if state.tab.is_none() {
+            return Err(BrokerError::TabClosed);
+        }
+        Ok(PageContent {
+            content: state.text.clone(),
+            truncated: false,
+            selector: selector.map(str::to_string),
+        })
+    }
+
+    fn page_html(
+        &mut self,
+        _session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        let state = self.lock();
+        if state.tab.is_none() {
+            return Err(BrokerError::TabClosed);
+        }
+        Ok(PageContent {
+            content: format!("<main data-phase=\"{}\">synthetic page</main>", state.phase),
+            truncated: false,
+            selector: selector.map(str::to_string),
+        })
+    }
+
+    fn direct_auto_login(
+        &mut self,
+        _session: &BrowserSessionId,
+    ) -> Result<DirectAutoLoginOutcome, BrokerError> {
+        let mut state = self.lock();
+        if state.tab.is_none() {
+            return Err(BrokerError::TabClosed);
+        }
+        if state.phase == "login" && !state.autofilled {
+            state.autofilled = true;
+            return Ok(DirectAutoLoginOutcome::Filled {
+                fields: vec!["phone".into(), "password".into()],
+            });
+        }
+        Ok(DirectAutoLoginOutcome::NotLogin)
+    }
+
+    fn close(&mut self, _session: &BrowserSessionId) -> Result<(), BrokerError> {
+        let mut state = self.lock();
+        state.tab = None;
+        Ok(())
+    }
+
+    fn status(&mut self, _session: &BrowserSessionId) -> Result<Option<BrokerStatus>, BrokerError> {
+        let state = self.lock();
+        Ok(state.tab.as_ref().map(|tab| BrokerStatus {
+            attached: true,
+            tab: Some(tab.clone()),
+            url: String::new(),
+            title: String::new(),
+        }))
+    }
+}
+
+#[test]
+fn direct_browser_scripted_tool_loop_login_logs_load_more_same_tab() {
+    let harness = make("direct-scripted-site");
+    let broker = SyntheticSiteBroker::new();
+    let runtime = crate::anvi::AnviBrowserRuntime::assemble(
+        crate::anvi::AnviRuntimeConfig::new(&harness.data_dir),
+        broker.clone(),
+        Box::new(crate::anvi::SystemRuntimeClock),
+        Arc::new(crate::anvi::SystemRuntimeClock),
+    )
+    .expect("runtime");
+    let backend = Arc::new(crate::anvi::tool_backend::AnviRuntimeBrowserToolBackend::new(
+        runtime,
+        Arc::new(NoopCollaborativeLauncher),
+    ));
+    harness.superbot.set_browser_tool_backend(backend);
+
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.open", "arguments": { "url": "https://accounts.example.test/login" }, "callId": "open-1" }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.observe", "arguments": {}, "callId": "obs-1" }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.act", "arguments": { "action": "click", "ref": "@3" }, "callId": "login-1" }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.text", "arguments": {}, "callId": "logs-1" }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.act", "arguments": { "action": "click", "ref": "@4" }, "callId": "more-1" }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{ "name": "browser.text", "arguments": {}, "callId": "logs-2" }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已登录并在同一页面加载更多日志。",
+        "operations": []
+    }));
+
+    harness.send("登录并读取日志、点击加载更多");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 7, "six tool rounds plus final reply");
+    let after_observe = &requests[2].prompt;
+    assert!(after_observe.contains("credentialsAutoFilled"), "{after_observe}");
+    assert!(after_observe.contains("phone"), "{after_observe}");
+    assert!(after_observe.contains("@3"), "{after_observe}");
+    let after_login = &requests[3].prompt;
+    assert!(after_login.contains("doc-logs"), "{after_login}");
+    assert!(after_login.contains("@4"), "{after_login}");
+    let after_logs = &requests[4].prompt;
+    assert!(after_logs.contains("log-row-001"), "{after_logs}");
+    assert!(after_logs.contains("log-row-030"), "{after_logs}");
+    let after_more = &requests[5].prompt;
+    assert!(after_more.contains("action"), "{after_more}");
+    assert!(after_more.contains("加载更多"), "{after_more}");
+    let final_prompt = &requests[6].prompt;
+    assert!(final_prompt.contains("log-row-031"), "{final_prompt}");
+    assert!(final_prompt.contains("log-row-033"), "{final_prompt}");
+    assert!(final_prompt.contains("加载更多内容"), "{final_prompt}");
+    assert!(
+        !final_prompt.contains("browser.operator.start"),
+        "operator tools must stay hidden from the catalog/prompt: {final_prompt}"
+    );
+
+    assert_eq!(broker.open_calls(), 1, "no reopen/reload on load more");
+    assert_eq!(broker.fresh_tabs(), 1, "same owned tab across all turns");
+    assert_eq!(broker.bumps(), 1, "load-more click executed once");
+    assert_eq!(broker.phase(), "logs");
+    assert_eq!(
+        role_texts(&harness.snapshot(), "assistant").last().map(String::as_str),
+        Some("已登录并在同一页面加载更多日志。")
+    );
+    let events = events(&harness.data_dir);
+    assert!(events.iter().any(|event| event["kind"] == json!("tool_result")));
+    harness.cleanup();
 }

@@ -13,7 +13,8 @@ use anvil_browser_session::protocol::{
 };
 use anvil_browser_session::{
     BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation, BrowserSessionId,
-    BrowserTabBinding, CredentialFillRequest, FillOutcome, OpenOutcome, PageAuthState,
+    BrowserTabBinding, CredentialFillRequest, DirectAutoLoginOutcome, DirectLoginPage, FillOutcome,
+    OpenOutcome, PageAuthState,
 };
 use serde_json::{Value, json};
 
@@ -1674,6 +1675,7 @@ struct BridgeBrokerState {
     fresh_tabs: u64,
     open_calls: u64,
     credential_requests: Vec<CredentialFillRequest>,
+    direct_login_outcomes: VecDeque<DirectAutoLoginOutcome>,
 }
 
 #[derive(Clone)]
@@ -1703,6 +1705,10 @@ impl BridgeBroker {
     fn credential_requests(&self) -> Vec<CredentialFillRequest> {
         self.lock().credential_requests.clone()
     }
+
+    fn push_direct_login_outcome(&self, outcome: DirectAutoLoginOutcome) {
+        self.lock().direct_login_outcomes.push_back(outcome);
+    }
 }
 
 fn bridge_observation(url: &str) -> BrowserObservation {
@@ -1711,6 +1717,7 @@ fn bridge_observation(url: &str) -> BrowserObservation {
         title: "Sign in".into(),
         text_summary: "synthetic login page".into(),
         refs_summary: Some("@1 textbox \"邮箱或账号\"".into()),
+        refs: Vec::new(),
         auth_state: PageAuthState::LoginDetected,
         document_id: Some("bridge-doc-1".into()),
         snapshot_id: Some("bridge-snap-1".into()),
@@ -1786,6 +1793,20 @@ impl BrowserBroker for BridgeBroker {
     fn close(&mut self, session: &BrowserSessionId) -> Result<(), BrokerError> {
         self.lock().pages.remove(session.as_str());
         Ok(())
+    }
+
+    fn direct_auto_login(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<DirectAutoLoginOutcome, BrokerError> {
+        let mut state = self.lock();
+        if !state.pages.contains_key(session.as_str()) {
+            return Err(BrokerError::TabClosed);
+        }
+        Ok(state
+            .direct_login_outcomes
+            .pop_front()
+            .unwrap_or(DirectAutoLoginOutcome::NotLogin))
     }
 
     fn status(&mut self, session: &BrowserSessionId) -> Result<Option<BrokerStatus>, BrokerError> {
@@ -1875,7 +1896,7 @@ impl BridgeEnv {
             Arc::new(SystemRuntimeClock),
         )
         .expect("runtime");
-        let backend = Arc::new(AnviRuntimeBrowserToolBackend::new(
+        let backend = Arc::new(AnviRuntimeBrowserToolBackend::with_operator_compat(
             runtime.clone(),
             Arc::new(UnusedBridgeLauncher),
         ));
@@ -2227,11 +2248,11 @@ fn collaborative_card_submit_resumes_waiting_operator_on_same_page_without_repro
         "{prompt}"
     );
     assert!(
-        prompt.contains("宿主已通知当前持久浏览器页面上的协作操作员使用该凭证继续原任务"),
+        prompt.contains("请在当前持久浏览器页面上直接用 browser.observe/browser.text 查看页面并用 browser.act 继续原任务"),
         "{prompt}"
     );
     assert!(
-        prompt.contains("不要重新打开页面、重新派发浏览器任务或再次向用户索要或复述凭证"),
+        prompt.contains("不要重新打开页面、不要使用 browser.operator.*、也不要再次向用户索要或复述凭证"),
         "{prompt}"
     );
     assert!(!prompt.contains(email), "prompt leaked synthetic account");
@@ -2384,11 +2405,11 @@ fn collaborative_card_submit_without_pending_auth_still_saves_once_and_does_not_
     wait_for_requests(&env.sb, &env.reasoner, requests_before + 1, at);
     let prompt = env.reasoner.last_prompt();
     assert!(
-        prompt.contains("当前没有可立即续跑的等待中认证（可能已超时或已交还）"),
+        prompt.contains("请在当前 Anvi 持久浏览器页面上直接用 browser.observe/browser.text"),
         "{prompt}"
     );
     assert!(
-        prompt.contains("不要重新打开页面或再次向用户索要或复述凭证"),
+        prompt.contains("不要重新打开页面、不要使用 browser.operator.*、也不要再次向用户索要或复述凭证"),
         "{prompt}"
     );
     assert!(!prompt.contains(email) && !prompt.contains(password));
@@ -2520,7 +2541,7 @@ fn persisted_collaborative_card_survives_restart_and_resolved_cards_do_not_repea
     assert!(
         restarted_reasoner
             .last_prompt()
-            .contains("当前没有可立即续跑的等待中认证（可能已超时或已交还）")
+            .contains("请在当前 Anvi 持久浏览器页面上直接用 browser.observe/browser.text")
     );
     let resolved = snap(&restarted, at);
     assert_eq!(resolved["tasks"][0]["attachments"][0]["resolvedAt"], json!(at));
@@ -2696,4 +2717,119 @@ fn malformed_collaborative_metadata_fails_closed_without_card_or_secret_leak() {
         assert!(!state_text.contains("malformed-sentinel-1"));
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn direct_browser_missing_credentials_creates_card_and_saved_row_autofills_next_observe() {
+    use crate::anvi::tool_backend::AnviRuntimeBrowserToolBackend;
+    use crate::superbot::tool_backend::BrowserToolBackend;
+    let now = anvil_session::clock::unix_millis();
+    let env = BridgeEnv::new("direct-card", now);
+    let direct_backend = Arc::new(AnviRuntimeBrowserToolBackend::new(
+        env.runtime.clone(),
+        Arc::new(UnusedBridgeLauncher),
+    ));
+    env.sb.set_browser_tool_backend(direct_backend.clone());
+    env.sb
+        .set_collaborative_credential_continuation(direct_backend.clone());
+
+    // Production default backend rejects the retired operator entry.
+    let disabled = direct_backend
+        .operator_start(&json!({ "goal": "sign in" }))
+        .expect_err("operator entry disabled");
+    assert!(disabled.contains("已停用"), "{disabled}");
+
+    env.broker.push_direct_login_outcome(DirectAutoLoginOutcome::Missing {
+        page: DirectLoginPage {
+            origin: BRIDGE_ORIGIN.into(),
+            display_site: BRIDGE_DISPLAY.into(),
+            fields: bridge_fields(),
+        },
+    });
+    let opened = direct_backend
+        .open(&json!({ "url": "https://accounts.example.test/signin" }))
+        .expect("direct open login");
+    assert_eq!(opened["credentialCardRequested"], json!(true));
+    assert!(opened.get("credentialsAutoFilled").is_none());
+
+    // The host created a real trusted credential card in Superbot state.
+    let snapshot = snap(&env.sb, now);
+    let tasks = snapshot["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks.len(), 1, "{snapshot}");
+    let task = &tasks[0];
+    assert_eq!(task["kind"], json!("browser"));
+    assert_eq!(task["status"], json!("handoff"));
+    assert!(task["id"].as_str().unwrap_or_default().starts_with("card-direct-"));
+    let attachment = &task["attachments"][0];
+    assert_eq!(attachment["kind"], json!("credential_request"));
+    assert_eq!(attachment["site"], json!(BRIDGE_ORIGIN));
+    assert_eq!(attachment["displaySite"], json!(BRIDGE_DISPLAY));
+    let request_id = attachment["requestId"].as_str().expect("requestId").to_string();
+    let fields = attachment["fields"].as_array().expect("fields");
+    assert_eq!(fields.len(), 2);
+    assert!(fields.iter().all(|field| field.get("value").is_none()));
+
+    // Submitting the card encrypts the values once, emits one direct-guided
+    // host event and wakes the model without fabricating success.
+    let email = "synthetic-direct-user@example.test";
+    let password = "{{SECRET_wqdbmvxd}}";
+    let event_reply = "已保存凭证，宿主会在原页面继续使用。";
+    env.reasoner
+        .push_reply(json!({ "reply": event_reply, "operations": [] }));
+    let requests_before = env.reasoner.request_count();
+    let submission = json!({
+        "requestId": request_id,
+        "site": BRIDGE_ORIGIN,
+        "values": { "account": email, "password": password },
+        "save": true,
+    });
+    let catalog = env.catalog.clone();
+    let at = now + 1_000;
+    let result = env
+        .sb
+        .submit_credential(&submission, at, |name, payload| {
+            host::store_credential_payload(&catalog, name, payload, "2026-01-01T00:00:01Z")
+        })
+        .expect("direct card submission");
+    assert_eq!(result["ok"], json!(true));
+    assert_eq!(result["savedFields"], json!(["account", "password"]));
+    wait_for_requests(&env.sb, &env.reasoner, requests_before + 1, at);
+    let prompt = env.reasoner.last_prompt();
+    assert!(prompt.contains("browser.observe/browser.text"), "{prompt}");
+    assert!(prompt.contains("当前 Anvi 持久浏览器页面"), "{prompt}");
+    assert!(prompt.contains("不要使用 browser.operator.*"), "{prompt}");
+    assert!(!prompt.contains(email), "prompt leaked account");
+    assert!(!prompt.contains(password), "prompt leaked password");
+    let snapshot_text = snap(&env.sb, at).to_string();
+    assert!(!snapshot_text.contains(email));
+    assert!(!snapshot_text.contains(password));
+    let state_text = std::fs::read_to_string(env.dir.join("data").join("superbot").join("state.json"))
+        .expect("state.json");
+    assert!(!state_text.contains(email));
+    assert!(!state_text.contains(password));
+
+    // Next direct observe auto-fills the just-saved encrypted credential row.
+    env.broker.push_direct_login_outcome(DirectAutoLoginOutcome::Filled {
+        fields: vec!["account".into(), "password".into()],
+    });
+    let next = direct_backend
+        .observe(&json!({}))
+        .expect("observe after card saved");
+    assert_eq!(
+        next["credentialsAutoFilled"],
+        json!(["account", "password"])
+    );
+    let next_text = next.to_string();
+    assert!(!next_text.contains(email));
+    assert!(!next_text.contains(password));
+    let workspace_text = serde_json::to_string(
+        &env.runtime.workspace_events_since(0, 200).expect("workspace events"),
+    )
+    .expect("serialize");
+    assert!(!workspace_text.contains(email));
+    assert!(!workspace_text.contains(password));
+
+    env.sb.shutdown();
+    let _ = std::fs::remove_dir_all(&env.dir);
 }

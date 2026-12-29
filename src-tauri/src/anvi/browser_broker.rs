@@ -33,9 +33,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anvil_browser_session::{
-    BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation, BrowserSessionId,
-    BrowserSessionStore, BrowserTabBinding, CredentialFillRequest, CredentialState, FillOutcome,
-    FillValue, OpenOutcome, ScrollDirection,
+    ActTarget, BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation,
+    BrowserSessionId, BrowserSessionStore, BrowserTabBinding, CredentialFillRequest,
+    CredentialState, DirectAutoLoginOutcome, DirectLoginPage, FillOutcome, FillValue, OpenOutcome,
+    PageContent, ScrollDirection,
 };
 use serde_json::{Value, json};
 use tauri::AppHandle;
@@ -44,12 +45,36 @@ use crate::browser::{Browser, BrowserProfile, BrowserTarget, SHOW_EVENT, parse_u
 use crate::superbot::browser::collab;
 use crate::superbot::browser::host::{
     ACTION_NAVIGATION_START_WAIT, NAVIGATION_COMMIT_WAIT, PANEL_ATTACH_POLL, PANEL_ATTACH_WAIT,
-    PENDING_NAVIGATION_GRACE, TabState, dedicated_blank_page_url, preflight_step,
-    step_params_for_target, tab_gate, visibility_block, wait_for_attached_view,
+    PENDING_NAVIGATION_GRACE, TabState, dedicated_blank_page_url, step_params_for_target, tab_gate,
+    visibility_block, wait_for_attached_view,
 };
 use crate::superbot::browser::observation::{self, Observation};
 use crate::superbot::browser::operator_credentials::{SavedCredential, SavedCredentialRejection};
-use crate::superbot::browser::plan::{Step, validate_params};
+use crate::superbot::browser::plan::{self, Step, validate_params};
+
+/// Step methods available on the direct main-agent path in addition to the
+/// narrower operator read/act lists. They are only reachable through the Anvi
+/// bound broker (the operator extension allow-list stays unchanged).
+const DIRECT_EXTRA_METHODS: &[&str] = &["dblclick", "back", "forward", "reload"];
+
+fn preflight_direct_step(owned_tab_id: &str, step: &Step) -> Result<(), String> {
+    if step.tab_id != owned_tab_id {
+        return Err(format!(
+            "步骤 tabId {} 不属于本任务的专属标签 {owned_tab_id}",
+            step.tab_id
+        ));
+    }
+    if !plan::params_are_unprivileged(&step.params) {
+        return Err("步骤参数包含不允许自行授权的字段".to_string());
+    }
+    if !plan::READ_METHODS.contains(&step.method.as_str())
+        && !plan::ACT_METHODS.contains(&step.method.as_str())
+        && !DIRECT_EXTRA_METHODS.contains(&step.method.as_str())
+    {
+        return Err(format!("方法 {} 不在允许清单内", step.method));
+    }
+    Ok(())
+}
 
 use super::store::WorkspaceBrowserSessionStore;
 
@@ -58,6 +83,12 @@ pub const SNAPSHOT_REF_LIMIT: usize = 40;
 /// Bounded attempts for one saved-credential fill step (re-observing and
 /// re-validating the same document/fields between attempts).
 pub const MAX_SAVED_FILL_ATTEMPTS: u32 = 2;
+/// Raw visible text fetched from the page runtime (final model bound is tighter).
+pub(crate) const MAX_PAGE_TEXT_FETCH_CHARS: usize = 16_000;
+/// Raw HTML fetched from the page runtime (final model bound is tighter).
+pub(crate) const MAX_PAGE_HTML_FETCH_CHARS: usize = 12_000;
+/// Bounded wait for back/forward/reload navigation to start after runtime hint.
+const HISTORY_NAVIGATION_START_WAIT: Duration = Duration::from_millis(1_200);
 
 /// The broker's per-session live target plus the last page guard.
 #[derive(Clone, Debug)]
@@ -140,6 +171,48 @@ fn is_credential_input_ref(entry: &observation::RefEntry) -> bool {
     observation::is_login_input_ref(entry)
 }
 
+/// Maps visible host snapshot refs to bounded, value-free structured refs.
+fn observation_refs(
+    observation: &Observation,
+) -> Vec<anvil_browser_session::BrowserObservationRef> {
+    observation
+        .refs
+        .iter()
+        .filter(|entry| entry.visible)
+        .take(SNAPSHOT_REF_LIMIT)
+        .filter_map(|entry| {
+            let id = observation::sanitize_page_text(entry.id.trim(), 24);
+            if id.is_empty() {
+                return None;
+            }
+            let tag = entry.tag.trim().to_ascii_lowercase();
+            let role = entry.role.trim().to_ascii_lowercase();
+            let kind = entry.kind.trim().to_ascii_lowercase();
+            let checkable = (tag == "input" && matches!(kind.as_str(), "checkbox" | "radio"))
+                || matches!(role.as_str(), "checkbox" | "radio" | "switch");
+            let option = tag == "option" || role == "option";
+            Some(anvil_browser_session::BrowserObservationRef {
+                ref_id: id,
+                tag: observation::sanitize_page_text(&entry.tag, 20),
+                role: observation::sanitize_page_text(&entry.role, 30),
+                name: observation::sanitize_page_text(
+                    if entry.name.trim().is_empty() {
+                        entry.text.trim()
+                    } else {
+                        entry.name.trim()
+                    },
+                    80,
+                ),
+                kind: observation::sanitize_page_text(&entry.kind, 24),
+                visible: true,
+                disabled: entry.disabled,
+                checked: checkable.then_some(entry.checked),
+                selected: option.then_some(entry.selected),
+            })
+        })
+        .collect()
+}
+
 /// Converts the host `Observation` into the bounded protocol observation.
 ///
 /// Only interactive names/roles/disabled state are included; input values,
@@ -151,6 +224,7 @@ pub(crate) fn observation_to_browser_observation(observation: &Observation) -> B
         text_summary: anvil_browser_session::bound_text(&observation.text_summary, 400),
         refs_summary: collab::refs_summary(observation)
             .map(|summary| anvil_browser_session::bound_text(&summary, 512)),
+        refs: observation_refs(observation),
         auth_state: collab::page_auth_state(observation),
         document_id: (!observation.document_id.is_empty())
             .then(|| anvil_browser_session::bound_text(&observation.document_id, 64)),
@@ -168,6 +242,39 @@ pub(crate) fn observation_to_browser_observation(observation: &Observation) -> B
 /// secret-like URLs are rejected). `Fill` is for non-secret input only;
 /// credential fields are filled exclusively by
 /// [`BrowserBroker::inject_credential_fill`].
+fn act_target_params(target: &ActTarget) -> Value {
+    match target {
+        ActTarget::Ref { r#ref } => json!({ "ref": r#ref }),
+        ActTarget::Selector { selector } => json!({ "selector": selector }),
+        ActTarget::Text { text } => json!({ "text": text }),
+        ActTarget::Point { x, y } => json!({ "x": x, "y": y }),
+    }
+}
+
+fn validate_fill_target_observation<'a>(
+    target: &ActTarget,
+    observation: &'a Observation,
+) -> Result<Option<&'a observation::RefEntry>, BrokerError> {
+    let ActTarget::Ref { r#ref } = target else {
+        return Ok(None);
+    };
+    let Some(entry) = observation
+        .refs
+        .iter()
+        .find(|entry| entry.id == *r#ref && entry.visible)
+    else {
+        return Err(BrokerError::failed(
+            "fill target ref is not in the current observation",
+        ));
+    };
+    if is_credential_input_ref(entry) {
+        return Err(BrokerError::InvalidAct(String::from(
+            "credential fields must be filled by the host credential broker",
+        )));
+    }
+    Ok(Some(entry))
+}
+
 pub(crate) fn plan_public_act(
     act: &BrowserAct,
     observation: &Observation,
@@ -177,6 +284,77 @@ pub(crate) fn plan_public_act(
         BrowserAct::Click { r#ref } => PublicActPlan::Step {
             method: "click".into(),
             params: json!({ "ref": r#ref }),
+        },
+        BrowserAct::ClickTarget { target } => PublicActPlan::Step {
+            method: "click".into(),
+            params: act_target_params(target),
+        },
+        BrowserAct::FillTarget { target, value } => {
+            validate_fill_target_observation(target, observation)?;
+            match value {
+                FillValue::Text { value } => PublicActPlan::Step {
+                    method: "fill".into(),
+                    params: {
+                        let mut params = act_target_params(target);
+                        params["value"] = json!(value);
+                        params
+                    },
+                },
+                FillValue::Select { option } => PublicActPlan::Step {
+                    method: "fill".into(),
+                    params: {
+                        let mut params = act_target_params(target);
+                        params["value"] = json!(option);
+                        params
+                    },
+                },
+                FillValue::Toggle { checked } => match target {
+                    ActTarget::Ref { r#ref } => {
+                        let Some(entry) = observation
+                            .refs
+                            .iter()
+                            .find(|entry| entry.id == *r#ref && entry.visible)
+                        else {
+                            return Err(BrokerError::failed(
+                                "fill target ref is not in the current observation",
+                            ));
+                        };
+                        if entry.checked == *checked {
+                            PublicActPlan::NoOp
+                        } else {
+                            PublicActPlan::Step {
+                                method: "click".into(),
+                                params: json!({ "ref": r#ref }),
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(BrokerError::InvalidAct(String::from(
+                            "toggle fill requires a snapshot ref",
+                        )));
+                    }
+                },
+            }
+        }
+        BrowserAct::Hover { target } => PublicActPlan::Step {
+            method: "hover".into(),
+            params: act_target_params(target),
+        },
+        BrowserAct::DblClick { target } => PublicActPlan::Step {
+            method: "dblclick".into(),
+            params: act_target_params(target),
+        },
+        BrowserAct::Back => PublicActPlan::Step {
+            method: "back".into(),
+            params: json!({}),
+        },
+        BrowserAct::Forward => PublicActPlan::Step {
+            method: "forward".into(),
+            params: json!({}),
+        },
+        BrowserAct::Reload => PublicActPlan::Step {
+            method: "reload".into(),
+            params: json!({}),
         },
         BrowserAct::Fill { r#ref, value } => {
             let Some(entry) = observation
@@ -266,6 +444,32 @@ pub(crate) fn plan_public_act(
                 "timeoutMs": timeout_ms.unwrap_or(10_000).clamp(1, 60_000),
             }),
         },
+        BrowserAct::WaitForTarget {
+            selector,
+            text,
+            url,
+            timeout_ms,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(selector) = selector {
+                params.insert("selector".into(), json!(selector));
+            }
+            if let Some(text) = text {
+                params.insert("text".into(), json!(text));
+            }
+            if let Some(url) = url {
+                params.insert("url".into(), json!(url));
+            }
+            params.insert("state".into(), json!("visible"));
+            params.insert(
+                "timeoutMs".into(),
+                json!(timeout_ms.unwrap_or(10_000).clamp(1, 60_000)),
+            );
+            PublicActPlan::Step {
+                method: "waitFor".into(),
+                params: Value::Object(params),
+            }
+        }
     };
     Ok(plan)
 }
@@ -593,8 +797,16 @@ impl TauriBrowserBroker {
                 "navigation did not commit in time",
             ));
         }
-        if matches!(method, "click" | "fill" | "press") {
-            let deadline = Instant::now() + ACTION_NAVIGATION_START_WAIT;
+        if matches!(
+            method,
+            "click" | "fill" | "press" | "hover" | "dblclick" | "back" | "forward" | "reload"
+        ) {
+            let start_wait = if matches!(method, "back" | "forward" | "reload") {
+                HISTORY_NAVIGATION_START_WAIT
+            } else {
+                ACTION_NAVIGATION_START_WAIT
+            };
+            let deadline = Instant::now() + start_wait;
             loop {
                 if self.browser.navigation_is_pending(&tab_id) {
                     if self
@@ -739,7 +951,7 @@ impl TauriBrowserBroker {
                     params: json!({ "ref": fresh_fill.ref_id, "value": fresh_fill.value }),
                     tab_id: target.tab_id.clone(),
                 };
-                if preflight_step(&target.tab_id, &step).is_err() {
+                if preflight_direct_step(&target.tab_id, &step).is_err() {
                     return Ok(FillOutcome::Unavailable {
                         state: CredentialState::Available,
                     });
@@ -767,6 +979,166 @@ impl TauriBrowserBroker {
             });
         }
         Ok(FillOutcome::Filled {
+            fields: planned.iter().map(|fill| fill.key.clone()).collect(),
+        })
+    }
+
+    fn read_page_content(
+        &mut self,
+        session: &BrowserSessionId,
+        method: &str,
+        selector: Option<&str>,
+        limit: usize,
+    ) -> Result<PageContent, BrokerError> {
+        self.require_ready(session)?;
+        let target = self.live_target(session)?;
+        let mut params = serde_json::Map::new();
+        params.insert("tabId".into(), json!(target.tab_id));
+        if let Some(selector) = selector {
+            let trimmed = selector.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 512
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(BrokerError::InvalidAct(String::from(
+                    "selector must be 1..=512 characters without control characters",
+                )));
+            }
+            params.insert("selector".into(), json!(trimmed));
+        }
+        let reply = self.dispatch(&target, method, Value::Object(params))?;
+        let raw = reply
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BrokerError::failed("page content reply was not text"))?;
+        let truncated = raw.chars().count() > limit;
+        let content: String = raw.chars().take(limit).collect();
+        Ok(PageContent {
+            content,
+            truncated,
+            selector: selector.map(|value| value.trim().to_string()),
+        })
+    }
+
+    fn direct_outcome_from_rejection(
+        rejection: SavedCredentialRejection,
+        observation: &Observation,
+    ) -> DirectAutoLoginOutcome {
+        match rejection {
+            SavedCredentialRejection::OriginMismatch => DirectAutoLoginOutcome::Rejected,
+            SavedCredentialRejection::CaptchaPresent
+            | SavedCredentialRejection::VerificationPresent => {
+                DirectAutoLoginOutcome::VerificationRequired {
+                    fields: collab::verification_fields_meta(observation),
+                }
+            }
+            SavedCredentialRejection::NotLoginPage
+            | SavedCredentialRejection::SensitivePage
+            | SavedCredentialRejection::UnknownSavedField
+            | SavedCredentialRejection::MissingRequiredField
+            | SavedCredentialRejection::UnmappedField
+            | SavedCredentialRejection::AmbiguousIdentity
+            | SavedCredentialRejection::EmptyPlan => DirectAutoLoginOutcome::Unavailable,
+        }
+    }
+
+    /// Host-only saved-login auto-fill for the direct main-agent path. Never
+    /// returns credential values; only value-free field keys/metadata.
+    fn direct_auto_login_inner(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<DirectAutoLoginOutcome, BrokerError> {
+        self.require_ready(session)?;
+        let (observation, _) = self.observe_live(session)?;
+        if observation.has_captcha || observation.has_verification_field() {
+            return Ok(DirectAutoLoginOutcome::VerificationRequired {
+                fields: collab::verification_fields_meta(&observation),
+            });
+        }
+        if !observation.has_password {
+            return Ok(DirectAutoLoginOutcome::NotLogin);
+        }
+        let Some((origin, display_site)) =
+            crate::superbot::browser::observation::credential_site(&observation.url)
+        else {
+            return Ok(DirectAutoLoginOutcome::NotLogin);
+        };
+        let Some(saved) =
+            SavedCredential::load_for_origin(self.catalog_database.as_deref(), &origin)
+        else {
+            return Ok(DirectAutoLoginOutcome::Missing {
+                page: DirectLoginPage {
+                    origin,
+                    display_site,
+                    fields: collab::credential_fields_meta(&observation),
+                },
+            });
+        };
+        let planned = match saved.fill_refs_for_observation(&observation) {
+            Ok(planned) => planned,
+            Err(rejection) => {
+                return Ok(Self::direct_outcome_from_rejection(rejection, &observation));
+            }
+        };
+        let base_document = observation.document_id.clone();
+        if base_document.is_empty() || observation.page_guard().is_none() {
+            return Ok(DirectAutoLoginOutcome::Unavailable);
+        }
+        for planned_fill in &planned {
+            let mut attempt = 1u32;
+            loop {
+                if attempt > MAX_SAVED_FILL_ATTEMPTS {
+                    return Ok(DirectAutoLoginOutcome::Unavailable);
+                }
+                let (fresh, _) = self.observe_live(session)?;
+                if fresh.document_id != base_document || fresh.page_guard().is_none() {
+                    return Ok(DirectAutoLoginOutcome::Unavailable);
+                }
+                if fresh.has_captcha || fresh.has_verification_field() {
+                    return Ok(DirectAutoLoginOutcome::VerificationRequired {
+                        fields: collab::verification_fields_meta(&fresh),
+                    });
+                }
+                let fresh_fills = match saved.fill_refs_for_observation(&fresh) {
+                    Ok(fills) => fills,
+                    Err(rejection) => {
+                        return Ok(Self::direct_outcome_from_rejection(rejection, &fresh));
+                    }
+                };
+                let Some(fresh_fill) = fresh_fills
+                    .iter()
+                    .find(|candidate| candidate.key == planned_fill.key)
+                else {
+                    return Ok(DirectAutoLoginOutcome::Unavailable);
+                };
+                let target = self.live_target(session)?;
+                let step = Step {
+                    method: "fill".into(),
+                    params: json!({ "ref": fresh_fill.ref_id, "value": fresh_fill.value }),
+                    tab_id: target.tab_id.clone(),
+                };
+                if preflight_direct_step(&target.tab_id, &step).is_err() {
+                    return Ok(DirectAutoLoginOutcome::Unavailable);
+                }
+                let guard = self.live.get(session).and_then(|page| page.guard.clone());
+                let dispatch_params = step_params_for_target(&step, &target, guard.as_ref());
+                match self.dispatch(&target, "fill", dispatch_params) {
+                    Ok(_) => break,
+                    Err(error @ BrokerError::TabClosed) => return Err(error),
+                    Err(_) if attempt < MAX_SAVED_FILL_ATTEMPTS => {
+                        attempt = attempt.saturating_add(1);
+                    }
+                    Err(_) => return Ok(DirectAutoLoginOutcome::Unavailable),
+                }
+            }
+        }
+        let (after, _) = self.observe_live(session)?;
+        if after.has_captcha || after.has_verification_field() {
+            return Ok(DirectAutoLoginOutcome::VerificationRequired {
+                fields: collab::verification_fields_meta(&after),
+            });
+        }
+        Ok(DirectAutoLoginOutcome::Filled {
             fields: planned.iter().map(|fill| fill.key.clone()).collect(),
         })
     }
@@ -826,7 +1198,7 @@ impl BrowserBroker for TauriBrowserBroker {
             params,
             tab_id: target.tab_id.clone(),
         };
-        preflight_step(&target.tab_id, &step).map_err(|reason| {
+        preflight_direct_step(&target.tab_id, &step).map_err(|reason| {
             BrokerError::InvalidAct(anvil_browser_session::bound_text(&reason, 200))
         })?;
         validate_params(&step.method, &step.params).map_err(|reason| {
@@ -857,6 +1229,29 @@ impl BrowserBroker for TauriBrowserBroker {
             };
         }
         Ok(())
+    }
+
+    fn page_text(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        self.read_page_content(session, "text", selector, MAX_PAGE_TEXT_FETCH_CHARS)
+    }
+
+    fn page_html(
+        &mut self,
+        session: &BrowserSessionId,
+        selector: Option<&str>,
+    ) -> Result<PageContent, BrokerError> {
+        self.read_page_content(session, "html", selector, MAX_PAGE_HTML_FETCH_CHARS)
+    }
+
+    fn direct_auto_login(
+        &mut self,
+        session: &BrowserSessionId,
+    ) -> Result<DirectAutoLoginOutcome, BrokerError> {
+        self.direct_auto_login_inner(session)
     }
 
     fn status(&mut self, session: &BrowserSessionId) -> Result<Option<BrokerStatus>, BrokerError> {
@@ -969,6 +1364,16 @@ mod tests {
             "{summary}"
         );
         assert!(!summary.contains("@5"), "hidden ref leaked: {summary}");
+        // Structured refs: visible controls only, value-free metadata + state.
+        assert_eq!(converted.refs.len(), 5);
+        assert_eq!(converted.refs[0].ref_id, "@1");
+        assert_eq!(converted.refs[0].role, "textbox");
+        assert_eq!(converted.refs[0].name, "Email");
+        assert_eq!(converted.refs[0].kind, "email");
+        assert!(converted.refs[0].visible);
+        assert_eq!(converted.refs[2].checked, Some(false));
+        assert_eq!(converted.refs[3].disabled, true);
+        assert!(converted.refs.iter().all(|entry| entry.ref_id != "@5"));
         assert!(!summary.contains("SELECTED-VALUE-SENTINEL"), "{summary}");
         assert!(!summary.contains("OPTION-VALUE-SENTINEL"), "{summary}");
         let json = serde_json::to_string(&converted).unwrap();
@@ -1156,6 +1561,127 @@ mod tests {
             }
         );
 
+        // Direct target variants map the same owned page methods.
+        let selector_click = BrowserAct::ClickTarget {
+            target: ActTarget::Selector {
+                selector: "#submit".into(),
+            },
+        };
+        assert_eq!(
+            plan_public_act(&selector_click, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "click".into(),
+                params: json!({ "selector": "#submit" }),
+            }
+        );
+        let point_click = BrowserAct::ClickTarget {
+            target: ActTarget::Point { x: 12, y: 34 },
+        };
+        assert_eq!(
+            plan_public_act(&point_click, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "click".into(),
+                params: json!({ "x": 12, "y": 34 }),
+            }
+        );
+        let selector_fill = BrowserAct::FillTarget {
+            target: ActTarget::Selector {
+                selector: "#search".into(),
+            },
+            value: FillValue::Text {
+                value: "widgets".into(),
+            },
+        };
+        assert_eq!(
+            plan_public_act(&selector_fill, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "fill".into(),
+                params: json!({ "selector": "#search", "value": "widgets" }),
+            }
+        );
+        let select_target = BrowserAct::FillTarget {
+            target: ActTarget::Selector {
+                selector: "select#lang".into(),
+            },
+            value: FillValue::Select {
+                option: "中文".into(),
+            },
+        };
+        assert_eq!(
+            plan_public_act(&select_target, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "fill".into(),
+                params: json!({ "selector": "select#lang", "value": "中文" }),
+            }
+        );
+        let toggle_target = BrowserAct::FillTarget {
+            target: ActTarget::Ref {
+                r#ref: "@3".into(),
+            },
+            value: FillValue::Toggle { checked: true },
+        };
+        assert_eq!(
+            plan_public_act(&toggle_target, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "click".into(),
+                params: json!({ "ref": "@3" }),
+            }
+        );
+        let hover = BrowserAct::Hover {
+            target: ActTarget::Ref {
+                r#ref: "@1".into(),
+            },
+        };
+        assert_eq!(
+            plan_public_act(&hover, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "hover".into(),
+                params: json!({ "ref": "@1" }),
+            }
+        );
+        let dblclick = BrowserAct::DblClick {
+            target: ActTarget::Selector {
+                selector: ".row".into(),
+            },
+        };
+        assert_eq!(
+            plan_public_act(&dblclick, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "dblclick".into(),
+                params: json!({ "selector": ".row" }),
+            }
+        );
+        for (act, method) in [
+            (BrowserAct::Back, "back"),
+            (BrowserAct::Forward, "forward"),
+            (BrowserAct::Reload, "reload"),
+        ] {
+            assert_eq!(
+                plan_public_act(&act, &observation).unwrap(),
+                PublicActPlan::Step {
+                    method: method.into(),
+                    params: json!({}),
+                }
+            );
+        }
+        let wait_target = BrowserAct::WaitForTarget {
+            selector: Some(".done".into()),
+            text: None,
+            url: None,
+            timeout_ms: Some(2_000),
+        };
+        assert_eq!(
+            plan_public_act(&wait_target, &observation).unwrap(),
+            PublicActPlan::Step {
+                method: "waitFor".into(),
+                params: json!({
+                    "selector": ".done",
+                    "state": "visible",
+                    "timeoutMs": 2_000,
+                }),
+            }
+        );
+
         // Credential-like refs / values / URLs are rejected by validate_public.
         let password_fill = BrowserAct::Fill {
             r#ref: "@2".into(),
@@ -1175,6 +1701,30 @@ mod tests {
         };
         assert!(matches!(
             plan_public_act(&secret_value, &observation),
+            Err(BrokerError::InvalidAct(_))
+        ));
+        let credential_ref_target = BrowserAct::FillTarget {
+            target: ActTarget::Ref {
+                r#ref: "@2".into(),
+            },
+            value: FillValue::Text {
+                value: "typed-by-model".into(),
+            },
+        };
+        assert!(matches!(
+            plan_public_act(&credential_ref_target, &observation),
+            Err(BrokerError::InvalidAct(_))
+        ));
+        let credential_selector_target = BrowserAct::FillTarget {
+            target: ActTarget::Selector {
+                selector: "input[type=password]".into(),
+            },
+            value: FillValue::Text {
+                value: "typed-by-model".into(),
+            },
+        };
+        assert!(matches!(
+            plan_public_act(&credential_selector_target, &observation),
             Err(BrokerError::InvalidAct(_))
         ));
         let secret_url = BrowserAct::Navigate {
@@ -1245,6 +1795,54 @@ mod tests {
                 assert!(!fields[0].secret);
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn direct_auto_login_rejection_mapping_is_value_free() {
+        let observation = page_observation();
+        assert_eq!(
+            TauriBrowserBroker::direct_outcome_from_rejection(
+                SavedCredentialRejection::OriginMismatch,
+                &observation
+            ),
+            DirectAutoLoginOutcome::Rejected
+        );
+        assert_eq!(
+            TauriBrowserBroker::direct_outcome_from_rejection(
+                SavedCredentialRejection::CaptchaPresent,
+                &observation
+            ),
+            DirectAutoLoginOutcome::VerificationRequired { fields: None }
+        );
+        let mut verification = page_observation();
+        verification.refs[0].kind = "otp".into();
+        verification.refs[0].name = "验证码".into();
+        verification.refs[0].text = "请输入验证码".into();
+        verification.has_password = false;
+        match TauriBrowserBroker::direct_outcome_from_rejection(
+            SavedCredentialRejection::VerificationPresent,
+            &verification,
+        ) {
+            DirectAutoLoginOutcome::VerificationRequired { fields: Some(fields) } => {
+                assert_eq!(fields[0].field_type, "otp");
+                assert!(!fields[0].secret);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        for rejection in [
+            SavedCredentialRejection::NotLoginPage,
+            SavedCredentialRejection::SensitivePage,
+            SavedCredentialRejection::UnknownSavedField,
+            SavedCredentialRejection::MissingRequiredField,
+            SavedCredentialRejection::UnmappedField,
+            SavedCredentialRejection::AmbiguousIdentity,
+            SavedCredentialRejection::EmptyPlan,
+        ] {
+            assert_eq!(
+                TauriBrowserBroker::direct_outcome_from_rejection(rejection, &observation),
+                DirectAutoLoginOutcome::Unavailable
+            );
         }
     }
 

@@ -8250,6 +8250,10 @@ mod placement_tests {
         assert!(script.contains("function collectVisibleText(root, limit)"));
         assert!(script.contains("collectVisibleText(body, 400)"));
         assert!(script.contains("collectVisibleText(document.body, 30000)"));
+        // Direct browser.text supports an optional selector scoped to one root.
+        assert!(script.contains("if (params.selector) {"));
+        assert!(script.contains("resolveTarget({ selector: params.selector }, true)"));
+        assert!(script.contains("collectVisibleText(textTarget.el, 30000)"));
         for needle in [
             "__anvil_action",
             "__anvil_context",

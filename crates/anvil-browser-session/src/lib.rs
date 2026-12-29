@@ -28,9 +28,11 @@ pub mod machine;
 pub mod protocol;
 
 pub use broker::{
-    BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation, BrowserSessionRecord,
-    BrowserSessionStore, BrowserTabBinding, CredentialFillRequest, FillOutcome, FillValue,
-    InMemoryBrowserSessionStore, OpenOutcome, ScrollDirection, SessionState, StoreError,
+    ActTarget, BrokerError, BrokerStatus, BrowserAct, BrowserBroker, BrowserObservation,
+    BrowserObservationRef, BrowserSessionRecord, BrowserSessionStore, BrowserTabBinding,
+    CredentialFillRequest, DirectAutoLoginOutcome, DirectLoginPage, FillOutcome, FillValue,
+    InMemoryBrowserSessionStore, OpenOutcome, PageContent, ScrollDirection, SessionState,
+    StoreError,
 };
 pub use machine::{
     ActionDescriptor, ActionGate, ActivationStarted, ActivationStatus, ActivationSummary,
