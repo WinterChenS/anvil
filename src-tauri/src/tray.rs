@@ -324,12 +324,18 @@ mod native {
     pub fn setup(app: &tauri::App, language: &str) -> tauri::Result<()> {
         let handle = app.handle();
         let (menu, tray_handles) = build_menu(handle, language)?;
-        // Raw RGBA avoids pulling in PNG decoding just for one 32x32 icon; it
-        // is generated from icons/32x32.png and kept beside the other icons.
+        // Raw RGBA avoids pulling in PNG decoding just for one 32x32 icon.
+        // Non-macOS platforms use the color icon generated from
+        // icons/32x32.png; macOS uses the monochrome menu-bar template so the
+        // system colors it for light and dark menu bars.
+        #[cfg(target_os = "macos")]
+        let icon = Image::new(include_bytes!("../icons/tray-template-32.rgba"), 32, 32);
+        #[cfg(not(target_os = "macos"))]
         let icon = Image::new(include_bytes!("../icons/tray-32.rgba"), 32, 32);
         TrayIconBuilder::with_id(TRAY_ID)
             .menu(&menu)
             .icon(icon)
+            .icon_as_template(cfg!(target_os = "macos"))
             .tooltip("Anvil")
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id().as_ref() {
@@ -592,6 +598,15 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn tray_icon_bytes_are_32px_rgba_and_the_template_differs() {
+            let color = include_bytes!("../icons/tray-32.rgba");
+            let template = include_bytes!("../icons/tray-template-32.rgba");
+            assert_eq!(color.len(), 32 * 32 * 4);
+            assert_eq!(template.len(), 32 * 32 * 4);
+            assert_ne!(color.as_slice(), template.as_slice());
+        }
 
         #[test]
         fn tray_menu_labels_follow_the_ui_language() {
