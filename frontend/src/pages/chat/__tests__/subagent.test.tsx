@@ -449,7 +449,7 @@ describe('unified agent activity', () => {
     expect(screen.getByTestId('chat-subagent-running-icon')).toHaveClass('is-loading')
   })
 
-  it('lists both kinds in one panel with distinct category tags and worker details', () => {
+  it('lists both kinds in one panel as task, model and status, without badge or evidence noise', () => {
     const onOpen = vi.fn()
     const agents = [
       subAgentFromLive({ ...base, id: 'a', status: 'running', name: 'scout', task: 'count files' }),
@@ -473,21 +473,54 @@ describe('unified agent activity', () => {
     const popover = screen.getByTestId('chat-subagent-popover')
     expect(popover).toHaveAttribute('aria-label', '子 Bot / 后台任务')
     expect(popover).toHaveTextContent('子 Bot / 后台任务')
-    const subRow = screen.getByTestId('chat-subagent-item').closest('li')
-    expect(subRow).not.toBeNull()
-    expect(within(subRow as HTMLElement).getByTestId('chat-activity-kind')).toHaveTextContent('子 Bot')
+    const subRow = screen.getByTestId('chat-subagent-item').closest('li') as HTMLElement
+    expect(within(subRow).getByTitle('count files')).toHaveTextContent('count files')
+    // No reported evidence yet: the row says so instead of printing layers.
+    expect(within(subRow).getByTestId('chat-subagent-row-model')).toHaveTextContent('尚未确认')
+    expect(within(subRow).getByTestId('chat-subagent-row-status')).toHaveTextContent('运行中')
+    expect(within(subRow).queryByTestId('chat-activity-kind')).toBeNull()
+    expect(within(subRow).queryByTestId('chat-subagent-row-mode')).toBeNull()
+    expect(subRow).not.toHaveTextContent('子 Bot')
+    expect(subRow).not.toHaveTextContent('未指定模式')
+    expect(subRow).not.toHaveTextContent('请求模型')
+    expect(subRow).not.toHaveTextContent('实际模型（上游回报）')
+    expect(subRow).not.toHaveTextContent('运行时事件')
     fireEvent.click(screen.getByTestId('chat-subagent-item'))
     expect(onOpen).toHaveBeenCalledWith('a')
 
     const workerRow = screen.getByTestId('chat-worker-item')
-    expect(within(workerRow).getByTestId('chat-activity-kind')).toHaveTextContent('后台任务')
-    expect(within(workerRow).getByTestId('chat-activity-mode')).toHaveTextContent('异步')
-    expect(workerRow).toHaveTextContent('worker')
     expect(workerRow).toHaveTextContent('implement the tabbed browser')
-    expect(workerRow).toHaveTextContent('provider/model')
-    expect(workerRow).toHaveTextContent('已运行 1m 5s')
+    expect(within(workerRow).getByTestId('chat-worker-row-model')).toHaveTextContent(
+      'provider/model',
+    )
+    expect(within(workerRow).getByTestId('chat-worker-row-status')).toHaveTextContent('运行中')
+    expect(within(workerRow).queryByTestId('chat-activity-kind')).toBeNull()
+    expect(within(workerRow).queryByTestId('chat-activity-mode')).toBeNull()
+    expect(workerRow).not.toHaveTextContent('后台任务')
+    expect(workerRow).not.toHaveTextContent('异步')
+    expect(workerRow).not.toHaveTextContent('已运行')
     // Finished workers are not listed as active background tasks.
     expect(screen.getAllByTestId('chat-worker-item')).toHaveLength(1)
+  })
+
+  it('leaves the model off a worker row that has no concrete model id', () => {
+    render(
+      wrap(
+        <SubAgentList
+          agents={[]}
+          workers={[worker({ id: 'w-plain', model: null, task: 'check the build output' })]}
+          activeId={null}
+          onOpen={() => undefined}
+          onArchive={() => undefined}
+          onArchiveCompleted={() => undefined}
+          onClose={() => undefined}
+        />,
+      ),
+    )
+    const workerRow = screen.getByTestId('chat-worker-item')
+    expect(workerRow).toHaveTextContent('check the build output')
+    expect(within(workerRow).getByTestId('chat-worker-row-status')).toHaveTextContent('运行中')
+    expect(within(workerRow).queryByTestId('chat-worker-row-model')).toBeNull()
   })
 
   it('works with only workers or only sub-agents, and renders nothing with neither', () => {

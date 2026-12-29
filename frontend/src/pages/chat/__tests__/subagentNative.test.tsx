@@ -15,6 +15,7 @@ import {
   SubAgentList,
   mergeSubAgents,
   subAgentFromLive,
+  type SubAgentView,
 } from '../SubAgents'
 
 afterEach(() => cleanup())
@@ -115,13 +116,13 @@ const layeredEvidence: ModelEvidenceView = {
 }
 
 describe('native sub-agent evidence display', () => {
-  it('shows explicit sync, async and unspecified modes from normalized data, never from the card kind', () => {
+  it('keeps explicit sync, async and unspecified modes from normalized data on the row, and labels them in the drawer', () => {
     const agents = [
       subAgentFromLive(live({ id: 'sync-1', name: 'scout', mode: 'sync' })),
       subAgentFromLive(live({ id: 'async-1', name: 'reviewer', mode: 'async' })),
       subAgentFromLive(live({ id: 'legacy-1', name: 'worker' })),
     ]
-    render(
+    const view = render(
       wrap(
         <SubAgentList
           agents={agents}
@@ -134,11 +135,26 @@ describe('native sub-agent evidence display', () => {
       ),
     )
     const rows = screen.getAllByTestId('chat-subagent-item').map((item) => item.closest('li') as HTMLElement)
-    expect(within(rows[0]).getByTestId('chat-subagent-row-mode')).toHaveTextContent('同步')
-    expect(within(rows[1]).getByTestId('chat-subagent-row-mode')).toHaveTextContent('异步')
+    expect(rows[0]).toHaveAttribute('data-mode', 'sync')
+    expect(rows[1]).toHaveAttribute('data-mode', 'async')
     // Old records without normalized mode must not be guessed as async/sync.
-    expect(within(rows[2]).getByTestId('chat-subagent-row-mode')).toHaveTextContent('未指定模式')
-    expect(within(rows[2]).getByTestId('chat-subagent-row-mode')).toHaveAttribute('data-mode', 'unspecified')
+    expect(rows[2]).toHaveAttribute('data-mode', 'unspecified')
+    // The list row carries no mode badge: one task name, one model, one state.
+    for (const row of rows) {
+      expect(within(row).queryByTestId('chat-subagent-row-mode')).toBeNull()
+      expect(row.textContent ?? '').not.toMatch(/同步|异步|未指定模式/)
+    }
+    view.unmount()
+
+    // The drawer is still where the normalized mode is spelled out.
+    const labels = ['同步', '异步', '未指定模式']
+    agents.forEach((agent, index) => {
+      const drawer = render(
+        wrap(<SubAgentDrawer agent={agent} onClose={() => undefined} onArchive={() => undefined} />),
+      )
+      expect(screen.getByTestId('chat-subagent-drawer-mode')).toHaveTextContent(labels[index])
+      drawer.unmount()
+    })
   })
 
   it('shows requested, effective, resolved and host-observed model layers with distinct sources', () => {
@@ -354,18 +370,20 @@ describe('native sub-agent evidence display', () => {
     )
     const legacyRow = screen.getByTestId('chat-subagent-item').closest('li') as HTMLElement
     expect(legacyRow).toHaveAttribute('data-kind', 'subagent')
-    expect(within(legacyRow).getByTestId('chat-subagent-row-mode')).toHaveAttribute(
-      'data-mode',
-      'unspecified',
-    )
-    // The old background worker row is untouched: still a worker badge and async badge.
+    expect(legacyRow).toHaveAttribute('data-mode', 'unspecified')
+    expect(within(legacyRow).queryByTestId('chat-subagent-row-mode')).toBeNull()
+    // The background worker row lists like a sub-agent row: task, model, state.
     const workerRow = screen.getByTestId('chat-worker-item')
-    expect(within(workerRow).getByTestId('chat-activity-kind')).toHaveTextContent('后台任务')
-    expect(within(workerRow).getByTestId('chat-activity-mode')).toHaveTextContent('异步')
+    expect(workerRow).toHaveTextContent('old background task')
+    expect(within(workerRow).getByTestId('chat-worker-row-model')).toHaveTextContent('provider/model')
+    expect(within(workerRow).getByTestId('chat-worker-row-status')).toHaveTextContent('运行中')
+    expect(within(workerRow).queryByTestId('chat-activity-kind')).toBeNull()
+    expect(within(workerRow).queryByTestId('chat-activity-mode')).toBeNull()
     // Native host runs live in their own section, never folded into a legacy row.
     const section = screen.getByTestId('chat-native-runs')
-    expect(within(section).getByTestId('chat-native-run')).toHaveAttribute('data-run-id', 'run-host')
-    expect(within(section).getByTestId('chat-native-run')).toHaveAttribute('data-state', 'interrupted')
+    const nativeRow = within(section).getByTestId('chat-native-run')
+    expect(nativeRow).toHaveAttribute('data-run-id', 'run-host')
+    expect(nativeRow).toHaveAttribute('data-state', 'interrupted')
     expect(section.contains(workerRow)).toBe(false)
   })
 
@@ -403,6 +421,207 @@ describe('native sub-agent evidence display', () => {
     const result = screen.getByTestId('chat-subagent-result')
     expect(result.tagName).toBe('DETAILS')
     expect(result).not.toHaveAttribute('open')
+  })
+})
+
+describe('simplified activity rows', () => {
+  const listOf = (
+    agents: SubAgentView[],
+    runs: NativeRunView[] = [],
+    onOpen: (id: string) => void = () => undefined,
+  ) => (
+    <SubAgentList
+      agents={agents}
+      nativeRuns={runs}
+      activeId={null}
+      onOpen={onOpen}
+      onArchive={() => undefined}
+      onArchiveCompleted={() => undefined}
+      onClose={() => undefined}
+      onNativeReattach={() => undefined}
+      onNativeControl={() => undefined}
+    />
+  )
+
+  it('names a sub-agent row by its task and prints only one concrete model id and its status', () => {
+    const agent = subAgentFromLive(
+      live({
+        id: 'call_1#0',
+        name: 'scout',
+        mode: 'sync',
+        source: 'host_binding',
+        task: 'summarise the changelog',
+        model: 'fallback/model',
+        modelEvidence: layeredEvidence,
+        status: 'running',
+      }),
+    )
+    render(wrap(listOf([agent])))
+    const row = screen.getByTestId('chat-subagent-item').closest('li') as HTMLElement
+    expect(within(row).getByTitle('summarise the changelog')).toHaveTextContent(
+      'summarise the changelog',
+    )
+    const model = within(row).getByTestId('chat-subagent-row-model')
+    expect(model).toHaveTextContent('fixture/family/model-b')
+    expect(model).toHaveAttribute('data-tier', 'effective')
+    expect(within(row).getByTestId('chat-subagent-row-status')).toHaveTextContent('运行中')
+    // Badges, verbose evidence labels and the status source are row noise.
+    expect(row).not.toHaveTextContent('请求模型')
+    expect(row).not.toHaveTextContent('实际模型（上游回报）')
+    expect(row).not.toHaveTextContent('未指定模式')
+    expect(row).not.toHaveTextContent('运行时事件')
+    expect(row).not.toHaveTextContent('同步')
+    expect(row).not.toHaveTextContent('子 Bot')
+    expect(within(row).queryByTestId('chat-activity-kind')).toBeNull()
+    expect(within(row).queryByTestId('chat-subagent-row-mode')).toBeNull()
+    expect(within(row).queryByTestId('chat-subagent-row-models')).toBeNull()
+  })
+
+  it('falls back from reported model to resolved, concrete request, record model and unconfirmed', () => {
+    const noReported: ModelEvidenceView = {
+      ...layeredEvidence,
+      effectiveModel: undefined,
+      children: undefined,
+    }
+    const requestedOnly: ModelEvidenceView = {
+      requestedModel: { value: 'fixture/requested/model-a', source: 'explicit_tool_arg' },
+      observedAssistant: [],
+      modelStatus: 'requested_only',
+    }
+    const inherited: ModelEvidenceView = {
+      requestedModel: { value: 'ignored/inherited', source: 'parent_inheritance' },
+      observedAssistant: [],
+      modelStatus: 'requested_only',
+    }
+    const cases: Array<{ agent: SubAgentView; text: string; tier: string }> = [
+      {
+        agent: subAgentFromLive(live({ id: 'r', model: 'record/model', modelEvidence: noReported })),
+        text: 'fixture/family/model-b',
+        tier: 'resolved',
+      },
+      {
+        agent: subAgentFromLive(
+          live({ id: 'q', model: 'record/model', modelEvidence: requestedOnly }),
+        ),
+        text: 'fixture/requested/model-a',
+        tier: 'requested',
+      },
+      {
+        agent: subAgentFromLive(live({ id: 'm', model: 'record/model', modelEvidence: inherited })),
+        text: 'record/model',
+        tier: 'model',
+      },
+      {
+        agent: subAgentFromLive(live({ id: 'u', model: '' })),
+        text: '尚未确认',
+        tier: 'unconfirmed',
+      },
+    ]
+    for (const entry of cases) {
+      const view = render(wrap(listOf([entry.agent])))
+      const model = screen.getByTestId('chat-subagent-row-model')
+      expect(model).toHaveTextContent(entry.text)
+      expect(model).toHaveAttribute('data-tier', entry.tier)
+      view.unmount()
+    }
+  })
+
+  it('renders a host-owned run as task, model and state with controls behind one disclosure', () => {
+    const run = nativeRun({
+      runId: 'run-host',
+      label: 'host task',
+      state: 'running',
+      modelEvidence: layeredEvidence,
+      supportedControls: ['interrupt', 'stop'],
+    })
+    render(wrap(listOf([], [run])))
+    const row = screen.getByTestId('chat-native-run')
+    expect(within(row).getByTitle('host task')).toHaveTextContent('host task')
+    const model = within(row).getByTestId('chat-native-run-model')
+    expect(model).toHaveTextContent('fixture/family/model-b')
+    expect(model).toHaveAttribute('data-tier', 'effective')
+    expect(within(row).getByTestId('chat-native-run-status')).toHaveTextContent('运行中')
+    const meta = row.querySelector('.chat-subagent-item-meta') as HTMLElement
+    expect(meta).toHaveTextContent('fixture/family/model-b')
+    expect(meta).toHaveTextContent('运行中')
+    expect(meta).not.toHaveTextContent('请求模型')
+    expect(meta).not.toHaveTextContent('实际模型（上游回报）')
+    expect(meta).not.toHaveTextContent('宿主绑定')
+    expect(within(row).queryByTestId('chat-activity-kind')).toBeNull()
+    expect(within(row).queryByTestId('chat-native-run-mode')).toBeNull()
+
+    // Evidence and the trusted-UI controls stay reachable in the disclosure.
+    const details = within(row).getByTestId('chat-native-run-details')
+    expect(details.tagName).toBe('DETAILS')
+    const summary = details.querySelector('summary') as HTMLElement
+    expect(summary).toHaveTextContent('控制与证据')
+    expect(within(details).getByTestId('chat-subagent-evidence')).toHaveAttribute(
+      'data-status',
+      'reported',
+    )
+    const controls = within(details).getByTestId('chat-native-controls')
+    expect(within(controls).getByTestId('chat-native-control-stop')).toBeEnabled()
+    expect(within(controls).getByTestId('chat-native-control-interrupt')).toBeEnabled()
+  })
+
+  it('labels a native run by its label, then its agents, then the unnamed fallback', () => {
+    const runs = [
+      nativeRun({ runId: 'run-label', label: 'host task', agents: ['scout'] }),
+      nativeRun({ runId: 'run-agents', label: undefined, agents: ['scout', 'reviewer'] }),
+      nativeRun({ runId: 'run-none', label: undefined, agents: [] }),
+    ]
+    render(wrap(listOf([], runs)))
+    const rows = screen.getAllByTestId('chat-native-run')
+    expect(within(rows[0]).getByTitle('host task')).toHaveTextContent('host task')
+    expect(within(rows[1]).getByTitle('scout, reviewer')).toHaveTextContent('scout, reviewer')
+    expect(within(rows[2]).getByTitle('子 Bot')).toHaveTextContent('子 Bot')
+  })
+
+  it('opens the drawer with the full layered evidence when a simplified row is clicked', () => {
+    const agent = subAgentFromLive(
+      live({
+        id: 'call_1#0',
+        name: 'scout',
+        mode: 'sync',
+        source: 'host_binding',
+        task: 'count the rust files',
+        modelEvidence: layeredEvidence,
+        status: 'running',
+      }),
+    )
+    function Harness() {
+      const [openId, setOpenId] = useState<string | null>(null)
+      return (
+        <div>
+          {listOf([agent], [], setOpenId)}
+          {openId ? (
+            <SubAgentDrawer
+              agent={agent}
+              onClose={() => setOpenId(null)}
+              onArchive={() => undefined}
+            />
+          ) : null}
+        </div>
+      )
+    }
+    render(wrap(<Harness />))
+    expect(screen.queryByTestId('chat-subagent-drawer')).toBeNull()
+    fireEvent.click(screen.getByTestId('chat-subagent-item'))
+    const drawer = screen.getByTestId('chat-subagent-drawer')
+    expect(within(drawer).getByTestId('chat-subagent-drawer-mode')).toHaveTextContent('同步')
+    expect(within(drawer).getByTestId('chat-subagent-requested-model')).toHaveTextContent('请求模型')
+    expect(within(drawer).getByTestId('chat-subagent-effective-model')).toHaveTextContent(
+      '实际模型（上游回报）',
+    )
+    expect(within(drawer).getByTestId('chat-subagent-status-source')).toHaveTextContent('状态来源')
+    expect(within(drawer).getByTestId('chat-subagent-evidence')).toHaveAttribute(
+      'data-status',
+      'reported',
+    )
+    // The row behind the drawer stays a task, a model and a state.
+    const row = screen.getByTestId('chat-subagent-item').closest('li') as HTMLElement
+    expect(within(row).queryByTestId('chat-subagent-row-models')).toBeNull()
+    expect(row).not.toHaveTextContent('请求模型')
   })
 })
 

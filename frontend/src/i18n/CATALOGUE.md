@@ -428,6 +428,8 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.activity.badge.worker` | 后台任务 | Background task |
 | `chat.activity.badge.sync` | 同步 | Sync |
 | `chat.activity.badge.async` | 异步 | Async |
+| `chat.native.section.title` | 原生运行（宿主管理） | Native runs (host-owned) |
+| `chat.native.row.details` | 控制与证据 | Controls & evidence |
 | `chat.worker.toggle` | 展开或收起报告 | Show/hide report |
 | `sample.nav.chat` | 对话 {count} | Chats {count} |
 | `sample.nav.libraryMeta` | {count} 个输出物 | {count} artifacts |

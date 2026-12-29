@@ -1344,6 +1344,7 @@ button.chat-badge:hover {
   margin-top: 5px;
 }
 
+/* Only the drawer still names an explicit mode; list rows carry no badges. */
 .chat-subagent-item-tag {
   display: inline-flex;
   align-items: center;
@@ -1358,18 +1359,6 @@ button.chat-badge:hover {
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
-}
-
-.chat-subagent-item-tag.is-subagent {
-  border-color: color-mix(in oklab, var(--accent) 30%, var(--border));
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.chat-subagent-item-tag.is-worker {
-  border-color: color-mix(in oklab, var(--warn) 30%, var(--border));
-  background: var(--warn-soft);
-  color: var(--warn);
 }
 
 .chat-subagent-item-tag.is-mode {
@@ -1500,37 +1489,39 @@ button.chat-badge:hover {
 .chat-subagent-item-copy {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: var(--space-1);
   min-width: 0;
 }
 
-.chat-subagent-item-name {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-xs-plus);
-  font-weight: 600;
-}
-
-.chat-subagent-item-name small {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  font-weight: 400;
-}
-
+/* The task names the row: one line, ellipsis, the full text in `title`. */
 .chat-subagent-item-task {
   overflow: hidden;
-  color: var(--fg-2);
-  font-size: var(--text-2xs);
+  color: var(--fg);
+  font-size: var(--text-xs-plus);
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .chat-subagent-item-meta {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  min-width: 0;
   color: var(--muted);
-  font-family: var(--font-mono);
   font-size: var(--text-2xs);
+}
+
+.chat-subagent-item-model {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-subagent-item-status {
+  flex: none;
+  white-space: nowrap;
 }
 
 .chat-subagent-item-archive {
@@ -7223,6 +7214,27 @@ button.chat-activity-step-row {
   margin-top: var(--space-3);
   padding-top: var(--space-3);
   border-top: 1px solid var(--border);
+}
+
+/* A host-owned run lists like any other row; its evidence and controls sit
+   behind one compact disclosure. */
+.chat-native-run-item {
+  align-items: flex-start;
+  padding: var(--space-3) var(--space-4);
+}
+
+.chat-native-run-item .chat-subagent-dot {
+  margin-top: 5px;
+}
+
+.chat-native-run-item .chat-subagent-item-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.chat-subagent-native-evidence {
+  min-width: 0;
+  margin-top: var(--space-1);
 }
 
 .chat-native-runs-title {

@@ -12,9 +12,11 @@
 //
 // PI-SUBAGENT-06 adds layered evidence (requested vs upstream effective /
 // resolved / host-observed model and thinking, never conflating them), honest
-// sync/async mode badges taken from normalized data, and trusted-UI controls
-// for host-owned native runs. Legacy rows and the old background-worker panel
-// stay unchanged; sensitive body/prompt/output content is collapsed and bounded.
+// sync/async modes taken from normalized data, and trusted-UI controls for
+// host-owned native runs. A list row says only what the reader asked for —
+// task, the model it runs on, its state; layered evidence, mode and sources
+// live in the drawer and the native disclosure, with sensitive content
+// collapsed and bounded.
 
 import { useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
@@ -217,17 +219,6 @@ function counts(agents: SubAgentView[]): { running: number; failed: number } {
   return { running, failed }
 }
 
-/** Format a worker's running time the same way the old worker control did. */
-function workerDuration(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000))
-  if (seconds < 60) return `${seconds}s`
-  const minutes = Math.floor(seconds / 60)
-  const rest = seconds % 60
-  if (minutes < 60) return `${minutes}m ${rest}s`
-  const hours = Math.floor(minutes / 60)
-  return `${hours}h ${minutes % 60}m`
-}
-
 // ---------------------------------------------------------------------------
 // Text / evidence helpers
 // ---------------------------------------------------------------------------
@@ -345,6 +336,13 @@ function thinkingValueText(t: Translate, value: ModelValueView | undefined): str
   return value.value ?? t('chat.subagent.model.unspecified')
 }
 
+/** The model a value names, or empty when it only points at another one. */
+function concreteModelValue(value: ModelValueView | undefined): string {
+  if (!value || value.value === undefined) return ''
+  if (value.source === 'explicit_inherit' || value.source === 'parent_inheritance') return ''
+  return value.value.trim()
+}
+
 function evidenceStatusOf(evidence: ModelEvidenceView | undefined): string | undefined {
   return evidence?.modelStatus ?? evidence?.status
 }
@@ -442,6 +440,31 @@ function effectiveView(agent: SubAgentView, hostRun?: NativeRunView | null): Sub
   }
 }
 
+/**
+ * The single model id a list row prints.
+ *
+ * A row answers "what is it running on", not "which layer said so": the
+ * upstream-reported effective model first, then the resolved model, then a
+ * concrete request, then the record's own model field. The requested/
+ * effective layers and their sources stay in the drawer's evidence panel.
+ */
+interface RowModel {
+  text: string
+  tier: 'effective' | 'resolved' | 'requested' | 'model' | 'unconfirmed'
+}
+
+function rowModel(t: Translate, resolved: ResolvedEvidence, view: SubAgentView): RowModel {
+  const reported = resolved.effectiveModel ? reportedModelId(resolved.effectiveModel) : ''
+  if (reported) return { text: reported, tier: 'effective' }
+  const resolvedId = resolved.resolvedModel ? reportedModelId(resolved.resolvedModel) : ''
+  if (resolvedId) return { text: resolvedId, tier: 'resolved' }
+  const requested = concreteModelValue(resolved.requestedModel)
+  if (requested) return { text: requested, tier: 'requested' }
+  const model = view.model.trim()
+  if (model) return { text: model, tier: 'model' }
+  return { text: t('chat.subagent.model.unconfirmed'), tier: 'unconfirmed' }
+}
+
 export function matchNativeRun(agent: SubAgentView, runs: NativeRunView[] | undefined): NativeRunView | null {
   if (!runs || runs.length === 0) return null
   return (
@@ -515,7 +538,7 @@ export interface AgentActivityButtonProps extends NativeControlProps {
 /**
  * The single control above the composer for both sub-agents and background
  * workers. A background worker is just an async child, so they share one
- * trigger and one panel; the row badge says which kind a row is.
+ * trigger and one panel, and both list the same way: task, model, state.
  */
 export function AgentActivityButton({
   agents,
@@ -752,34 +775,7 @@ export function SubAgentList({
             />
           ))}
           {runningWorkers.map((worker) => (
-            <li
-              key={`worker:${worker.id}`}
-              className="chat-subagent-item chat-worker-item"
-              data-testid="chat-worker-item"
-              data-worker={worker.id}
-              data-kind="worker"
-            >
-              <span className="chat-subagent-dot is-live" data-status={worker.status} />
-              <span className="chat-subagent-item-copy">
-                <span className="chat-subagent-item-name">
-                  <span
-                    className="chat-subagent-item-tag is-worker"
-                    data-testid="chat-activity-kind"
-                  >
-                    {t('chat.activity.badge.worker')}
-                  </span>
-                  <span className="chat-subagent-item-tag is-mode" data-testid="chat-activity-mode">
-                    {t('chat.activity.badge.async')}
-                  </span>
-                  {worker.agent || 'worker'}
-                  {worker.model ? <small>{worker.model}</small> : null}
-                </span>
-                <span className="chat-subagent-item-task">{worker.task}</span>
-                <span className="chat-subagent-item-meta">
-                  {t('chat.worker.elapsed', { duration: workerDuration(worker.elapsedMs) })}
-                </span>
-              </span>
-            </li>
+            <WorkerRow key={`worker:${worker.id}`} worker={worker} />
           ))}
           {finishedAgents.map((agent) => (
             <SubAgentRow
@@ -815,6 +811,39 @@ export function SubAgentList({
   )
 }
 
+/** A running background worker: the same two lines a sub-agent row shows. */
+function WorkerRow({ worker }: { worker: WorkerInfo }) {
+  const { t } = useI18n()
+  const task = worker.task || worker.agent || t('chat.activity.badge.worker')
+  const model = (worker.model ?? '').trim()
+  return (
+    <li
+      className="chat-subagent-item chat-worker-item"
+      data-testid="chat-worker-item"
+      data-worker={worker.id}
+      data-kind="worker"
+      data-status={worker.status}
+    >
+      <span className="chat-subagent-dot is-live" data-status={worker.status} />
+      <span className="chat-subagent-item-copy">
+        <span className="chat-subagent-item-task" title={task}>
+          {task}
+        </span>
+        <span className="chat-subagent-item-meta">
+          {model ? (
+            <span className="chat-subagent-item-model" data-testid="chat-worker-row-model">
+              {model}
+            </span>
+          ) : null}
+          <span className="chat-subagent-item-status" data-testid="chat-worker-row-status">
+            {statusLabel(t, worker.status)}
+          </span>
+        </span>
+      </span>
+    </li>
+  )
+}
+
 function SubAgentRow({
   agent,
   nativeRun,
@@ -832,19 +861,16 @@ function SubAgentRow({
   const view = effectiveView(agent, nativeRun)
   const live = isRunningStatus(view.status)
   const resolved = resolveEvidence(view, nativeRun)
-  const mode = normalizeMode(view.mode)
-  const source = statusSourceCode(view, nativeRun)
-  const requested = modelValueText(t, resolved.requestedModel)
-  const effective = resolved.effectiveModel
-    ? reportedModelId(resolved.effectiveModel)
-    : t('chat.subagent.model.unconfirmed')
-  const statusText = statusLabel(t, view.status)
+  const model = rowModel(t, resolved, view)
+  // The task is what the reader delegated, so it names the row; the agent
+  // name, mode and turn counters only matter inside the drawer.
+  const task = view.task || view.result || view.error || view.name || t('chat.subagent.unnamed')
   return (
     <li
       className={`chat-subagent-item${agent.id === activeId ? ' is-active' : ''}`}
       data-kind="subagent"
-      data-mode={mode}
-      data-status-source={source}
+      data-mode={normalizeMode(view.mode)}
+      data-status-source={statusSourceCode(view, nativeRun)}
     >
       <button
         type="button"
@@ -855,39 +881,20 @@ function SubAgentRow({
       >
         <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={view.status} />
         <span className="chat-subagent-item-copy">
-          <span className="chat-subagent-item-name">
-            <span
-              className="chat-subagent-item-tag is-subagent"
-              data-testid="chat-activity-kind"
-            >
-              {t('chat.activity.badge.subagent')}
-            </span>
-            <span
-              className="chat-subagent-item-tag is-mode"
-              data-testid="chat-subagent-row-mode"
-              data-mode={mode}
-            >
-              {modeLabel(t, mode)}
-            </span>
-            {view.name || t('chat.subagent.unnamed')}
-            {view.step !== null ? (
-              <small>{t('chat.subagent.step', { step: view.step })}</small>
-            ) : null}
-          </span>
-          <span className="chat-subagent-item-task">{view.task || view.result || view.error}</span>
-          <span
-            className="chat-subagent-item-evidence"
-            data-testid="chat-subagent-row-models"
-            data-effective={resolved.effectiveModel ? 'reported' : 'unconfirmed'}
-            data-model-status={resolved.status ?? 'unknown'}
-            data-requested-source={resolved.requestedModel?.source ?? 'unknown'}
-          >
-            {t('chat.subagent.model.requested')}: {requested} ·{' '}
-            {t('chat.subagent.model.effective')}: {effective}
+          <span className="chat-subagent-item-task" title={task}>
+            {task}
           </span>
           <span className="chat-subagent-item-meta">
-            {view.turn > 0 ? `${t('chat.subagent.panel.turn', { turn: view.turn })} · ` : ''}
-            {statusText} · {sourceLabel(t, source)}
+            <span
+              className="chat-subagent-item-model"
+              data-testid="chat-subagent-row-model"
+              data-tier={model.tier}
+            >
+              {model.text}
+            </span>
+            <span className="chat-subagent-item-status" data-testid="chat-subagent-row-status">
+              {statusLabel(t, view.status)}
+            </span>
           </span>
         </span>
       </button>
@@ -922,11 +929,9 @@ function NativeRunRow({
   const { t } = useI18n()
   const view = viewFromNativeRun(run)
   const resolved = resolveEvidence(view, run)
-  const mode = normalizeMode(run.mode)
-  const requested = modelValueText(t, resolved.requestedModel)
-  const effective = resolved.effectiveModel
-    ? reportedModelId(resolved.effectiveModel)
-    : t('chat.subagent.model.unconfirmed')
+  const live = isRunningStatus(run.state)
+  const model = rowModel(t, resolved, view)
+  const label = run.label || run.agents.join(', ') || t('chat.subagent.unnamed')
   return (
     <li
       className="chat-subagent-item chat-native-run-item"
@@ -934,45 +939,40 @@ function NativeRunRow({
       data-kind="native-run"
       data-run-id={run.runId}
       data-state={run.state}
-      data-mode={mode}
+      data-mode={normalizeMode(run.mode)}
     >
+      <span className={`chat-subagent-dot${live ? ' is-live' : ''}`} data-status={run.state} />
       <div className="chat-subagent-item-copy">
-        <span className="chat-subagent-item-name">
-          <span
-            className="chat-subagent-item-tag is-subagent"
-            data-testid="chat-activity-kind"
-          >
-            {t('chat.activity.badge.subagent')}
-          </span>
-          <span
-            className="chat-subagent-item-tag is-mode"
-            data-testid="chat-native-run-mode"
-            data-mode={mode}
-          >
-            {modeLabel(t, mode)}
-          </span>
-          {run.agents.join(', ') || t('chat.subagent.unnamed')}
-        </span>
-        <span className="chat-subagent-item-evidence">
-          {t('chat.subagent.model.requested')}: {requested} ·{' '}
-          {t('chat.subagent.model.effective')}: {effective}
+        <span className="chat-subagent-item-task" title={label}>
+          {label}
         </span>
         <span className="chat-subagent-item-meta">
-          {t('chat.native.state')}: {statusLabel(t, run.state)} ·{' '}
-          {sourceLabel(t, run.statusSource)}
+          <span
+            className="chat-subagent-item-model"
+            data-testid="chat-native-run-model"
+            data-tier={model.tier}
+          >
+            {model.text}
+          </span>
+          <span className="chat-subagent-item-status" data-testid="chat-native-run-status">
+            {statusLabel(t, run.state)}
+          </span>
         </span>
-        <details className="chat-subagent-native-evidence">
-          <summary>{t('chat.subagent.evidence.title')}</summary>
+        {/* Evidence and the host controls are one disclosure: the row stays a
+            name, a model and a state, while every trusted-UI action is still
+            reachable here. */}
+        <details className="chat-subagent-native-evidence" data-testid="chat-native-run-details">
+          <summary>{t('chat.native.row.details')}</summary>
           <ModelEvidencePanel agent={view} hostRun={run} />
+          <NativeRunControls
+            run={run}
+            busy={busy}
+            error={error}
+            receipt={receipt}
+            onReattach={onReattach}
+            onControl={onControl}
+          />
         </details>
-        <NativeRunControls
-          run={run}
-          busy={busy}
-          error={error}
-          receipt={receipt}
-          onReattach={onReattach}
-          onControl={onControl}
-        />
       </div>
     </li>
   )
