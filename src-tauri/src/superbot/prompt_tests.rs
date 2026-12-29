@@ -455,6 +455,7 @@ fn prompt_includes_bounded_active_tasks_approvals_and_pending_options() {
         text: "帮我看下现在进度".to_string(),
         at: now,
         attachments: Vec::new(),
+        message_id: None,
     };
     let prompt = superbot.build_prompt(&input);
 
@@ -553,6 +554,7 @@ fn prompt_context_keeps_terminal_browser_ids_statuses_and_redacts_details() {
         text: "下一步怎么办".to_string(),
         at: now,
         attachments: Vec::new(),
+        message_id: None,
     });
     for expected in [
         "task-handoff",
@@ -601,6 +603,7 @@ fn empty_state_prompt_stays_clear_and_small() {
         text: "你好".to_string(),
         at: START,
         attachments: Vec::new(),
+        message_id: None,
     });
     for section in ["【活动任务】", "【待审批】", "【未决事项】", "【长期目标】"] {
         let position = prompt
@@ -999,6 +1002,7 @@ fn prompts_guide_external_paths_through_host_approval_cards() {
         text: "你好".to_string(),
         at: START,
         attachments: Vec::new(),
+        message_id: None,
     });
     assert!(prompt.contains("workspace.list(depth,limit,path,query)"), "{prompt}");
     assert!(prompt.contains("workspace.read(path*)"), "{prompt}");

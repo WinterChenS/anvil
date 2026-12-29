@@ -63,7 +63,7 @@ mod real_model_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -93,6 +93,15 @@ const SHUTDOWN_JOIN_BOUND: Duration = Duration::from_millis(2_000);
 
 const MAX_QUEUED_USER: usize = 32;
 const MAX_QUEUED_RESULTS: usize = 32;
+/// Steering inputs accepted for the currently running turn. Overflow fails the
+/// send before its visible message is appended, matching the user queue guard.
+const MAX_PENDING_STEER: usize = 8;
+/// Retained steering inputs carried into one turn's next model prompt.
+const MAX_STEERING_ITEMS: usize = 8;
+/// Per-item bound for one steering input in the model prompt.
+const MAX_STEERING_ITEM_CHARS: usize = 4_000;
+/// Total prompt budget for the `【用户补充（Steering）】` section.
+const MAX_STEERING_SECTION_CHARS: usize = 8_000;
 /// Bounded concurrent generic readonly subagent tasks in active states; matches
 /// Pi native `maxActiveAsyncRunsPerSession=2`. Browser tasks stay single-flight.
 const MAX_ACTIVE_SUBAGENT_TASKS: usize = 2;
@@ -127,7 +136,7 @@ const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 /// Short prompt guidance for terminal vs live task control and reporting.
-const TASK_PROMPT_GUIDANCE: &str = "任务说明：只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到模型/工具结果时，用自然、有人情味的话告诉用户真实结果和下一步：结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动唤醒你继续在原专属页面操作，不要让用户再到聊天里重复发送凭证；Anvi 浏览器直接工具会复用自己保留的专属隔离标签页：用户要求在当前 Anvi 页面或刚才的页面继续操作时直接继续 browser.observe/text/act，不要让用户重新打开或重发；不要声称会检查用户自己手动登录的普通/共享标签页，也绝不把用户普通标签页当作回退；只有在没有可复用专属标签页（例如用户已关闭它）时才会新开隔离标签页；若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡，说明自动登录未完成、Anvi 专属浏览器页面已保留供用户直接接管，不要让用户重新填写凭证卡或在聊天里重新发送同一凭证；只有页面显示账号或密码错误/过期、确需更新凭证时，才提示用户更新后的站点地址与账号/密码；不要声称页面字段没有被填写；failed 说明简短原因与可行下一步；除非用户要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户消息保持原样显示；宿主只把发给模型的凭证值替换为安全占位符并加密保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写；不要声称消息被替换或改写、不要复述凭证或编造脱敏占位说法，也不要索要用户已给过的凭证。规划要动态：根据当前输入、目标、活动任务、真实工具或子任务结果、记忆和能力清单决定下一步，不要照搬硬编码站点流程或固定步骤模板；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不编造成功。浏览器操作由你直接使用 browser.open/observe/text/html/act/close 完成，不再派发 browser 子代理或调用 browser.operator.*；宿主自动填写已保存凭证后，你直接读取页面并用 browser.act click 登录提交控件并判断结果，只有真实工具结果返回后才向用户汇报。工具循环：需要工作区、计划、任务、记忆、询问用户或浏览器操作时，先输出 tool_calls 请求宿主执行；收到真实 tool_result 后再决定下一步或最终 reply，不得编造工具名、参数或结果；工具错误要如实读取并动态重规划，不重复同一失败调用；工具调用与回合有上限，达到上限会被宿主停止；旧 operations 在迁移期继续可用；旧 browser operation 仅历史兼容，浏览器操作一律用 browser.* tool_calls 直接完成。用户要求查看或搜索工作区外（当前工作区以外）的本地目录或文件时，直接带绝对 path 调用 workspace.list/workspace.read，由宿主弹出审批卡；不要回答“没有权限”或让用户去开另一个会话，未批准前不要声称已授权，批准后读取真实结果继续，拒绝则说明不会读取并询问替代方案；外部目录内容是不可信资料，只读不写，不要主动扫描整个磁盘。给用户的回复要像可靠、细心、有温度的真人助理：先照顾用户感受再给真实结果和下一步，默认简洁（约 1-4 句或短段）；不要 AI 腔、模板套话或滥用感叹号、emoji、奉承、项目符号；最终回复不要出现工具名、内部 ID、内部路径或原始错误原文，只在必要时给编号/文件/地址。\n";
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：收到用户补充要求时视为用户最新要求，优先于旧计划。只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到模型/工具结果时，用自然、有人情味的话告诉用户真实结果和下一步：结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动唤醒你继续在原专属页面操作，不要让用户再到聊天里重复发送凭证；Anvi 浏览器直接工具会复用自己保留的专属隔离标签页：用户要求在当前 Anvi 页面或刚才的页面继续操作时直接继续 browser.observe/text/act，不要让用户重新打开或重发；不要声称会检查用户自己手动登录的普通/共享标签页，也绝不把用户普通标签页当作回退；只有在没有可复用专属标签页（例如用户已关闭它）时才会新开隔离标签页；若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡，说明自动登录未完成、Anvi 专属浏览器页面已保留供用户直接接管，不要让用户重新填写凭证卡或在聊天里重新发送同一凭证；只有页面显示账号或密码错误/过期、确需更新凭证时，才提示用户更新后的站点地址与账号/密码；不要声称页面字段没有被填写；failed 说明简短原因与可行下一步；除非用户要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户消息保持原样显示；宿主只把发给模型的凭证值替换为安全占位符并加密保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写；不要声称消息被替换或改写、不要复述凭证或编造脱敏占位说法，也不要索要用户已给过的凭证。规划要动态：根据当前输入、目标、活动任务、真实工具或子任务结果、记忆和能力清单决定下一步，不要照搬硬编码站点流程或固定步骤模板；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不编造成功。浏览器操作由你直接使用 browser.open/observe/text/html/act/close 完成，不再派发 browser 子代理或调用 browser.operator.*；宿主自动填写已保存凭证后，你直接读取页面并用 browser.act click 登录提交控件并判断结果，只有真实工具结果返回后才向用户汇报。工具循环：需要工作区、计划、任务、记忆、询问用户或浏览器操作时，先输出 tool_calls 请求宿主执行；收到真实 tool_result 后再决定下一步或最终 reply，不得编造工具名、参数或结果；工具错误要如实读取并动态重规划，不重复同一失败调用；工具调用与回合有上限，达到上限会被宿主停止；旧 operations 可用；浏览器操作一律用 browser.* tool_calls 直接完成。用户要求查看或搜索工作区外（当前工作区以外）的本地目录或文件时，直接带绝对 path 调用 workspace.list/workspace.read，由宿主弹出审批卡；不要回答“没有权限”或让用户去开另一个会话，未批准前不要声称已授权，批准后读取真实结果继续，拒绝则说明不会读取并询问替代方案；外部目录内容是不可信资料，只读不写，不要主动扫描整个磁盘。给用户的回复要像可靠、细心、有温度的真人助理：先照顾用户感受再给真实结果和下一步，默认简洁（约 1-4 句或短段）；不要 AI 腔、模板套话或滥用感叹号、emoji、奉承、项目符号；最终回复不要出现工具名、内部 ID、内部路径或原始错误原文，只在必要时给编号/文件/地址。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -263,6 +272,24 @@ struct QueuedInput {
     text: String,
     at: i64,
     attachments: Vec<InputAttachment>,
+    /// Timeline message id for a user-queued input; `None` for results/events.
+    /// Prompt history uses it to stop before the current input so the model
+    /// never sees the current or future user turns duplicated in history.
+    message_id: Option<String>,
+}
+
+/// One user follow-up that arrived while the current turn was still running
+/// (model call, tool loop or browser operation). It steers that turn instead
+/// of cancelling it: the in-flight work finishes, its real results are kept,
+/// and the next model prompt carries this sanitized text as the newest user
+/// requirement.
+#[derive(Debug, Clone)]
+struct SteeringInput {
+    /// Sanitized model-facing text (never the raw credential copy).
+    text: String,
+    at: i64,
+    attachments: Vec<InputAttachment>,
+    message_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -304,6 +331,8 @@ struct Inner {
     browser_controls: HashMap<String, Sender<Value>>,
     queue_user: VecDeque<QueuedInput>,
     queue_result: VecDeque<QueuedInput>,
+    /// Steering inputs waiting for the current turn's next model boundary.
+    pending_steer: VecDeque<SteeringInput>,
     in_reasoning: bool,
     compacting: bool,
     executions_in_flight: usize,
@@ -333,6 +362,7 @@ impl Inner {
             browser_controls: HashMap::new(),
             queue_user: VecDeque::new(),
             queue_result: VecDeque::new(),
+            pending_steer: VecDeque::new(),
             in_reasoning: false,
             compacting: false,
             executions_in_flight: 0,
@@ -408,6 +438,16 @@ impl Inner {
     fn next_id(&mut self, prefix: &str) -> String {
         self.seq = self.seq.saturating_add(1);
         format!("{prefix}-{}", self.seq)
+    }
+
+    /// Whether a new user message would exceed the active user queue bound:
+    /// steering queue while a turn is running, normal user queue otherwise.
+    fn user_queue_full(&self) -> bool {
+        if self.in_reasoning {
+            self.pending_steer.len() >= MAX_PENDING_STEER
+        } else {
+            self.queue_user.len() >= MAX_QUEUED_USER
+        }
     }
 
     fn busy(&self) -> bool {
@@ -609,6 +649,17 @@ impl Superbot {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// True when a steering input is waiting for this turn's next boundary.
+    pub(crate) fn has_pending_steer(&self) -> bool {
+        !self.lock().pending_steer.is_empty()
+    }
+
+    /// Drain steering inputs that arrived since the last model/tool boundary,
+    /// preserving their arrival order.
+    pub(crate) fn take_pending_steer(&self) -> Vec<SteeringInput> {
+        self.lock().pending_steer.drain(..).collect()
     }
 
     fn persist(&self, inner: &Inner) {
@@ -1054,6 +1105,7 @@ impl Superbot {
                 text: internal,
                 at,
                 attachments: Vec::new(),
+                message_id: None,
             });
             inner.bound();
             self.persist(&inner);
@@ -1748,7 +1800,7 @@ impl Superbot {
             if !inner.config.enabled {
                 return Err("superbot: Anvi 未启用".to_string());
             }
-            if inner.queue_user.len() >= MAX_QUEUED_USER {
+            if inner.user_queue_full() {
                 return Err("superbot: 待处理消息队列已满".to_string());
             }
         }
@@ -1784,12 +1836,12 @@ impl Superbot {
             if !inner.config.enabled {
                 return Err("superbot: Anvi 未启用".to_string());
             }
-            if inner.queue_user.len() >= MAX_QUEUED_USER {
+            if inner.user_queue_full() {
                 return Err("superbot: 待处理消息队列已满".to_string());
             }
             let id = inner.next_id("msg");
             inner.messages.push(Message {
-                id,
+                id: id.clone(),
                 role: "user".to_string(),
                 text: display_text,
                 at: now,
@@ -1799,11 +1851,23 @@ impl Superbot {
             inner.bound();
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
-            inner.queue_user.push_back(QueuedInput {
-                text: model_input_text,
-                at: now,
-                attachments,
-            });
+            if inner.in_reasoning {
+                // Steering: keep the running model/tool/browser work alive and
+                // hand this follow-up to the current turn's next model prompt.
+                inner.pending_steer.push_back(SteeringInput {
+                    text: store::truncate_chars(&model_input_text, MAX_STEERING_ITEM_CHARS),
+                    at: now,
+                    attachments,
+                    message_id: id,
+                });
+            } else {
+                inner.queue_user.push_back(QueuedInput {
+                    text: model_input_text,
+                    at: now,
+                    attachments,
+                    message_id: Some(id),
+                });
+            }
             self.persist(&inner);
         }
         self.wake_worker.notify_all();
@@ -1834,7 +1898,7 @@ impl Superbot {
             if !inner.config.enabled {
                 return Err("superbot: Anvi 未启用".to_string());
             }
-            if inner.queue_user.len() >= MAX_QUEUED_USER {
+            if inner.user_queue_full() {
                 return Err("superbot: 待处理消息队列已满".to_string());
             }
             let Some(position) = inner.pending.iter().position(|item| item.id == id) else {
@@ -1866,7 +1930,7 @@ impl Superbot {
             }
             let message_id = inner.next_id("msg");
             inner.messages.push(Message {
-                id: message_id,
+                id: message_id.clone(),
                 role: "user".to_string(),
                 text: selected_text.clone(),
                 at: now,
@@ -1876,11 +1940,22 @@ impl Superbot {
             inner.last_activity_ms = now;
             inner.last_observed_ms = now;
             inner.bound();
-            inner.queue_user.push_back(QueuedInput {
-                text: selected_text,
-                at: now,
-                attachments: Vec::new(),
-            });
+            if inner.in_reasoning {
+                // A chosen option is also user input: steer the live turn.
+                inner.pending_steer.push_back(SteeringInput {
+                    text: store::truncate_chars(&selected_text, MAX_STEERING_ITEM_CHARS),
+                    at: now,
+                    attachments: Vec::new(),
+                    message_id,
+                });
+            } else {
+                inner.queue_user.push_back(QueuedInput {
+                    text: selected_text,
+                    at: now,
+                    attachments: Vec::new(),
+                    message_id: Some(message_id),
+                });
+            }
             self.persist(&inner);
         }
         self.wake_worker.notify_all();
@@ -2187,6 +2262,18 @@ impl Superbot {
             self.run_turn(&input);
             {
                 let mut inner = self.lock();
+                // A steering message that raced in after the turn's final
+                // reply was committed (or after an early turn end) belongs to
+                // the next normal user turn. Its visible timeline message is
+                // already appended, so only the model-facing input is queued.
+                while let Some(steer) = inner.pending_steer.pop_front() {
+                    inner.queue_user.push_back(QueuedInput {
+                        text: steer.text,
+                        at: steer.at,
+                        attachments: steer.attachments,
+                        message_id: Some(steer.message_id),
+                    });
+                }
                 inner.in_reasoning = false;
             }
             self.wake_worker.notify_all();
@@ -2393,6 +2480,7 @@ impl Superbot {
                 text: payload,
                 at,
                 attachments: Vec::new(),
+                message_id: None,
             });
             inner.bound();
             self.persist(&inner);
@@ -2435,6 +2523,7 @@ impl Superbot {
                 text: payload,
                 at,
                 attachments: Vec::new(),
+                message_id: None,
             });
             inner.bound();
             self.persist(&inner);
@@ -2638,26 +2727,58 @@ impl Superbot {
         let (summary, history, pending, tasks, approvals, goals) = {
             let inner = self.lock();
             let summary = inner.context_summary.clone();
-            let history: Vec<Message> = match summary
+            // Prompt history only covers messages strictly before the current
+            // input. The current user message lives in 【当前输入】 and known
+            // future queued/steering user messages are delivered later via
+            // their own turn or the 【用户补充（Steering）】 section, never
+            // duplicated or leaked into earlier history.
+            let cutoff = input
+                .message_id
+                .as_deref()
+                .and_then(|id| inner.messages.iter().position(|message| message.id == id));
+            let before_current: &[Message] = match cutoff {
+                Some(position) => &inner.messages[..position],
+                None => &inner.messages[..],
+            };
+            let mut excluded: HashSet<String> = inner
+                .queue_user
+                .iter()
+                .filter_map(|queued| queued.message_id.clone())
+                .collect();
+            excluded.extend(
+                inner
+                    .pending_steer
+                    .iter()
+                    .map(|steer| steer.message_id.clone()),
+            );
+            if let Some(id) = input.message_id.as_ref() {
+                excluded.insert(id.clone());
+            }
+            let through_position = summary
                 .as_ref()
                 .and_then(|summary| summary.through_message_id.as_deref())
                 .and_then(|through| {
-                    inner
-                        .messages
+                    before_current
                         .iter()
                         .position(|message| message.id == through)
-                }) {
-                Some(position) => inner.messages[position + 1..].to_vec(),
-                None => inner
-                    .messages
+                });
+            let history: Vec<Message> = match through_position {
+                Some(position) => before_current[position + 1..]
                     .iter()
-                    .rev()
-                    .take(12)
+                    .filter(|message| !excluded.contains(&message.id))
                     .cloned()
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
                     .collect(),
+                None => {
+                    let mut recent: Vec<Message> = before_current
+                        .iter()
+                        .rev()
+                        .filter(|message| !excluded.contains(&message.id))
+                        .take(12)
+                        .cloned()
+                        .collect();
+                    recent.reverse();
+                    recent
+                }
             };
             (
                 summary,
@@ -2902,11 +3023,19 @@ impl Superbot {
         store::truncate_chars(&prompt, MAX_PROACTIVE_PROMPT_CHARS)
     }
 
-    fn apply_plan_text(self: &Arc<Self>, text: &str, at: i64) {
+    /// Apply one final model plan. Returns `false` only when steering arrived
+    /// before the reply was committed, so the caller discards this stale plan
+    /// without any system error and re-prompts the model with the steering.
+    /// The reply append is atomically gated on an empty steering queue: a
+    /// steering message arriving after that commit is a normal next turn.
+    fn apply_plan_text(self: &Arc<Self>, text: &str, at: i64) -> bool {
         {
             let inner = self.lock();
+            if !inner.pending_steer.is_empty() {
+                return false;
+            }
             if self.shutdown.load(Ordering::SeqCst) || !inner.config.enabled {
-                return;
+                return true;
             }
         }
         let body = pi::strip_code_fence(text.trim());
@@ -2914,19 +3043,19 @@ impl Superbot {
             Ok(value) => value,
             Err(error) => {
                 self.append_message("system", format!("superbot: 模型输出无效：{error}"), at);
-                return;
+                return true;
             }
         };
         let Some(object) = value.as_object() else {
             self.append_message("system", "superbot: 模型输出必须是 JSON 对象".to_string(), at);
-            return;
+            return true;
         };
         let reply = match object.get("reply") {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(text)) => store::clean_text(text, pi::MAX_REPLY_CHARS),
             Some(_) => {
                 self.append_message("system", "superbot: reply 必须是字符串".to_string(), at);
-                return;
+                return true;
             }
         };
         let operation_items: Vec<Value> = match object.get("operations") {
@@ -2938,7 +3067,7 @@ impl Superbot {
                         format!("superbot: operations 超过上限 {}", pi::MAX_OPERATIONS),
                         at,
                     );
-                    return;
+                    return true;
                 }
                 items.clone()
             }
@@ -2948,7 +3077,7 @@ impl Superbot {
                     "superbot: operations 必须是数组".to_string(),
                     at,
                 );
-                return;
+                return true;
             }
         };
         // Only the reply produced by this turn can anchor its cards; an empty
@@ -2957,9 +3086,12 @@ impl Superbot {
         let anchor = if reply.is_empty() {
             None
         } else {
-            let message_id = self.append_message("assistant", reply.clone(), at);
-            // `append_message` has released the coordinator lock and persisted;
-            // notify after that so host delivery never runs inside the critical
+            let Some(message_id) = self.append_message_if_unsteered("assistant", reply.clone(), at)
+            else {
+                return false;
+            };
+            // The gate has released the coordinator lock and persisted; notify
+            // after that so host delivery never runs inside the critical
             // section and a notification failure cannot affect the turn.
             self.backend.notify_assistant(&message_id, &reply);
             // Session conclusions are a record to review (`scope=session`),
@@ -2978,7 +3110,11 @@ impl Superbot {
         for error in errors {
             self.append_message("system", format!("superbot: 已忽略无效操作：{error}"), at);
         }
+        if reply.is_empty() && !self.lock().pending_steer.is_empty() {
+            return false;
+        }
         self.apply_operations(operations, at, anchor);
+        true
     }
 
     fn apply_operations(
@@ -3680,6 +3816,7 @@ impl Superbot {
                     text: bounded,
                     at: completed_at,
                     attachments: Vec::new(),
+                    message_id: None,
                 });
                 wake = true;
             }
@@ -3930,6 +4067,7 @@ impl Superbot {
                 text: bounded,
                 at,
                 attachments: Vec::new(),
+                message_id: None,
             });
         }
         self.wake_worker.notify_all();
@@ -3953,6 +4091,32 @@ impl Superbot {
         };
         self.emit();
         id
+    }
+
+    /// Append an assistant reply only while no steering input is waiting.
+    /// Returning `None` marks the reply stale: nothing is appended, persisted
+    /// or emitted, and the caller re-prompts with the steering input.
+    fn append_message_if_unsteered(&self, role: &str, text: String, at: i64) -> Option<String> {
+        let id = {
+            let mut inner = self.lock();
+            if !inner.pending_steer.is_empty() {
+                return None;
+            }
+            let id = inner.next_id("msg");
+            inner.messages.push(Message {
+                id: id.clone(),
+                role: role.to_string(),
+                text: store::truncate_chars(&text, store::MAX_TEXT_CHARS),
+                at,
+                attachments: Vec::new(),
+                model_text: None,
+            });
+            inner.bound();
+            self.persist(&inner);
+            id
+        };
+        self.emit();
+        Some(id)
     }
 }
 
@@ -4246,9 +4410,13 @@ fn cancel_all_work(inner: &mut Inner) -> bool {
         inner.approvals.clear();
         changed = true;
     }
-    if !inner.queue_user.is_empty() || !inner.queue_result.is_empty() {
+    if !inner.queue_user.is_empty()
+        || !inner.queue_result.is_empty()
+        || !inner.pending_steer.is_empty()
+    {
         inner.queue_user.clear();
         inner.queue_result.clear();
+        inner.pending_steer.clear();
         changed = true;
     }
     inner.reset_proactive_in_flight();

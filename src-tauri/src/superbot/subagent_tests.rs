@@ -682,6 +682,17 @@ fn dispatch_bounds_two_active_stops_one_and_never_resurrects_stopped_result() {
     perform_started_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("blocked perform started");
+    // Wait for the approval-decision host event turn to finish so the second
+    // user input below is a normal next turn (the action is still blocked).
+    assert!(
+        wait_until(
+            || !sb.lock().in_reasoning
+                && prompts.lock().unwrap().iter().any(|prompt| prompt
+                    .contains("【当前输入】\n【宿主事件】用户已批准审批")),
+            3000
+        ),
+        "approval host event turn did not finish"
+    );
     let running = snapshot(&sb, now + 12)["tasks"]
         .as_array()
         .unwrap()
@@ -887,6 +898,18 @@ fn sync_subagent_result_waits_behind_user_input_priority() {
     perform_started_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("perform started");
+    // Let the approval-decision host event turn finish first so user2 is a
+    // normal next-turn input while the sync action is executing rather than a
+    // steering message for that host event turn.
+    assert!(
+        wait_until(
+            || !sb.lock().in_reasoning
+                && prompts.lock().unwrap().iter().any(|prompt| prompt
+                    .contains("【当前输入】\n【宿主事件】用户已批准审批")),
+            3000
+        ),
+        "approval host event turn did not finish"
+    );
 
     // User2 arrives while the sync subagent action is executing; it must be
     // queued and processed before the subagent result.

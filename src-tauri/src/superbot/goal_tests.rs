@@ -1391,6 +1391,7 @@ fn goal_text_redaction_and_truncation_across_state_snapshot_and_prompt() {
         text: "现在进度如何".to_string(),
         at: update_at + 1,
         attachments: Vec::new(),
+        message_id: None,
     });
     assert!(prompt.contains("【长期目标】"), "{prompt}");
     assert!(prompt.contains("***"), "redaction marker missing in prompt");
@@ -1410,6 +1411,7 @@ fn build_prompt_includes_bounded_redacted_open_goals_in_order() {
         text: "你好".to_string(),
         at: START,
         attachments: Vec::new(),
+        message_id: None,
     });
     assert!(
         empty_prompt.contains("【长期目标】\n（无）"),
@@ -1487,6 +1489,7 @@ fn build_prompt_includes_bounded_redacted_open_goals_in_order() {
         text: "看下长期目标".to_string(),
         at: START + 10,
         attachments: Vec::new(),
+        message_id: None,
     });
     let pending_pos = prompt.find("【未决事项】").expect("pending section");
     let goals_pos = prompt.find("【长期目标】").expect("goals section");
@@ -1545,6 +1548,7 @@ fn build_prompt_includes_bounded_redacted_open_goals_in_order() {
         text: "目标列表".to_string(),
         at: START + 100,
         attachments: Vec::new(),
+        message_id: None,
     });
     let goal_section = prompt
         .split("【长期目标】")

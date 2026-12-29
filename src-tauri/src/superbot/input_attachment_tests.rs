@@ -452,6 +452,7 @@ fn prompt_folds_text_dir_and_image_with_bounded_metadata_and_vanished_notes() {
         text: "请看 [图片1]".into(),
         at: now + 1,
         attachments: input_attachments.clone(),
+        message_id: None,
     });
     assert_eq!(
         images,
@@ -473,6 +474,7 @@ fn prompt_folds_text_dir_and_image_with_bounded_metadata_and_vanished_notes() {
             label: Some("[文件1]".into()),
             bytes: Some(TOKEN.len() as u64),
         }],
+        message_id: None,
     });
     assert!(vanished_prompt.contains("【用户附件】"));
     assert!(vanished_prompt.contains("name=notes.txt"));
@@ -501,6 +503,7 @@ fn prompt_folds_text_dir_and_image_with_bounded_metadata_and_vanished_notes() {
         text: "检查长附件".into(),
         at: now + 3,
         attachments: long_attachments,
+        message_id: None,
     });
     let header = "【用户附件】\n";
     let section_start = bounded_prompt
@@ -537,6 +540,7 @@ fn prompt_folds_text_dir_and_image_with_bounded_metadata_and_vanished_notes() {
             label: Some("[文件1]".into()),
             bytes: None,
         }],
+        message_id: None,
     });
     assert!(big_prompt.contains("truncated at"));
     assert!(big_prompt.chars().count() <= MAX_PROMPT_CHARS);

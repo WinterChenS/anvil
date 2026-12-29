@@ -41,6 +41,7 @@ struct LoopBackend {
     logs: Mutex<Vec<String>>,
     emits: AtomicUsize,
     chat_running: AtomicBool,
+    notify_blocks: Mutex<VecDeque<(mpsc::Sender<()>, Receiver<()>)>>,
 }
 
 impl LoopBackend {
@@ -56,6 +57,7 @@ impl LoopBackend {
             logs: Mutex::new(Vec::new()),
             emits: AtomicUsize::new(0),
             chat_running: AtomicBool::new(false),
+            notify_blocks: Mutex::new(VecDeque::new()),
         });
         (Arc::clone(&inner) as Arc<dyn Backend>, inner)
     }
@@ -107,8 +109,39 @@ impl Backend for LoopBackend {
         self.chat_running.load(Ordering::SeqCst)
     }
 
+    fn store_inline_credential(
+        &self,
+        _site: &str,
+        _account: &str,
+        _password: &str,
+        _now_ms: i64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn notify_assistant(&self, _message_id: &str, _text: &str) {
+        let blocked = self.notify_blocks.lock().unwrap().pop_front();
+        if let Some((entered, release)) = blocked {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
     fn log(&self, line: &str) {
         self.logs.lock().unwrap().push(line.to_string());
+    }
+}
+
+impl LoopBackend {
+    fn block_next_assistant_notification(
+        &self,
+        entered: mpsc::Sender<()>,
+        release: Receiver<()>,
+    ) {
+        self.notify_blocks
+            .lock()
+            .unwrap()
+            .push_back((entered, release));
     }
 }
 
@@ -191,6 +224,7 @@ struct FakeBrowser {
     calls: Mutex<Vec<(String, Value)>>,
     stop_calls: AtomicUsize,
     wait_replies: Mutex<VecDeque<Value>>,
+    block_next: Mutex<Option<(mpsc::Sender<()>, Receiver<()>)>>,
 }
 
 impl FakeBrowser {
@@ -199,6 +233,7 @@ impl FakeBrowser {
             calls: Mutex::new(Vec::new()),
             stop_calls: AtomicUsize::new(0),
             wait_replies: Mutex::new(VecDeque::new()),
+            block_next: Mutex::new(None),
         })
     }
 
@@ -214,7 +249,16 @@ impl FakeBrowser {
         self.wait_replies.lock().unwrap().push_back(reply);
     }
 
+    fn block_next_call(&self, entered: mpsc::Sender<()>, release: Receiver<()>) {
+        *self.block_next.lock().unwrap() = Some((entered, release));
+    }
+
     fn record(&self, name: &str, args: &Value) {
+        let blocked = self.block_next.lock().unwrap().take();
+        if let Some((entered, release)) = blocked {
+            let _ = entered.send(());
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        }
         self.calls
             .lock()
             .unwrap()
@@ -5230,5 +5274,609 @@ fn direct_browser_scripted_tool_loop_login_logs_load_more_same_tab() {
     );
     let events = events(&harness.data_dir);
     assert!(events.iter().any(|event| event["kind"] == json!("tool_result")));
+    harness.cleanup();
+}
+
+// ───────────────────────── Steering (TURN-STEER-01) ─────────────────────────
+
+fn prompt_section<'a>(prompt: &'a str, start: &str, end: &str) -> &'a str {
+    let from = prompt
+        .find(start)
+        .unwrap_or_else(|| panic!("missing prompt section {start}: {prompt}"));
+    let rest = &prompt[from + start.len()..];
+    match rest.find(end) {
+        Some(index) => &rest[..index],
+        None => rest,
+    }
+}
+
+#[test]
+fn busy_reasoner_steering_not_cancelled_and_replied_in_same_turn() {
+    let harness = make("steer-busy-reasoner");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness.reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        json!({ "reply": "补充前的旧回复", "operations": [] }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "收到补充，改为先看报价。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "原始请求" }), START)
+        .expect("send original");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("model call entered");
+    harness
+        .superbot
+        .command(
+            json!({ "type": "send", "text": "补充：先暂停并改看报价" }),
+            START + 1,
+        )
+        .expect("send steering");
+    let mid = harness.snapshot();
+    assert_eq!(mid["busy"], json!(true), "turn must stay busy during steering");
+    assert_eq!(
+        role_texts(&mid, "user"),
+        vec!["原始请求", "补充：先暂停并改看报价"]
+    );
+    release_tx.send(()).expect("release first call");
+    wait_idle(&harness.superbot, START);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "steering re-prompts once, no parallel turn");
+    assert!(requests[1].prompt.contains("【用户补充（Steering）】"));
+    assert!(requests[1].prompt.contains("补充：先暂停并改看报价"));
+    assert!(requests[1].prompt.contains("原始请求"));
+    assert_eq!(
+        requests[1].prompt.matches("补充：先暂停并改看报价").count(),
+        1,
+        "steering must not be duplicated in prompt history"
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(role_texts(&snapshot, "user"), vec!["原始请求", "补充：先暂停并改看报价"]);
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["收到补充，改为先看报价。"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert!(
+        !role_texts(&snapshot, "assistant").iter().any(|line| line == "补充前的旧回复"),
+        "stale pre-steering reply must be discarded"
+    );
+    let inner = harness.superbot.lock();
+    assert!(inner.queue_user.is_empty());
+    assert!(inner.pending_steer.is_empty());
+    drop(inner);
+    assert_eq!(harness.backend.catalog()["capabilities"]["chat"], json!("read"));
+    harness.cleanup();
+}
+
+#[test]
+fn steering_during_tool_loop_keeps_task_and_injects_next_step() {
+    let harness = make("steer-tool-loop");
+    let fake = FakeBrowser::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fake.block_next_call(entered_tx, release_rx);
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "browser.act",
+            "arguments": { "action": "click", "ref": "ref-1" },
+            "callId": "act-1"
+        }]
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已停止继续点击，保留了刚才点击的真实结果。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "点击提交按钮" }), START)
+        .expect("send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("slow tool entered");
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "先别点那个，停一下" }), START + 1)
+        .expect("send steering");
+    assert_eq!(fake.stop_calls(), 0, "steering must not stop active operators");
+    release_tx.send(()).expect("release tool");
+    wait_idle(&harness.superbot, START);
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1, "in-flight tool finishes naturally: {calls:?}");
+    assert_eq!(calls[0].0, "browser.act");
+    assert_eq!(fake.stop_calls(), 0);
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "one tool round then steering-aware reply");
+    let next_prompt = &requests[1].prompt;
+    assert!(next_prompt.contains("【工具调用与结果】"), "{next_prompt}");
+    assert!(next_prompt.contains("已执行受控动作"), "{next_prompt}");
+    assert!(next_prompt.contains("【用户补充（Steering）】"), "{next_prompt}");
+    assert!(next_prompt.contains("先别点那个，停一下"), "{next_prompt}");
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["已停止继续点击，保留了刚才点击的真实结果。"]
+    );
+    assert_eq!(role_texts(&snapshot, "user"), vec!["点击提交按钮", "先别点那个，停一下"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    harness.cleanup();
+}
+
+#[test]
+fn steering_arriving_with_tool_calls_skips_stale_tools() {
+    let harness = make("steer-stale-tools");
+    let fake = FakeBrowser::new();
+    harness
+        .superbot
+        .set_browser_tool_backend(fake.clone() as Arc<dyn BrowserToolBackend>);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness.reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        json!({
+            "reply": "",
+            "tool_calls": [{
+                "name": "browser.open",
+                "arguments": { "url": "https://stale.example.test" },
+                "callId": "stale-open"
+            }]
+        }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "收到，不打开旧页面了，先按你说的来。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "打开旧页面" }), START)
+        .expect("send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("call entered");
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "不要打开那个页面，先别操作" }), START + 1)
+        .expect("send steering");
+    release_tx.send(()).expect("release call");
+    wait_idle(&harness.superbot, START);
+
+    assert!(
+        fake.calls().is_empty(),
+        "pre-steering tool plan must not execute: {:?}",
+        fake.calls()
+    );
+    assert_eq!(fake.stop_calls(), 0);
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "stale tool plan discarded and model re-prompted");
+    assert!(requests[1].prompt.contains("【用户补充（Steering）】"));
+    assert!(requests[1].prompt.contains("不要打开那个页面"));
+    assert!(!requests[1].prompt.contains("https://stale.example.test"));
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["收到，不打开旧页面了，先按你说的来。"]
+    );
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    harness.cleanup();
+}
+
+#[test]
+fn multiple_steerings_bounded_and_ordered() {
+    let harness = make("steer-multiple");
+    let (entered1_tx, entered1_rx) = mpsc::channel();
+    let (release1_tx, release1_rx) = mpsc::channel();
+    harness.reasoner.push_blocked(
+        entered1_tx,
+        release1_rx,
+        json!({ "reply": "被多条补充替代的旧回复", "operations": [] }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "已按八条补充的顺序处理结束。",
+        "operations": []
+    }));
+    let (entered2_tx, entered2_rx) = mpsc::channel();
+    let (release2_tx, release2_rx) = mpsc::channel();
+    harness.reasoner.push_blocked(
+        entered2_tx,
+        release2_rx,
+        json!({ "reply": "下一轮旧回复", "operations": [] }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "第二轮回复，只处理了最新一条补充。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "起点" }), START)
+        .expect("send start");
+    entered1_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("first call entered");
+    for index in 2..=9 {
+        harness
+            .superbot
+            .command(
+                json!({ "type": "send", "text": format!("补充{index}") }),
+                START + index,
+            )
+            .unwrap_or_else(|error| panic!("steering {index} failed: {error}"));
+    }
+    let overflow = harness
+        .superbot
+        .command(json!({ "type": "send", "text": "补充10" }), START + 10)
+        .expect_err("steering queue is bounded");
+    assert!(overflow.contains("待处理消息队列已满"), "{overflow}");
+    release1_tx.send(()).expect("release first call");
+    wait_idle(&harness.superbot, START + 20);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    let prompt = &requests[1].prompt;
+    assert!(prompt.contains("【用户补充（Steering）】"));
+    let mocked = prompt_section(
+        prompt,
+        "\n\n【用户补充（Steering）】\n",
+        "处理完成后自然地回复用户最新要求",
+    );
+    let mut last_position = 0usize;
+    for index in 2..=9 {
+        let label = format!("补充{index}");
+        let position = mocked
+            .find(&label)
+            .unwrap_or_else(|| panic!("missing {label}: {mocked}"));
+        assert!(position >= last_position, "steering order broken at {label}: {mocked}");
+        last_position = position;
+        assert_eq!(
+            prompt.matches(&label).count(),
+            1,
+            "steering {label} must appear once: {prompt}"
+        );
+    }
+    assert!(!prompt.contains("补充10"), "rejected steering must not leak");
+    let snapshot = harness.snapshot();
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["已按八条补充的顺序处理结束。"]);
+    assert!(
+        !role_texts(&snapshot, "user").iter().any(|line| line == "补充10"),
+        "overflow user message must not be displayed: {snapshot}"
+    );
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+
+    // A later turn collects only its own steering list, never the old turn's.
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "下一轮开始" }), START + 30)
+        .expect("send next turn");
+    entered2_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("second call entered");
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "第二轮补充" }), START + 31)
+        .expect("send second steering");
+    release2_tx.send(()).expect("release second call");
+    wait_idle(&harness.superbot, START + 40);
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 4);
+    let second = &requests[3].prompt;
+    assert!(second.contains("【用户补充（Steering）】"), "{second}");
+    assert!(second.contains("第二轮补充"), "{second}");
+    assert_eq!(second.matches("第二轮补充").count(), 1);
+    let second_mocked = prompt_section(
+        second,
+        "\n\n【用户补充（Steering）】\n",
+        "处理完成后自然地回复用户最新要求",
+    );
+    assert!(
+        !second_mocked.contains("补充2"),
+        "old turn steering must not be reinjected: {second_mocked}"
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec![
+            "已按八条补充的顺序处理结束。",
+            "第二轮回复，只处理了最新一条补充。"
+        ]
+    );
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    harness.cleanup();
+}
+
+#[test]
+fn steering_race_after_final_reply_goes_to_next_turn() {
+    let harness = make("steer-race-after-reply");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness
+        .backend
+        .block_next_assistant_notification(entered_tx, release_rx);
+    harness.reasoner.push(json!({
+        "reply": "第一轮回答",
+        "operations": []
+    }));
+    harness.reasoner.push(json!({
+        "reply": "第二轮回答",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "第一轮问题" }), START)
+        .expect("send first");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("assistant reply committed");
+    let mid = harness.snapshot();
+    assert_eq!(
+        mid["messages"].as_array().unwrap().iter().map(|m| m["text"].clone()).collect::<Vec<_>>(),
+        vec![json!("第一轮问题"), json!("第一轮回答")]
+    );
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "第二轮问题" }), START + 1)
+        .expect("send second during post-reply race");
+    release_tx.send(()).expect("release notification");
+    wait_idle(&harness.superbot, START);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "post-reply steering runs as a normal next turn");
+    let history = prompt_section(&requests[1].prompt, "【最近时间线】", "【可用能力】");
+    assert!(history.contains("第一轮问题"), "{history}");
+    assert!(history.contains("第一轮回答"), "{history}");
+    assert!(!history.contains("第二轮问题"), "current input must not repeat in history: {history}");
+    let snapshot = harness.snapshot();
+    let messages: Vec<(&str, &str)> = snapshot["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            (
+                message["role"].as_str().unwrap_or_default(),
+                message["text"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        messages,
+        vec![
+            ("user", "第一轮问题"),
+            ("assistant", "第一轮回答"),
+            ("user", "第二轮问题"),
+            ("assistant", "第二轮回答"),
+        ]
+    );
+    let inner = harness.superbot.lock();
+    assert!(inner.queue_user.is_empty());
+    assert!(inner.pending_steer.is_empty());
+    drop(inner);
+    harness.cleanup();
+}
+
+#[test]
+fn non_busy_send_and_non_user_results_unchanged() {
+    let harness = make("steer-nonbusy-results");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness.reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        json!({ "reply": "先回复原始输入", "operations": [] }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "已处理宿主事件的后台结果",
+        "operations": []
+    }));
+    harness.reasoner.push(json!({
+        "reply": "普通第三轮回复",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "原始输入" }), START)
+        .expect("send original");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("model call entered");
+    harness
+        .superbot
+        .queue_host_event("【宿主事件】后台结果已完成", START + 1);
+    {
+        let inner = harness.superbot.lock();
+        assert!(inner.pending_steer.is_empty(), "host results never steer");
+        assert_eq!(inner.queue_result.len(), 1);
+    }
+    release_tx.send(()).expect("release call");
+    wait_idle(&harness.superbot, START);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "original reply plus queued host result turn");
+    assert!(!requests[0].prompt.contains("【用户补充（Steering）】"));
+    assert!(!requests[1].prompt.contains("【用户补充（Steering）】"));
+    assert!(requests[1].prompt.contains("后台结果已完成"));
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["先回复原始输入", "已处理宿主事件的后台结果"]
+    );
+    assert_eq!(role_texts(&snapshot, "user"), vec!["原始输入"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+
+    // Non-busy ordinary send remains a fresh independent turn.
+    harness.reasoner.push(json!({
+        "reply": "普通第三轮回复",
+        "operations": []
+    }));
+    harness.send("普通第三轮");
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(!requests[2].prompt.contains("【用户补充（Steering）】"));
+    assert!(requests[2].prompt.contains("普通第三轮"));
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["先回复原始输入", "已处理宿主事件的后台结果", "普通第三轮回复"]
+    );
+    let inner = harness.superbot.lock();
+    assert!(inner.queue_user.is_empty());
+    assert!(inner.pending_steer.is_empty());
+    drop(inner);
+    harness.cleanup();
+}
+
+#[test]
+fn prompt_history_excludes_current_and_future_queued_users() {
+    let harness = make("steer-prompt-history");
+    // Stop the worker before seeding runtime queues directly so it cannot race
+    // ahead and pop the synthetic queued input while we build prompts.
+    harness.superbot.shutdown();
+    assert!(
+        pi::SYSTEM_PROMPT.contains("【用户补充（Steering）】"),
+        "system prompt must explain the steering section"
+    );
+    {
+        let mut inner = harness.superbot.lock();
+        inner.messages.push(super::store::Message {
+            id: "msg-1".into(),
+            role: "user".into(),
+            text: "上一轮用户".into(),
+            at: START,
+            attachments: Vec::new(),
+            model_text: None,
+        });
+        inner.messages.push(super::store::Message {
+            id: "msg-2".into(),
+            role: "assistant".into(),
+            text: "上一轮回复".into(),
+            at: START,
+            attachments: Vec::new(),
+            model_text: None,
+        });
+        inner.messages.push(super::store::Message {
+            id: "msg-3".into(),
+            role: "user".into(),
+            text: "当前问题".into(),
+            at: START + 1,
+            attachments: Vec::new(),
+            model_text: None,
+        });
+        inner.messages.push(super::store::Message {
+            id: "msg-4".into(),
+            role: "user".into(),
+            text: "未来排队用户".into(),
+            at: START + 2,
+            attachments: Vec::new(),
+            model_text: None,
+        });
+        inner.messages.push(super::store::Message {
+            id: "msg-5".into(),
+            role: "user".into(),
+            text: "进行中补充".into(),
+            at: START + 3,
+            attachments: Vec::new(),
+            model_text: None,
+        });
+        inner.queue_user.push_back(QueuedInput {
+            text: "未来排队用户".into(),
+            at: START + 2,
+            attachments: Vec::new(),
+            message_id: Some("msg-4".into()),
+        });
+        inner.pending_steer.push_back(super::SteeringInput {
+            text: "进行中补充".into(),
+            at: START + 3,
+            attachments: Vec::new(),
+            message_id: "msg-5".into(),
+        });
+    }
+    let prompt = harness.superbot.build_prompt(&QueuedInput {
+        text: "当前问题".into(),
+        at: START + 1,
+        attachments: Vec::new(),
+        message_id: Some("msg-3".into()),
+    });
+    assert!(prompt.contains("【当前输入】\n当前问题"), "{prompt}");
+    let history = prompt_section(&prompt, "【最近时间线】", "【可用能力】");
+    assert!(history.contains("上一轮用户"), "{history}");
+    assert!(history.contains("上一轮回复"), "{history}");
+    assert!(!history.contains("当前问题"), "current input repeats in history: {history}");
+    assert!(!history.contains("未来排队用户"), "future queued user leaked: {history}");
+    assert!(!history.contains("进行中补充"), "future steering leaked: {history}");
+
+    // A result/event turn has no current message id; it still excludes known
+    // future queued and steering user messages from history.
+    let result_prompt = harness.superbot.build_prompt(&QueuedInput {
+        text: "【宿主事件】后台结果".into(),
+        at: START + 4,
+        attachments: Vec::new(),
+        message_id: None,
+    });
+    let result_history = prompt_section(&result_prompt, "【最近时间线】", "【可用能力】");
+    assert!(result_history.contains("上一轮回复"), "{result_history}");
+    assert!(result_history.contains("当前问题"), "{result_history}");
+    assert!(!result_history.contains("未来排队用户"), "{result_history}");
+    assert!(!result_history.contains("进行中补充"), "{result_history}");
+    harness.cleanup();
+}
+
+#[test]
+fn steering_prompt_uses_sanitized_credential_copy_not_plaintext() {
+    let harness = make("steer-inline-credential");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness.reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        json!({ "reply": "补充前的旧回复", "operations": [] }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "已按补充的安全信息继续登录。",
+        "operations": []
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "原始登录请求" }), START)
+        .expect("send original");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("model call entered");
+    let steering_text = "打开 https://example.test 账号：alice 密码：Str0ngSteerPass!";
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": steering_text }), START + 1)
+        .expect("send steering with inline credential");
+    release_tx.send(()).expect("release call");
+    wait_idle(&harness.superbot, START);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    let prompt = &requests[1].prompt;
+    assert!(prompt.contains("【用户补充（Steering）】"), "{prompt}");
+    assert!(prompt.contains("https://example.test"), "{prompt}");
+    assert!(!prompt.contains("Str0ngSteerPass!"), "raw steering secret leaked: {prompt}");
+    assert!(!prompt.contains("alice"), "raw steering account leaked: {prompt}");
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "user"),
+        vec!["原始登录请求", steering_text],
+        "user bubble keeps the original typed text"
+    );
+    assert_eq!(role_texts(&snapshot, "assistant"), vec!["已按补充的安全信息继续登录。"]);
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
     harness.cleanup();
 }

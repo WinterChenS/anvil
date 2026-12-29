@@ -862,6 +862,7 @@ fn auto_compaction_merges_previous_summary_and_emits_marker() {
         text: "下一轮".into(),
         at: now + 200,
         attachments: Vec::new(),
+        message_id: None,
     });
     assert!(prompt.contains("【早期上下文摘要】"));
     assert!(prompt.contains("合并后摘要 MERGED"));
@@ -1020,6 +1021,7 @@ fn prompt_uses_summary_and_uncompacted_messages_with_fallbacks_and_bounds() {
         text: "当前问题".into(),
         at: now + 100,
         attachments: Vec::new(),
+        message_id: None,
     };
     let prompt = sb.build_prompt(&input);
     let order = [

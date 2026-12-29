@@ -345,6 +345,7 @@ fn choose_pending_rejects_disabled_and_full_queue_without_touching_pending() {
                 text: format!("queued-{index}"),
                 at: now,
                 attachments: Vec::new(),
+                message_id: None,
             });
         }
     }

@@ -618,6 +618,7 @@ fn prompt_shows_task_session_id_and_guides_host_events_and_live_delegation() {
         text: "现在什么进度".to_string(),
         at: START,
         attachments: Vec::new(),
+        message_id: None,
     });
     for expected in [
         "task-live",
@@ -986,6 +987,7 @@ fn delegated_session_records_session_id_accepts_steer_and_stop_aborts_late_resul
         text: "当前委托进度".to_string(),
         at: now + 12,
         attachments: Vec::new(),
+        message_id: None,
     });
     assert!(prompt.contains(&task_id), "{prompt}");
     assert!(prompt.contains("会话=sess-live-1"), "{prompt}");

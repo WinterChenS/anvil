@@ -1558,42 +1558,35 @@ fn user_messages_take_priority_over_task_results_and_queues_are_bounded() {
         finish_rx,
         json!({ "status": "running", "detail": "后台网页任务" }),
     );
-    let (entered1_tx, entered1_rx) = mpsc::channel();
-    let (release1_tx, release1_rx) = mpsc::channel();
-    reasoner.push_blocked(
-        entered1_tx,
-        release1_rx,
-        Ok(json!({
-            "reply": "派发中",
-            "operations": [{ "op": "browser", "title": "后台任务", "goal": "后台目标" }]
-        })
-        .to_string()),
-    );
-    // Call 2 (user2) is also blocked so we can interleave a task result and user3.
+    // Call 1 starts a controlled background task.
+    reasoner.push_value(json!({
+        "reply": "派发中",
+        "operations": [{ "op": "browser", "title": "后台任务", "goal": "后台目标" }]
+    }));
+    // Call 2 (user1) is blocked so the task result and a steering follow-up
+    // interleave while the model is reasoning.
     let (entered2_tx, entered2_rx) = mpsc::channel();
     let (release2_tx, release2_rx) = mpsc::channel();
     reasoner.push_blocked(
         entered2_tx,
         release2_rx,
-        Ok(json!({ "reply": "先回用户2", "operations": [] }).to_string()),
+        Ok(json!({ "reply": "被补充替代的旧回复", "operations": [] }).to_string()),
     );
-    reasoner.push_value(json!({ "reply": "再回用户3", "operations": [] }));
+    // Call 3 consumes user2 as steering for the same user1 turn.
+    reasoner.push_value(json!({ "reply": "先回用户2", "operations": [] }));
+    // Call 4 consumes the queued background task result afterwards.
     reasoner.push_value(json!({ "reply": "最后处理子任务", "operations": [] }));
 
-    sb.command(json!({ "type": "send", "text": "用户1" }), now)
-        .expect("send user1");
-    entered1_rx.recv_timeout(Duration::from_secs(3)).expect("call1");
-    // User2 arrives while the model is reasoning; it is queued and visible now.
-    sb.command(json!({ "type": "send", "text": "用户2优先" }), now + 10)
-        .expect("send user2");
-    release1_tx.send(()).unwrap();
-    entered2_rx.recv_timeout(Duration::from_secs(3)).expect("call2");
+    sb.command(json!({ "type": "send", "text": "先跑后台任务" }), now)
+        .expect("send task");
     started_rx.recv_timeout(Duration::from_secs(3)).expect("browser started");
-    // While call2 is blocked: the browser result arrives and then user3 arrives.
+    sb.command(json!({ "type": "send", "text": "用户1" }), now + 5)
+        .expect("send user1");
+    entered2_rx.recv_timeout(Duration::from_secs(3)).expect("call2");
+    // While call2 is blocked: the browser result arrives and then user2 arrives.
     finish_tx
         .send(json!({ "summary": "浏览器摘要-XYZ", "metrics": {} }))
         .unwrap();
-    // Wait until the result is actually queued/visible via task completed.
     assert!(wait_until(
         || snapshot(&sb, now + 20)["tasks"]
             .as_array()
@@ -1602,29 +1595,38 @@ fn user_messages_take_priority_over_task_results_and_queues_are_bounded() {
             .any(|task| task["status"] == json!("completed")),
         2000
     ));
-    sb.command(json!({ "type": "send", "text": "用户3优先" }), now + 30)
-        .expect("send user3");
+    sb.command(json!({ "type": "send", "text": "用户2优先" }), now + 30)
+        .expect("send user2");
     release2_tx.send(()).unwrap();
     wait_idle(&sb, now + 100);
     let logs = requests.lock().unwrap().clone();
     assert!(logs.len() >= 4, "expected four model calls, got {}", logs.len());
-    assert!(logs[0].prompt.contains("用户1"));
-    assert!(logs[1].prompt.contains("用户2优先"));
+    assert!(logs[0].prompt.contains("先跑后台任务"));
+    assert!(logs[1].prompt.contains("用户1"));
     assert!(
-        logs[2].prompt.contains("用户3优先"),
-        "user3 must be processed before the queued subtask result: {}",
+        logs[2].prompt.contains("用户2优先")
+            && logs[2].prompt.contains("【用户补充（Steering）】"),
+        "user2 must steer the running user1 turn: {}",
         logs[2].prompt
     );
     assert!(
         logs[3].prompt.contains("浏览器摘要-XYZ"),
-        "task result follows user messages: {}",
+        "the queued task result follows the completed user turn: {}",
         logs[3].prompt
     );
     let snap = snapshot(&sb, now + 100);
+    assert!(
+        role_texts(&snap, "system").is_empty(),
+        "steering must not surface system errors: {snap}"
+    );
     let assistants = role_texts(&snap, "assistant");
     assert_eq!(
         assistants,
-        vec!["派发中", "先回用户2", "再回用户3", "最后处理子任务"]
+        vec!["派发中", "先回用户2", "最后处理子任务"]
+    );
+    assert!(
+        !assistants.iter().any(|line| line == "被补充替代的旧回复"),
+        "stale pre-steering reply must be discarded"
     );
     // Context memory is fetched through the switch-aware backend, bounded.
     assert!(!super_root(&sb).is_empty());
