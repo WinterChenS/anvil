@@ -1856,8 +1856,14 @@ export function useChatSession({
     if (!mounted.current || visibleSession.current !== sessionId) return
     const token = ++contextRequest.current
     const active = currentRef.current
-    const expected =
-      modelId || (active?.session.id === sessionId ? active.session.model : '')
+    // The cached detail is written before the view, and a model switch updates
+    // it the moment the host accepts the new binding. Labelling a reading from
+    // it keeps a read the previous turn started from landing after a queued
+    // switch with the old model's name, which blanked the gauge.
+    const bound =
+      details.current.get(sessionId)?.session.model ??
+      (active?.session.id === sessionId ? active.session.model : '')
+    const expected = bound || modelId || ''
     if (expected !== '') {
       // A reading measured under another model must not stay up while the new
       // model's reading is in flight: that would divide old usage by a new

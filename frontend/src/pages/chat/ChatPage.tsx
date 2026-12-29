@@ -29,6 +29,7 @@ import {
 import { turnUsage, type TurnUsage } from '../../chat/usage'
 import { formatTokenAmount } from '../../format/tokens'
 import type { QueuedTurn } from '../../chat/queue'
+import { registerPendingModelSwitch } from '../../chat/modelSwitchQueue'
 import { useI18n } from '../../i18n/LanguageProvider'
 import type { Language, MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
@@ -79,6 +80,7 @@ import {
   type RunStatus,
   type SessionEvent,
   type SessionMessage,
+  type SessionSummary,
   setSessionModel,
   workerOverview,
   type BrowserTabInfo,
@@ -1125,6 +1127,16 @@ export default function ChatPage() {
   const modelSwitchChains = useRef(new Map<string, Promise<void>>())
   /** Last model the host accepted for a session, for rollback of a later pick. */
   const committedModels = useRef(new Map<string, string>())
+  /**
+   * The pick a running turn could not take yet: the host refuses to rebind a
+   * session with a run in flight. Saved when that turn ends, and only for the
+   * conversation it was chosen in.
+   */
+  const pendingModelSwitch = useRef<{ sessionId: string; choice: ModelChoice; epoch: number } | null>(
+    null,
+  )
+  /** The save in flight for a waiting pick, so a send or the queue can wait on it. */
+  const modelSwitchApply = useRef<{ sessionId: string; promise: Promise<void> } | null>(null)
   // One value decides which conversation is on screen: the shared history's
   // `activeId`. The sidebar sets it, the page follows; a turn that creates a
   // session publishes its id back so the list can highlight it.
@@ -3386,17 +3398,6 @@ export default function ChatPage() {
     setSubAgentOpen(false)
   }, [currentId])
 
-  const sendLive = useCallback((text: string, context: ContextRef[]) => {
-    // `send` resolves with the failure message (when there is one) instead of
-    // rejecting, so a failed turn never becomes an unhandled rejection.
-    void live.send(text, context).then((failure) => {
-      if (failure) setNotice(t('chat.live.failed', { message: failure }))
-      // The ledger gained a session and a turn: the sidebar list is stale until
-      // it re-reads, and a list that lags a send looks like lost history.
-      void history.refresh()
-    })
-  }, [live.send, history.refresh, t])
-
   const stopLive = useCallback(() => {
     void live.abort().then((stopped) => {
       setNotice(stopped ? t('chat.live.stopped') : t('chat.live.nothingRunning'))
@@ -3408,16 +3409,27 @@ export default function ChatPage() {
     setHistoryOpen(false)
   }
 
-  // The picker now retargets the open conversation: the next turn is spawned
-  // with the new model, but the transcript, id and native session stay put.
-  // A running turn is left alone — its model was decided when it started.
-  const chooseModel = useCallback(
-    (choice: ModelChoice) => {
-      const currentLive = liveRef.current
-      const session = currentLive.current?.session
-      currentLive.chooseModel(choice)
-      if (!session || currentLive.running || choice.runtimeId !== session.runtimeId) return
-      const sessionId = session.id
+  /** Put the picker (and its agent chip) back on the model a conversation is bound to. */
+  const restoreBoundPicker = useCallback((shown: SessionSummary) => {
+    const now = liveRef.current
+    const boundModelId = committedModels.current.get(shown.id) ?? shown.model
+    const bound = now.models.find(
+      (item) => item.runtimeId === shown.runtimeId && item.modelId === boundModelId,
+    )
+    if (bound) now.chooseModel(bound)
+    const boundAgent = shown.agentId
+      ? now.agents.find((agent) => agent.slug === shown.agentId)
+      : undefined
+    setPickedAgent(boundAgent?.id ?? '')
+  }, [])
+
+  // Saving a pick retargets one conversation: the next turn is spawned with
+  // the new model, but the transcript, id and native session stay put. Saves
+  // for one session run in pick order, and a newer pick supersedes an older
+  // switch's UI. Resolves once the save settled, so a queued pick can be
+  // awaited before the next turn starts.
+  const applyModelSwitch = useCallback(
+    (sessionId: string, choice: ModelChoice): Promise<void> => {
       const seq = (modelSwitchSeq.current.get(sessionId) ?? 0) + 1
       modelSwitchSeq.current.set(sessionId, seq)
       const run = async () => {
@@ -3432,18 +3444,9 @@ export default function ChatPage() {
         const latest = modelSwitchSeq.current.get(sessionId) === seq
         if (failure) {
           if (!latest) return
-          const now = liveRef.current
-          const shown = now.current?.session
+          const shown = liveRef.current.current?.session
           if (!shown || shown.id !== sessionId) return
-          const boundModelId = committedModels.current.get(sessionId) ?? shown.model
-          const bound = now.models.find(
-            (item) => item.runtimeId === shown.runtimeId && item.modelId === boundModelId,
-          )
-          if (bound) now.chooseModel(bound)
-          const boundAgent = shown.agentId
-            ? now.agents.find((agent) => agent.slug === shown.agentId)
-            : undefined
-          setPickedAgent(boundAgent?.id ?? '')
+          restoreBoundPicker(shown)
           showToast(
             t('chat.live.modelChangedFailed', {
               message: failure instanceof Error ? failure.message : String(failure),
@@ -3471,8 +3474,125 @@ export default function ChatPage() {
           modelSwitchChains.current.delete(sessionId)
         }
       })
+      return tail
     },
-    [showToast, t],
+    [restoreBoundPicker, showToast, t],
+  )
+
+  /**
+   * Save the pick a running turn could not take, now that the turn is over.
+   *
+   * The end of the turn and the next turn starting can race: a send or the
+   * queued-message drain asks for the same save, whichever gets there first
+   * runs it and the other waits on that one promise, so the pick is saved
+   * exactly once and before any `session_send`.
+   */
+  const flushModelSwitch = useCallback(
+    (sessionId: string): Promise<void> => {
+      const saving = modelSwitchApply.current
+      if (saving && saving.sessionId === sessionId) return saving.promise
+      const pending = pendingModelSwitch.current
+      if (!pending || pending.sessionId !== sessionId) return Promise.resolve()
+      // The reader has opened or started another conversation since the pick:
+      // it belongs to the one they left. The epoch effect below drops it.
+      if (pending.epoch !== liveRef.current.epoch) return Promise.resolve()
+      pendingModelSwitch.current = null
+      const promise = applyModelSwitch(pending.sessionId, pending.choice)
+      modelSwitchApply.current = { sessionId, promise }
+      void promise.finally(() => {
+        if (modelSwitchApply.current?.promise === promise) modelSwitchApply.current = null
+      })
+      return promise
+    },
+    [applyModelSwitch],
+  )
+
+  // The queue drains a message as soon as the ledger looks idle, which can be
+  // before a waiting pick is saved; the drain asks this page to save it first.
+  useEffect(() => {
+    registerPendingModelSwitch(flushModelSwitch)
+    return () => registerPendingModelSwitch(null)
+  }, [flushModelSwitch])
+
+  // A waiting pick belongs to the conversation it was chosen in: opening
+  // another conversation or starting a new one drops it, and the picker goes
+  // back to the model the conversation is bound to instead of resting on an
+  // unbound pick.
+  useEffect(() => {
+    const dropped = pendingModelSwitch.current
+    if (!dropped) return
+    pendingModelSwitch.current = null
+    const shown = liveRef.current.current?.session
+    if (!shown || shown.id !== dropped.sessionId) return
+    restoreBoundPicker(shown)
+  }, [live.epoch, restoreBoundPicker])
+
+  // A conversation change also drops a waiting pick for the conversation that
+  // is no longer on screen.
+  useEffect(() => {
+    if (pendingModelSwitch.current && pendingModelSwitch.current.sessionId !== currentId) {
+      pendingModelSwitch.current = null
+    }
+  }, [currentId])
+
+  // The turn that kept the pick from saving is over: save it now, exactly once.
+  useEffect(() => {
+    if (sample || live.running || !currentId) return
+    void flushModelSwitch(currentId)
+  }, [sample, live.running, currentId, flushModelSwitch])
+
+  const sendLive = useCallback((text: string, context: ContextRef[]) => {
+    // `send` resolves with the failure message (when there is one) instead of
+    // rejecting, so a failed turn never becomes an unhandled rejection.
+    const start = () => {
+      void liveRef.current.send(text, context).then((failure) => {
+        if (failure) setNotice(t('chat.live.failed', { message: failure }))
+        // The ledger gained a session and a turn: the sidebar list is stale until
+        // it re-reads, and a list that lags a send looks like lost history.
+        void history.refresh()
+      })
+    }
+    const sessionId = liveRef.current.current?.session.id
+    if (!sessionId) {
+      start()
+      return
+    }
+    // A pick that waited for the last turn to end is saved first: the next
+    // message has to run on the model the reader chose, never the old one.
+    void flushModelSwitch(sessionId).then(start)
+  }, [flushModelSwitch, history.refresh, t])
+
+  // The picker now retargets the open conversation: the next turn is spawned
+  // with the new model, but the transcript, id and native session stay put.
+  // A running turn is left alone — its model was decided when it started — and
+  // the pick waits for that turn to end instead of being dropped silently.
+  const chooseModel = useCallback(
+    (choice: ModelChoice) => {
+      const currentLive = liveRef.current
+      const session = currentLive.current?.session
+      currentLive.chooseModel(choice)
+      if (!session || choice.runtimeId !== session.runtimeId) return
+      if (currentLive.running) {
+        const boundModelId = committedModels.current.get(session.id) ?? session.model
+        if (choice.modelId === boundModelId) {
+          // The pick is the model the running turn already runs: asks for nothing.
+          if (pendingModelSwitch.current?.sessionId === session.id) pendingModelSwitch.current = null
+          return
+        }
+        // The host refuses to rebind a session with a run in flight. Remember
+        // the pick instead of losing it: the picker shows it now, and the save
+        // lands when the turn ends, before the next message can start.
+        pendingModelSwitch.current = {
+          sessionId: session.id,
+          choice,
+          epoch: currentLive.epoch,
+        }
+        showToast(t('chat.live.modelQueued'))
+        return
+      }
+      void applyModelSwitch(session.id, choice)
+    },
+    [applyModelSwitch, showToast, t],
   )
 
   // The chip's remove button belongs to the blank page, where the workspace is

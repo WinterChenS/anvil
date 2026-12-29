@@ -214,6 +214,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `chat.live.loading` | 正在检查运行时与模型… | Checking runtime and models… |
 | `chat.live.errorTitle` | 会话读取失败 | Could not load sessions |
 | `chat.live.noModel` | 尚未启用模型 | No model enabled |
+| `chat.live.modelQueued` | 已选择新模型，当前回合结束后自动切换 | New model selected: it switches automatically when this turn ends. |
 | `chat.model.none` | 未选择模型 | No model selected |
 | `chat.sampleBanner` | 原型样例数据 · 仅用于设计对照，不是真实状态 | Prototype sample data · design reference only, not a real state |
 | `chat.badge.clarification` | 1 项待澄清 | 1 clarification |

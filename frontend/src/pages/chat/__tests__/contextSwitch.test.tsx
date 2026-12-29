@@ -4,7 +4,8 @@
 // the window of the model that was bound before the switch until the reader
 // opened the conversation again. These tests pin the gauge's update, its
 // identity rules across races and failures, and the absence of extra runtime
-// probes.
+// probes. A pick made while the turn is running cannot be saved yet; it waits
+// for the turn to end and is then saved before the next message can start it.
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -914,7 +915,7 @@ describe('races around model switches and context reads', () => {
 })
 
 describe('the streaming guard survives model switches', () => {
-  it('keeps the running turn on its bound model window and does not probe on stream ticks', async () => {
+  it('acknowledges a pick made during a running turn and keeps the turn on its bound model window', async () => {
     const host = installHost({
       models: [
         { id: 'auto/a', window: 200_000, isDefault: true },
@@ -966,6 +967,9 @@ describe('the streaming guard survives model switches', () => {
     expect(ring().title).not.toContain('400K')
 
     await pickModel('auto/b')
+    // The pick is acknowledged rather than dropped silently: the picker shows
+    // it and says it will switch when the turn ends.
+    expect(screen.getByTestId('chat-toast')).toHaveTextContent('已选择新模型，当前回合结束后自动切换')
     for (let round = 0; round < 4; round += 1) {
       await new Promise((resolve) => window.setTimeout(resolve, 150))
     }
@@ -977,8 +981,404 @@ describe('the streaming guard survives model switches', () => {
     expect(ring().title).toContain('200K')
     expect(ring().title).not.toContain('1M')
     expect(host.setModelCalls).toEqual([])
+    expect(host.models.get(SESSION_A)).toBe('auto/a')
     expect(host.contextCalls).toHaveLength(1)
     fireEvent.mouseEnter(screen.getByTestId('chat-context-wrap'))
     expect(screen.getByTestId('chat-context-live')).toHaveTextContent('生成中')
+  })
+})
+
+/**
+ * One conversation mid-turn on `auto/a`. The ledger answers the live poll with
+ * the turn's usage report, and `finish()` ends the turn the way the host does:
+ * the run leaves `running` and its `turn_completed` row lands.
+ */
+function runningChat(options: {
+  models: TestModel[]
+  contextByModel?: Record<string, ContextUsage | null>
+  setModelFor?: (sessionId: string, modelId: string, state: HostState) => Promise<void>
+}) {
+  const session: SessionConfig = {
+    id: SESSION_A,
+    title: 'Live chat',
+    model: 'auto/a',
+    question: 'keep going',
+    answer: '',
+    running: true,
+  }
+  let ended = false
+  const rows = (): SessionEvent[] => [
+    {
+      sessionId: SESSION_A,
+      runId: `${SESSION_A}:r1`,
+      seq: 1,
+      kind: 'turn_started',
+      at: '2026-12-25T00:00:00Z',
+      payload: { prompt: 'keep going' },
+    },
+    {
+      sessionId: SESSION_A,
+      runId: `${SESSION_A}:r1`,
+      seq: 2,
+      kind: 'usage',
+      at: '2026-12-25T00:00:01Z',
+      payload: { usage: { cacheRead: 0, input: 100, output: 20 } },
+    },
+    ...(ended
+      ? [
+          {
+            sessionId: SESSION_A,
+            runId: `${SESSION_A}:r1`,
+            seq: 3,
+            kind: 'turn_completed' as const,
+            at: '2026-12-25T00:00:02Z',
+            payload: { status: 'completed' },
+          },
+        ]
+      : []),
+  ]
+  const host = installHost({
+    models: options.models,
+    agents: defaultAgents(),
+    sessions: [session],
+    contextByModel: options.contextByModel,
+    setModelFor: options.setModelFor,
+    latestSeq: 2,
+    events: (sessionId, args) => {
+      if (sessionId !== SESSION_A) return []
+      const after = Number(args.afterSeq ?? 0)
+      const runId = typeof args.runId === 'string' ? args.runId : ''
+      return rows().filter((row) => row.seq > after && (!runId || row.runId === runId))
+    },
+  })
+  const finish = () => {
+    ended = true
+    session.running = false
+  }
+  return { host, finish }
+}
+
+describe('a pick made during a running turn waits for the turn to end', () => {
+  it('applies the queued pick once the turn ends so the gauge follows the new model', async () => {
+    const { host, finish } = runningChat({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 125, contextWindow: 1_000_000, percent: 0.0125 },
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    await pickModel('auto/b')
+    expect(screen.getByTestId('chat-toast')).toHaveTextContent('已选择新模型，当前回合结束后自动切换')
+    expect(host.setModelCalls).toEqual([])
+    // Nothing is saved and nothing is re-read while the turn still runs.
+    expect(host.contextCalls.map((call) => call.modelId)).toEqual(['auto/a'])
+    expect(ring().title).toContain('200K')
+    expect(ring().title).not.toContain('1M')
+
+    finish()
+    await waitFor(() => expect(screen.getByTestId('chat-toast')).toHaveTextContent('已切换模型'))
+    expect(host.setModelCalls).toEqual([{ sessionId: SESSION_A, modelId: 'auto/b' }])
+    expect(host.models.get(SESSION_A)).toBe('auto/b')
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/b')
+    await waitFor(() => expect(ring().title).toContain('1M'))
+    expect(ring().title).toContain('125')
+    expect(ring().title).not.toContain('200K')
+    // One open read, the turn's finish read and one bounded read for the model
+    // the queued pick chose; the stream ticks added none.
+    expect(host.contextCalls).toEqual([
+      { sessionId: SESSION_A, modelId: 'auto/a' },
+      { sessionId: SESSION_A, modelId: 'auto/a' },
+      { sessionId: SESSION_A, modelId: 'auto/b' },
+    ])
+    expect(host.openCalls).toBe(0)
+    await new Promise((resolve) => window.setTimeout(resolve, 250))
+    expect(host.contextCalls).toHaveLength(3)
+  })
+
+  it('keeps only the last pick when the reader picks twice during one running turn', async () => {
+    const { host, finish } = runningChat({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+        { id: 'auto/c', window: 400_000 },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 60_000, contextWindow: 1_000_000, percent: 6 },
+        'auto/c': { tokens: 30_000, contextWindow: 400_000, percent: 7.5 },
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    await pickModel('auto/b')
+    await pickModel('auto/c')
+    expect(host.setModelCalls).toEqual([])
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/c')
+
+    finish()
+    await waitFor(() => expect(screen.getByTestId('chat-toast')).toHaveTextContent('已切换模型'))
+    // Rapid clicks coalesce to the last one: the model picked in between is
+    // never saved and never probed.
+    expect(host.setModelCalls).toEqual([{ sessionId: SESSION_A, modelId: 'auto/c' }])
+    expect(host.models.get(SESSION_A)).toBe('auto/c')
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/c')
+    await waitFor(() => expect(ring().title).toContain('30,000'))
+    expect(ring().title).toContain('400K')
+    expect(ring().getAttribute('data-percent')).toBe('7.5')
+    expect(host.contextCalls.map((call) => call.modelId)).not.toContain('auto/b')
+    expect(host.contextCalls[host.contextCalls.length - 1]).toEqual({
+      sessionId: SESSION_A,
+      modelId: 'auto/c',
+    })
+  })
+
+  it('rolls the picker back to the bound model when the queued save is rejected, and lets the reader retry', async () => {
+    let reject = true
+    const { host, finish } = runningChat({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 125, contextWindow: 1_000_000, percent: 0.0125 },
+      },
+      setModelFor: (sessionId, modelId, state) => {
+        if (reject) return Promise.reject(new Error('the ledger refused the new model'))
+        state.models.set(sessionId, modelId)
+        return Promise.resolve()
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    await pickModel('auto/b')
+    finish()
+    await waitFor(() => expect(screen.getByTestId('chat-toast')).toHaveTextContent('the ledger refused the new model'))
+    // The pick was never bound: the picker goes back to what the ledger holds
+    // and the gauge keeps that model's window instead of a half-switched one.
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/a')
+    expect(host.models.get(SESSION_A)).toBe('auto/a')
+    expect(ring().title).toContain('200K')
+    expect(ring().title).not.toContain('1M')
+    expect(host.setModelCalls).toEqual([{ sessionId: SESSION_A, modelId: 'auto/b' }])
+    expect(host.contextCalls.map((call) => call.modelId)).not.toContain('auto/b')
+
+    // The failure cleared the queue: the reader switches again, now that the
+    // turn is over, and the idle switch takes.
+    reject = false
+    await pickModel('auto/b')
+    await waitFor(() => expect(screen.getByTestId('chat-toast')).toHaveTextContent('已切换模型'))
+    expect(host.setModelCalls).toEqual([
+      { sessionId: SESSION_A, modelId: 'auto/b' },
+      { sessionId: SESSION_A, modelId: 'auto/b' },
+    ])
+    await waitFor(() => expect(ring().title).toContain('1M'))
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/b')
+  })
+
+  it('drops the queued pick when the reader opens another conversation', async () => {
+    const session: SessionConfig = {
+      id: SESSION_A,
+      title: 'Alpha chat',
+      model: 'auto/a',
+      question: 'keep going',
+      answer: '',
+      running: true,
+    }
+    let ended = false
+    const host = installHost({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+        { id: 'auto/c', window: 400_000 },
+      ],
+      agents: defaultAgents(),
+      sessions: [
+        session,
+        {
+          id: SESSION_B,
+          title: 'Beta chat',
+          model: 'auto/c',
+          question: 'beta question',
+          answer: 'beta answer',
+        },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 125, contextWindow: 1_000_000, percent: 0.0125 },
+        'auto/c': { tokens: 10_000, contextWindow: 400_000, percent: 2.5 },
+      },
+      latestSeq: 2,
+      events: (sessionId, args) => {
+        if (sessionId !== SESSION_A) return []
+        const after = Number(args.afterSeq ?? 0)
+        const rows: SessionEvent[] = [
+          {
+            sessionId: SESSION_A,
+            runId: `${SESSION_A}:r1`,
+            seq: 1,
+            kind: 'turn_started',
+            at: '2026-12-25T00:00:00Z',
+            payload: { prompt: 'keep going' },
+          },
+          ...(ended
+            ? [
+                {
+                  sessionId: SESSION_A,
+                  runId: `${SESSION_A}:r1`,
+                  seq: 2,
+                  kind: 'turn_completed' as const,
+                  at: '2026-12-25T00:00:01Z',
+                  payload: { status: 'completed' },
+                },
+              ]
+            : []),
+        ]
+        const runId = typeof args.runId === 'string' ? args.runId : ''
+        return rows.filter((row) => row.seq > after && (!runId || row.runId === runId))
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    await pickModel('auto/b')
+    expect(screen.getByTestId('chat-toast')).toHaveTextContent('已选择新模型，当前回合结束后自动切换')
+
+    // The reader leaves the conversation the pick was made in.
+    await userEvent.click(screen.getByRole('button', { name: /Beta chat/ }))
+    await waitFor(() => expect(screen.getByTestId('chat-thread')).toHaveTextContent('beta answer'))
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/c'),
+    )
+    await waitFor(() => expect(ring().title).toContain('10,000'))
+    expect(ring().title).toContain('400K')
+    // The pick belonged to Alpha and neither saved there nor painted on Beta.
+    expect(host.setModelCalls).toEqual([])
+    expect(ring().title).not.toContain('1M')
+
+    // Back to Alpha, whose turn is still running: its bound model is what the
+    // picker shows and what the turn keeps using.
+    await userEvent.click(screen.getByRole('button', { name: /Alpha chat/ }))
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/a'),
+    )
+    ended = true
+    session.running = false
+    await waitFor(() => expect(screen.getByTestId('chat-send')).toHaveAttribute('data-mode', 'send'))
+    await new Promise((resolve) => window.setTimeout(resolve, 250))
+    expect(host.setModelCalls).toEqual([])
+    expect(host.models.get(SESSION_A)).toBe('auto/a')
+    expect(host.contextCalls.map((call) => call.modelId)).not.toContain('auto/b')
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/a')
+  })
+
+  it('drops the queued pick and rolls the picker back when the reader re-opens the running conversation', async () => {
+    const { host, finish } = runningChat({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 125, contextWindow: 1_000_000, percent: 0.0125 },
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    await pickModel('auto/b')
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/b')
+    // Clicking the conversation that is already open is a fresh open request:
+    // the pick belongs to the view the reader left, so it goes with it and the
+    // picker returns to the model the conversation is bound to.
+    await userEvent.click(screen.getByRole('button', { name: /Live chat/ }))
+    await waitFor(() =>
+      expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/a'),
+    )
+
+    finish()
+    await waitFor(() => expect(screen.getByTestId('chat-send')).toHaveAttribute('data-mode', 'send'))
+    await new Promise((resolve) => window.setTimeout(resolve, 250))
+    expect(host.setModelCalls).toEqual([])
+    expect(host.models.get(SESSION_A)).toBe('auto/a')
+    expect(screen.getByTestId('chat-model-select')).toHaveAttribute('data-value', 'pi::auto/a')
+    expect(ring().title).toContain('200K')
+  })
+
+  it('saves the queued pick before a queued message can start the next turn', async () => {
+    const { host, finish } = runningChat({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 125, contextWindow: 1_000_000, percent: 0.0125 },
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    // Written while the turn still runs, so it waits in the queue.
+    await userEvent.type(composer(), 'next question')
+    await userEvent.click(screen.getByTestId('chat-send'))
+    await pickModel('auto/b')
+    expect(host.setModelCalls).toEqual([])
+
+    finish()
+    await waitFor(() => expect(host.calls.some((call) => call.command === 'session_send')).toBe(true))
+    const saved = host.calls.findIndex((call) => call.command === 'session_set_model')
+    const sent = host.calls.findIndex((call) => call.command === 'session_send')
+    expect(saved).toBeGreaterThanOrEqual(0)
+    // The next turn starts on the model the reader chose, never the old one.
+    expect(saved).toBeLessThan(sent)
+    expect(host.models.get(SESSION_A)).toBe('auto/b')
+    expect(host.setModelCalls).toEqual([{ sessionId: SESSION_A, modelId: 'auto/b' }])
+  })
+
+  it('saves the queued pick before a message sent right after the turn ends', async () => {
+    const save = deferred<void>()
+    const { host, finish } = runningChat({
+      models: [
+        { id: 'auto/a', window: 200_000, isDefault: true },
+        { id: 'auto/b', window: 1_000_000 },
+      ],
+      contextByModel: {
+        'auto/a': { tokens: 120, contextWindow: 200_000, percent: 0.06 },
+        'auto/b': { tokens: 125, contextWindow: 1_000_000, percent: 0.0125 },
+      },
+      setModelFor: (sessionId, modelId, state) => {
+        state.models.set(sessionId, modelId)
+        return save.promise
+      },
+    })
+    renderChat(SESSION_A)
+    await waitFor(() => expect(ring().title).toContain('200K'))
+
+    await pickModel('auto/b')
+    finish()
+    await waitFor(() => expect(host.setModelCalls).toHaveLength(1))
+
+    // The turn is over and the save is still in flight: the reader sends the
+    // next message now. It must wait for the save instead of racing it.
+    await userEvent.type(composer(), 'next question')
+    await userEvent.click(screen.getByTestId('chat-send'))
+    await new Promise((resolve) => window.setTimeout(resolve, 150))
+    expect(host.calls.some((call) => call.command === 'session_send')).toBe(false)
+
+    save.resolve()
+    await waitFor(() => expect(host.calls.some((call) => call.command === 'session_send')).toBe(true))
+    const saved = host.calls.findIndex((call) => call.command === 'session_set_model')
+    const sent = host.calls.findIndex((call) => call.command === 'session_send')
+    expect(saved).toBeLessThan(sent)
+    expect(host.models.get(SESSION_A)).toBe('auto/b')
   })
 })

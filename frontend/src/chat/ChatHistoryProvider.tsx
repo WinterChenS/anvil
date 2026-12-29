@@ -34,6 +34,7 @@ import {
   type SessionSummary,
 } from './client'
 import { EMPTY_QUEUE, loadQueueMap, saveQueueMap, type QueuedTurn, type QueueMap } from './queue'
+import { flushPendingModelSwitch } from './modelSwitchQueue'
 import {
   isTauriHost,
   listenHost,
@@ -405,6 +406,13 @@ export function ChatHistoryProvider({ children }: { children: ReactNode }) {
           return
         }
       } catch {
+        dispatchingRef.current.delete(sessionId)
+        return
+      }
+      // A model pick made while the last turn ran is saved before this turn
+      // starts, so the queued message runs on the model the reader chose.
+      await flushPendingModelSwitch(sessionId)
+      if (!mounted.current) {
         dispatchingRef.current.delete(sessionId)
         return
       }
