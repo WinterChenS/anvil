@@ -1400,6 +1400,18 @@ describe('chat-first redesign', () => {
     expect(css).toContain('.sb-reply-preview')
     expect(css).toContain('.sb-rail-resizer')
     expect(css).toContain('--sb-rail-w')
+    expect(css).not.toContain('.sb-browser-toolbar')
+    const closeBlock = css.slice(
+      css.indexOf('.sb-browser-close {'),
+      css.indexOf('}', css.indexOf('.sb-browser-close {')),
+    )
+    expect(closeBlock).toMatch(/position:\s*absolute/)
+    expect(closeBlock).toMatch(/width:\s*26px/)
+    expect(closeBlock).toMatch(/height:\s*26px/)
+    expect(closeBlock).not.toMatch(/flex-shrink/)
+    expect(css).toMatch(/\n\.sb-browser-body \.chat-browser-tabs\s*\{[^}]*padding-right:\s*38px/s)
+    expect(css).toMatch(/\n\.sb-browser-body \.chat-browser-tab-new\s*\{[^}]*right:\s*38px/s)
+    expect(css).not.toMatch(/\n\.chat-browser-/)
     for (const selector of [
       '.sb-bubble-user',
       '.sb-bubble-assistant',
@@ -1485,7 +1497,13 @@ describe('right-side browser pane wiring', () => {
       const pane = await screen.findByTestId('superbot-browser-pane')
       expect(pane).not.toHaveTextContent('浏览器面板')
       expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
-      expect(screen.getByTestId('superbot-browser-close')).toHaveTextContent('收起面板')
+      expect(pane.querySelector('.sb-browser-toolbar')).toBeNull()
+      const close = screen.getByTestId('superbot-browser-close')
+      expect(close).toHaveAttribute('aria-label', '收起面板')
+      expect(close).toHaveAttribute('title', '收起面板')
+      expect(close).toHaveAttribute('type', 'button')
+      expect(close.textContent).toBe('')
+      expect(close.querySelector('svg')).not.toBeNull()
       expect(screen.getByTestId('chat-browser-view')).toBeInTheDocument()
       await waitFor(() =>
         expect(host.calls.some((call) => call.command === 'browser_tabs')).toBe(true),
@@ -1562,13 +1580,14 @@ describe('right-side browser pane wiring', () => {
     await act(async () => {
       host.triggerChanged()
     })
-    await waitFor(() =>
-      expect(screen.getByTestId('superbot-browser-close')).toHaveTextContent('收起面板'),
-    )
+    const close = await screen.findByTestId('superbot-browser-close')
+    expect(close).toHaveAttribute('aria-label', '收起面板')
+    expect(close).toHaveAttribute('title', '收起面板')
+    expect(close.textContent).toBe('')
     const handedOffPane = screen.getByTestId('superbot-browser-pane')
     expect(handedOffPane).not.toHaveTextContent('浏览器面板')
     expect(screen.queryByTestId('superbot-browser-hint')).toBeNull()
-    await user.click(screen.getByTestId('superbot-browser-close'))
+    await user.click(close)
     await waitFor(() => expect(screen.queryByTestId('superbot-browser-pane')).toBeNull())
   })
 

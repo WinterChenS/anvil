@@ -3247,16 +3247,16 @@ export default function SuperbotPage() {
             >
               {railResizer}
               {browserTaskRunning ? null : (
-                <div className="sb-browser-toolbar">
-                  <button
-                    type="button"
-                    className="sb-btn sb-btn-sm"
-                    data-testid="superbot-browser-close"
-                    onClick={() => setBrowserPaneOpen(false)}
-                  >
-                    {t('superbot.browser.close')}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  className="sb-browser-close"
+                  data-testid="superbot-browser-close"
+                  aria-label={t('superbot.browser.close')}
+                  title={t('superbot.browser.close')}
+                  onClick={() => setBrowserPaneOpen(false)}
+                >
+                  <Icon name="panel" size={14} />
+                </button>
               )}
               <div className="sb-browser-body">
                 <LiveBrowser

@@ -2265,11 +2265,54 @@ body.is-resizing-rail * {
   background: var(--surface);
 }
 
-.sb-browser-toolbar {
-  display: flex;
-  flex-shrink: 0;
-  justify-content: flex-end;
-  padding: var(--space-2) var(--space-3);
+/* The close button floats in the tab strip's top-right corner instead of
+   owning a toolbar row, so the browser keeps the full pane height. It stays in
+   the HTML chrome above `.chat-browser-view`: the native webview is placed over
+   that view only, so this button never sits on top of the page. 26px fits the
+   27px tab strip; the strip reserves 38px on its right so `+` never lands under
+   it. */
+.sb-browser-close {
+  position: absolute;
+  z-index: 4;
+  top: 1px;
+  right: var(--space-4);
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--muted);
+  box-shadow: var(--shadow-sm);
+  opacity: 0.86;
+  cursor: pointer;
+  transition:
+    opacity var(--motion-fast) var(--ease-standard),
+    border-color var(--motion-fast) var(--ease-standard),
+    background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+
+.sb-browser-close:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--fg);
+  box-shadow: var(--shadow-md);
+  opacity: 1;
+}
+
+.sb-browser-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  color: var(--fg);
+  opacity: 1;
+}
+
+.sb-browser-close:active {
+  background: var(--surface-3);
 }
 
 .sb-browser-body {
@@ -2282,6 +2325,17 @@ body.is-resizing-rail * {
 .sb-browser-body .chat-browser {
   height: 100%;
   flex: 1;
+}
+
+/* Scoped to the Anvi browser pane: the ordinary Agent rail keeps its global
+   tab-strip layout. The inset leaves room for the floating close button both
+   before and after the tab strip scrolls; the sticky `+` stops alongside it. */
+.sb-browser-body .chat-browser-tabs {
+  padding-right: 38px;
+}
+
+.sb-browser-body .chat-browser-tab-new {
+  right: 38px;
 }
 
 /* ---------- responsive ---------- */
