@@ -121,6 +121,12 @@ pub const LIVE_MODEL_SHA256: &str =
 
 pub const MODEL_LICENSE: &str = "MIT (whisper.cpp); weights: OpenAI Whisper, MIT";
 
+/// The model id the settings page prefers for a locale, e.g. `tinyasr-zh`.
+#[must_use]
+pub fn preferred_model_id(locale: &str) -> String {
+    super::tinyasr_model::pack_id_for_locale(locale)
+}
+
 #[must_use]
 pub fn model_spec(id: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().find(|spec| spec.id == id)
@@ -159,6 +165,10 @@ pub struct ModelStatus {
     pub error: Option<String>,
     /// The file came inside the installer rather than from a download.
     pub bundled: bool,
+    /// Which engine runs this model: `whisper` or `tinyasr`.
+    pub engine: String,
+    /// The pack this machine's language setting recommends (TinyASR only).
+    pub recommended: bool,
 }
 
 impl ModelStatus {
@@ -312,6 +322,8 @@ impl ModelStore {
             downloading: false,
             error: None,
             bundled,
+            engine: "whisper".to_string(),
+            recommended: false,
         }
     }
 
@@ -410,7 +422,84 @@ impl ModelStore {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+/// One engine's model store behind the same interface.
+///
+/// Whisper and TinyASR keep their downloads in different layouts and verify
+/// different manifests, but the service only needs to list, install, verify,
+/// resolve and delete a model by id.
+#[derive(Debug, Clone)]
+pub enum EngineStore {
+    Whisper(ModelStore),
+    TinyAsr(super::tinyasr_model::TinyAsrStore),
+}
+
+impl EngineStore {
+    #[must_use]
+    pub fn engine(&self) -> &'static str {
+        match self {
+            EngineStore::Whisper(_) => "whisper",
+            EngineStore::TinyAsr(_) => "tinyasr",
+        }
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &'static str {
+        match self {
+            EngineStore::Whisper(store) => store.id(),
+            EngineStore::TinyAsr(store) => store.id(),
+        }
+    }
+
+    #[must_use]
+    pub fn status(&self) -> ModelStatus {
+        match self {
+            EngineStore::Whisper(store) => store.status(),
+            EngineStore::TinyAsr(store) => store.status(),
+        }
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        match self {
+            EngineStore::Whisper(store) => store.verify(),
+            EngineStore::TinyAsr(store) => store.verify(),
+        }
+    }
+
+    pub fn install(&self, cancel: &AtomicBool, on_progress: impl FnMut(u64, u64)) -> Result<()> {
+        match self {
+            EngineStore::Whisper(store) => store.install(cancel, on_progress),
+            EngineStore::TinyAsr(store) => store.install(cancel, on_progress),
+        }
+    }
+
+    pub fn delete(&self) -> Result<()> {
+        match self {
+            EngineStore::Whisper(store) => store.delete(),
+            EngineStore::TinyAsr(store) => store.delete(),
+        }
+    }
+
+    /// The file the engine loads, when the model is usable.
+    #[must_use]
+    pub fn resolved(&self) -> Option<PathBuf> {
+        match self {
+            EngineStore::Whisper(store) => store.resolved(),
+            EngineStore::TinyAsr(store) => store.resolved(),
+        }
+    }
+
+    /// The published path without the installed check, for callers that have
+    /// already run `verify`.
+    #[must_use]
+    pub fn path(&self) -> PathBuf {
+        match self {
+            EngineStore::Whisper(store) => store.path(),
+            EngineStore::TinyAsr(store) => store.runtime_path(),
+        }
+    }
+}
+
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
@@ -431,7 +520,7 @@ fn sha256_file(path: &Path) -> Result<String> {
 /// file, the partial is truncated and that mirror's copy starts over. The
 /// verified SHA-256 is the final arbiter, so a mirror cannot serve different
 /// bytes and pass.
-fn download_into(
+pub(crate) fn download_into(
     partial: &Path,
     initial_offset: u64,
     bytes: u64,
@@ -595,9 +684,26 @@ pub fn channel_levels(path: &Path) -> Option<(f32, f32)> {
 }
 
 pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
-    let mut file = File::open(path)?;
-    let file_len = file.metadata()?.len();
+    let mut reader = WavReader::open(path)?;
+    let block_frames = READ_BLOCK_BYTES / (2 * usize::from(reader.channels()));
+    let mut samples = Vec::with_capacity(reader.total_frames() as usize);
+    while reader.read_frames(block_frames, &mut samples)? > 0 {}
+    Ok(samples)
+}
 
+/// Where the PCM samples of a WAV start and what shape they are in.
+struct WavFormat {
+    channels: u16,
+    data_start: u64,
+    data_len: u64,
+}
+
+/// Walk a WAV's chunks and read its format and the extent of its `data` body.
+///
+/// The declared size is capped at the bytes actually on disk: a process killed
+/// before its last seal leaves a header that claims more than exists, and
+/// trusting what is there rather than the field keeps both readers honest.
+fn wav_format(file: &mut File, file_len: u64) -> Result<WavFormat> {
     if file_len < 12 {
         return Err(Error::conflict(
             codes::INVALID_AUDIO,
@@ -605,6 +711,7 @@ pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
         ));
     }
     let mut riff = [0u8; 12];
+    file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut riff)?;
     if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
         return Err(Error::conflict(
@@ -626,9 +733,6 @@ pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
         file.read_exact(&mut chunk)?;
         let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
         let body_start = at + 8;
-        // A process killed before its last seal leaves a header that claims more
-        // bytes than are on disk. Recovery repairs those, but reading what is
-        // actually there keeps this function from trusting the field either way.
         let body_len = size.min(file_len - body_start);
         if &chunk[0..4] == b"fmt " && body_len >= 16 {
             let mut fmt = [0u8; 16];
@@ -651,19 +755,77 @@ pub fn read_audio(path: &Path) -> Result<Vec<f32>> {
             format!("expected 1-2ch 16 kHz PCM16, got {channels}ch {rate}Hz {bits}bit"),
         ));
     }
+    Ok(WavFormat {
+        channels,
+        data_start,
+        data_len,
+    })
+}
 
-    let frame_bytes = 2 * usize::from(channels);
-    let mut samples = Vec::with_capacity((data_len / frame_bytes as u64) as usize);
-    file.seek(SeekFrom::Start(data_start))?;
-    let mut block = vec![0u8; READ_BLOCK_BYTES];
-    let mut left = data_len;
-    while left > 0 {
-        let want = left.min(block.len() as u64) as usize;
-        file.read_exact(&mut block[..want])?;
-        decode_block(&block[..want], channels, &mut samples);
-        left -= want as u64;
+/// A WAV opened for chunked decoding: one block of frames at a time.
+///
+/// The TinyASR final pass pushes audio into its recognizer and decodes while it
+/// reads, so it cannot hold a whole meeting as floats the way `read_audio` does
+/// for Whisper's single decode call. Format validation and the down-mix follow
+/// the same rules, so both engines see the same samples.
+pub struct WavReader {
+    file: File,
+    format: WavFormat,
+    read_bytes: u64,
+}
+
+impl WavReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let format = wav_format(&mut file, file_len)?;
+        file.seek(SeekFrom::Start(format.data_start))?;
+        Ok(Self {
+            file,
+            format,
+            read_bytes: 0,
+        })
     }
-    Ok(samples)
+
+    #[must_use]
+    pub fn channels(&self) -> u16 {
+        self.format.channels
+    }
+
+    /// Frames of audio the file holds; a torn final frame is dropped.
+    #[must_use]
+    pub fn total_frames(&self) -> u64 {
+        self.format.data_len / (2 * u64::from(self.format.channels))
+    }
+
+    #[must_use]
+    pub fn duration_ms(&self) -> i64 {
+        (self.total_frames() as i64) * 1000 / i64::from(SAMPLE_RATE)
+    }
+
+    /// Read up to `max_frames` frames, appending mono floats to `out`.
+    ///
+    /// Returns how many frames were appended; `0` means the audio is exhausted.
+    pub fn read_frames(&mut self, max_frames: usize, out: &mut Vec<f32>) -> Result<usize> {
+        if max_frames == 0 {
+            return Ok(0);
+        }
+        let frame_bytes = 2 * u64::from(self.format.channels);
+        let remaining = self.format.data_len.saturating_sub(self.read_bytes);
+        let want_bytes = (max_frames as u64)
+            .saturating_mul(frame_bytes)
+            .min(remaining);
+        let frames = (want_bytes / frame_bytes) as usize;
+        if frames == 0 {
+            return Ok(0);
+        }
+        let bytes = frames * frame_bytes as usize;
+        let mut block = vec![0u8; bytes];
+        self.file.read_exact(&mut block)?;
+        decode_block(&block, self.format.channels, out);
+        self.read_bytes += bytes as u64;
+        Ok(frames)
+    }
 }
 
 /// PCM16 bytes converted per read.
@@ -788,7 +950,7 @@ fn script_prompt() -> &'static str {
 /// system never shows Traditional text and a Traditional one never shows
 /// Simplified. Only Chinese runs through the converter; everything else is
 /// returned untouched.
-fn conform_script(text: &str) -> String {
+pub(crate) fn conform_script(text: &str) -> String {
     if !text.chars().any(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}')) {
         return text.to_string();
     }
@@ -1466,6 +1628,51 @@ mod tests {
             let expected = f32::from(written[index]) / 32768.0;
             assert_eq!(samples[index], expected, "sample {index}");
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The chunked reader feeds the TinyASR pass without loading the whole
+    /// file: it must produce the same mono floats as the whole-file reader,
+    /// keep frames whole across arbitrary chunk sizes, and trust the bytes on
+    /// disk when the header claims more (an in-flight or crashed recording).
+    #[test]
+    fn the_chunked_reader_matches_the_whole_file_reader() {
+        let root = temp_root("chunked");
+        let path = root.join("audio.wav");
+        // Stereo: 2 000 frames of interleaved left/right samples.
+        let written: Vec<i16> = (0..4_000).map(|index| (index % 500) as i16 - 250).collect();
+        write_wav(&path, 2, 16_000, &written);
+
+        let expected = read_audio(&path).expect("whole file");
+        assert_eq!(expected.len(), 2_000);
+
+        let mut reader = WavReader::open(&path).expect("open");
+        assert_eq!(reader.channels(), 2);
+        assert_eq!(reader.total_frames(), 2_000);
+        assert_eq!(reader.duration_ms(), 125);
+        let mut chunked = Vec::new();
+        // An odd frame count per read: a reader that counted bytes instead of
+        // frames would drop or split frames here.
+        while reader.read_frames(137, &mut chunked).expect("read") > 0 {}
+        assert_eq!(chunked, expected);
+
+        // Exhausted: another read returns 0 and appends nothing.
+        let before = chunked.len();
+        assert_eq!(reader.read_frames(137, &mut chunked).expect("read"), 0);
+        assert_eq!(chunked.len(), before);
+
+        // A header that still says 4 000 frames while the last two are not on
+        // disk (a process killed before its seal): both readers see what is
+        // actually there.
+        let bytes = std::fs::read(&path).expect("bytes");
+        std::fs::write(&path, &bytes[..bytes.len() - 8]).expect("truncate");
+        let whole = read_audio(&path).expect("whole file");
+        let mut reader = WavReader::open(&path).expect("open truncated");
+        let mut piecewise = Vec::new();
+        while reader.read_frames(500, &mut piecewise).expect("read") > 0 {}
+        assert_eq!(piecewise, whole);
+        assert_eq!(whole.len(), 1_998);
+        assert_eq!(reader.duration_ms(), 124);
         std::fs::remove_dir_all(&root).ok();
     }
 

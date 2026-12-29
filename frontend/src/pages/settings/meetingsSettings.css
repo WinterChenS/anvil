@@ -209,3 +209,28 @@
 .msg-model-item .msg-progress {
   max-width: 340px;
 }
+
+/* The recommended pack sits above the compatible Whisper models: the hint says
+   why it is first, and its pill repeats the label where the row is read. */
+.msg-model-recommended {
+  margin: calc(-1 * var(--space-2)) 0 var(--space-4);
+}
+
+.msg-model-item[data-recommended='true'] {
+  background: color-mix(in oklab, var(--accent-soft) 45%, transparent);
+  margin-inline: calc(-1 * var(--space-4));
+  padding-inline: var(--space-4);
+  border-radius: var(--r-md);
+}
+
+/* The remaining 38-ish packs stay folded so the card does not become a wall of
+   languages; installed and in-progress packs remain in the main list above. */
+.msg-model-more {
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.msg-model-more .msg-model-list {
+  margin-top: var(--space-3);
+}

@@ -383,7 +383,10 @@ export default function Overlay() {
     )
   }
 
-  const recent = liveView.lines.slice(-2)
+  const partial = liveView.partial?.trim() ?? ''
+  // The card holds two transcript rows: when an unconfirmed partial arrives it
+  // takes the last row, and only one committed line stays above it.
+  const recent = liveView.lines.slice(partial ? -1 : -2)
 
   return (
     <div
@@ -428,19 +431,27 @@ export default function Overlay() {
       </div>
 
       <div className="ov-lines" aria-live="off">
-        {recent.length === 0 ? (
+        {recent.length === 0 && !partial ? (
           <p className="ov-line ov-line-muted">
             {liveView.error
               ? t('overlay.transcriptError', { error: liveView.error })
               : t('overlay.listening')}
           </p>
         ) : (
-          recent.map((line, index) => (
-            <p className="ov-line" key={`${line.atMs}-${index}`}>
-              <span className="ov-line-time">{formatDuration(line.atMs)}</span>
-              <span className="ov-line-text">{line.text}</span>
-            </p>
-          ))
+          <>
+            {recent.map((line, index) => (
+              <p className="ov-line" key={`${line.atMs}-${index}`}>
+                <span className="ov-line-time">{formatDuration(line.atMs)}</span>
+                <span className="ov-line-text">{line.text}</span>
+              </p>
+            ))}
+            {partial ? (
+              <p className="ov-line ov-line-partial" data-testid="ov-partial">
+                <span className="ov-line-tag">{t('overlay.recognizing')}</span>
+                <span className="ov-line-text">{partial}</span>
+              </p>
+            ) : null}
+          </>
         )}
       </div>
       {contextMenu()}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { TauriInternals } from '../../host/tauri'
 import { LanguageProvider } from '../../i18n/LanguageProvider'
@@ -16,11 +16,13 @@ function environment(initial: Language): LanguageEnvironment {
   }
 }
 
-function installHost() {
+function installHost(options: { snapshot?: unknown; live?: unknown } = {}) {
   const internals = {
     invoke: async (command: string) => {
       if (command === 'get_preferences') return { resolved: 'dark', language: 'en-US' }
       if (command === 'meeting_overlay_set_collapsed') return true
+      if (command === 'meeting_recording_snapshot') return options.snapshot ?? null
+      if (command === 'meeting_live_transcript') return options.live ?? { lines: [], coveredMs: 0 }
       return null
     },
   }
@@ -65,6 +67,41 @@ describe('meeting overlay copy', () => {
     expect(screen.getByRole('menuitem', { name: 'Pause recording' })).toBeInTheDocument()
     expect(screen.getByRole('menuitem', { name: 'Stop and save' })).toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+  })
+
+  it('shows the live partial as the temporary last line in the card', async () => {
+    window.history.replaceState(null, '', '/')
+    installHost({
+      snapshot: {
+        recordingId: 'rec-1',
+        meetingId: 'mtg-1',
+        mode: 'mic',
+        state: 'recording',
+        activeMs: 5_000,
+        micLevel: 0,
+        systemLevel: 0,
+        errors: [],
+        revision: 1,
+      },
+      live: {
+        lines: [{ atMs: 1_000, text: 'Committed line' }],
+        coveredMs: 1_000,
+        lagging: false,
+        partial: 'still decoding',
+      },
+    })
+    const { container } = renderOverlay('en-US')
+
+    await waitFor(() => expect(screen.getByText('still decoding')).toBeInTheDocument())
+    const partial = container.querySelector('.ov-line-partial') as HTMLElement
+    expect(partial).toHaveTextContent('Recognizing')
+    expect(partial).toHaveTextContent('still decoding')
+    // The committed line stays above the temporary tail; the partial is not one
+    // of the transcript rows in the history.
+    const lines = container.querySelectorAll('.ov-lines > .ov-line')
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toHaveTextContent('Committed line')
+    expect(lines[1]).toBe(partial)
   })
 
   it('expands and collapses with translated controls', () => {

@@ -182,6 +182,10 @@ export interface ModelStatus {
   error: string | null
   /** Legacy builds may have shipped weights inside the installer. */
   bundled?: boolean
+  /** `whisper` or `tinyasr`; absent on hosts from before TinyASR. */
+  engine?: string
+  /** The pack this machine's language setting recommends. */
+  recommended?: boolean
 }
 
 export interface ModelCatalog {
@@ -382,6 +386,8 @@ export interface LiveView {
   coveredMs: number
   error?: string | null
   lagging?: boolean
+  /** Unconfirmed text being re-decoded; replacement semantics, never a committed line. */
+  partial?: string
 }
 
 /** A stretch of a meeting the reader marked for deletion. */

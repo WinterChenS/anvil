@@ -22,8 +22,16 @@
 //!   with, must never affect the recording or the final transcript. Every error
 //!   is swallowed into `last_error`.
 //! * **One engine at a time.** whisper-rs refuses a second concurrent run, so
-//!   the pass holds the engine while it runs and the recorder joins it before
+//!   the pass holds its model while it runs and the recorder joins it before
 //!   queueing the final transcription.
+//!
+//! Two engines can run this pass. Whisper still decodes one VAD-closed sentence
+//! at a time; TinyASR keeps one streaming `Session` over the same growing
+//! `audio.wav.partial` and maps its `Commit`/`Partial`/`Replace` events onto the
+//! view, so the preview text arrives as words are spoken instead of per
+//! sentence. Both read the file the same way (`slice`/`TAIL_MS`/`MAX_READ_MS`/
+//! `TICK`), both mark a decode in progress for crash detection, and neither
+//! may affect the recording or the final transcript when it fails.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -35,7 +43,9 @@ use serde::Serialize;
 use super::capture::RECORD_RATE;
 use super::silero;
 use super::layout::{MeetingLayout, probe_wav};
-use super::model::Segment;
+use super::model::{Segment, codes};
+use super::tinyasr_engine;
+use super::tinyasr_model::{TinyAsrPackSpec, TinyAsrPlan, TinyAsrStore};
 use super::wav::HEADER_BYTES;
 
 /// The end of the file is not trusted: the last moments may be the start of a
@@ -87,6 +97,11 @@ pub struct LiveView {
     pub error: Option<String>,
     /// The pass is behind: the user should know the text lags.
     pub lagging: bool,
+    /// Unconfirmed text still being re-decoded (TinyASR `Partial`). It is
+    /// replacement semantics, not a line: it never enters `lines`, and a
+    /// commit or finish clears or replaces it.
+    #[serde(default)]
+    pub partial: String,
 }
 
 /// Shared between the pass thread and the commands that read it.
@@ -122,6 +137,52 @@ impl Live {
         }
     }
 
+    /// Append final lines (TinyASR `Commit`) to the ring and drop the open
+    /// preview: committed words are final, so showing them twice would read as
+    /// a stutter.
+    pub fn commit(&self, lines: &[Line]) {
+        if let Ok(mut view) = self.view.lock() {
+            view.lines.extend(lines.iter().cloned());
+            if view.lines.len() > RING {
+                let excess = view.lines.len() - RING;
+                view.lines.drain(0..excess);
+            }
+            view.partial.clear();
+            view.error = None;
+        }
+    }
+
+    /// Swap the visible lines for the engine's replacement (TinyASR `Replace`,
+    /// emitted at `finish` with the paragraph model bound). This is a preview
+    /// only: the final transcript is a separate whole-file pass.
+    pub fn replace(&self, lines: &[Line]) {
+        if let Ok(mut view) = self.view.lock() {
+            let start = lines.len().saturating_sub(RING);
+            view.lines = lines[start..].to_vec();
+            view.partial.clear();
+        }
+    }
+
+    /// Set the unconfirmed preview text, replacing whatever was there:
+    /// TinyASR's `Partial` is a full replacement, never an append.
+    pub fn set_partial(&self, partial: String) {
+        if let Ok(mut view) = self.view.lock() {
+            view.partial = partial;
+        }
+    }
+
+    pub fn clear_partial(&self) {
+        if let Ok(mut view) = self.view.lock() {
+            view.partial.clear();
+        }
+    }
+
+    pub fn set_covered(&self, covered_ms: i64) {
+        if let Ok(mut view) = self.view.lock() {
+            view.covered_ms = covered_ms;
+        }
+    }
+
     #[must_use]
     pub fn covered_ms(&self) -> i64 {
         self.view.lock().map(|view| view.covered_ms).unwrap_or(0)
@@ -139,8 +200,8 @@ impl Live {
         }
     }
 
-    /// Ask the pass to stop. The thread finishes the window it is on — whisper
-    /// cannot be interrupted mid-decode — so the caller joins it.
+    /// Ask the pass to stop. The thread finishes the block it is on — neither
+    /// engine can be interrupted mid-decode — so the caller joins it.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -157,6 +218,23 @@ fn engine_code(message: &str) -> &str {
         .trim()
 }
 
+/// Which engine the rolling preview runs.
+///
+/// Owned values only: the pass runs on its own thread, and the models are
+/// loaded there (never shared with the final job) so a crash inside native
+/// inference leaves a crash mark rather than a poisoned shared handle.
+pub enum LiveSpec {
+    Whisper {
+        model: PathBuf,
+        language: String,
+    },
+    TinyAsr {
+        store: TinyAsrStore,
+        spec: &'static TinyAsrPackSpec,
+        plan: TinyAsrPlan,
+    },
+}
+
 /// A live pass running alongside one recording.
 pub struct Pass {
     live: Arc<Live>,
@@ -165,19 +243,13 @@ pub struct Pass {
 
 impl Pass {
     /// Start transcribing `partial` as it grows, until [`Pass::finish`].
-    pub fn start(
-        layout: MeetingLayout,
-        meeting_id: &str,
-        model: PathBuf,
-        language: &str,
-    ) -> Self {
+    pub fn start(layout: MeetingLayout, meeting_id: &str, spec: LiveSpec) -> Self {
         let live = Arc::new(Live::default());
         let thread_live = Arc::clone(&live);
         let id = meeting_id.to_string();
-        let language = language.to_string();
         let thread = std::thread::Builder::new()
             .name("meeting-live".to_string())
-            .spawn(move || run(&layout, &id, &model, &language, thread_live))
+            .spawn(move || run(&layout, &id, spec, thread_live))
             .ok();
         Self { live, thread }
     }
@@ -190,8 +262,9 @@ impl Pass {
     /// Stop and wait for the engine to be free again.
     ///
     /// Waiting matters: the final transcription is queued right after this, and
-    /// whisper-rs refuses to run two jobs at once. A pass stuck on a slow window
-    /// must not turn the final transcript into `job_busy`.
+    /// whisper-rs refuses to run two jobs at once while TinyASR would load a
+    /// second copy of the pack. A pass stuck on a slow block must not turn the
+    /// final transcript into `job_busy`.
     pub fn finish(mut self) {
         self.live.stop();
         if let Some(thread) = self.thread.take() {
@@ -206,9 +279,21 @@ impl Drop for Pass {
     }
 }
 
-/// The loop: read what the recorder has written, let the VAD close sentences,
-/// send each finished one to the engine, append the text.
-fn run(
+/// The loop: pick the engine and run its pass until [`Pass::finish`].
+fn run(layout: &MeetingLayout, meeting_id: &str, spec: LiveSpec, live: Arc<Live>) {
+    match spec {
+        LiveSpec::Whisper { model, language } => {
+            run_whisper(layout, meeting_id, &model, &language, live);
+        }
+        LiveSpec::TinyAsr { store, spec, plan } => {
+            run_tinyasr(layout, meeting_id, &store, spec, plan, live);
+        }
+    }
+}
+
+/// The Whisper loop: read what the recorder has written, let the VAD close
+/// sentences, send each finished one to the engine, append the text.
+fn run_whisper(
     layout: &MeetingLayout,
     meeting_id: &str,
     model: &Path,
@@ -325,6 +410,197 @@ fn run(
     if let Some(decoder) = decoder {
         let _ = decoder.join();
     }
+}
+
+/// The TinyASR loop: read the growing `audio.wav.partial` in chunks and push
+/// them straight into one streaming `Session`.
+///
+/// Unlike Whisper, TinyASR keeps its own VAD and context across pushes, so no
+/// Segmenter or decoder queue sits in between: one loop, one thread, one
+/// session. The models and the session live in this same stack frame because
+/// `Session` borrows `Models` — storing them in a struct would need a
+/// self-reference to keep both alive.
+fn run_tinyasr(
+    layout: &MeetingLayout,
+    meeting_id: &str,
+    store: &TinyAsrStore,
+    spec: &'static TinyAsrPackSpec,
+    plan: TinyAsrPlan,
+    live: Arc<Live>,
+) {
+    let Ok(partial) = layout.partial_audio(meeting_id) else {
+        return;
+    };
+    // A previous process died inside native inference: recording without a
+    // preview is bad, crash-looping the app over it is worse.
+    let mark = layout.live_mark();
+    if mark.exists() {
+        crate::log::error(
+            "meetings: the previous run died inside a live decode; the live transcript is disabled for this recording (the final transcript is unaffected)",
+        );
+        let _ = std::fs::remove_file(&mark);
+        return;
+    }
+    let mut models = match tinyasr::Models::load_file(store.pack_tzf(), store.shared_vad()) {
+        Ok(models) => models,
+        Err(error) => {
+            crate::log::error(format!(
+                "meetings: the live transcript cannot load the TinyASR model ({error})"
+            ));
+            live.fail(codes::MODEL_INVALID);
+            return;
+        }
+    };
+    // The paragraph model is optional for streaming; when it is installed,
+    // `finish` emits `Replace` with paragraph-formatted lines.
+    let para = store.shared_tinypar();
+    if para.is_file()
+        && let Err(error) = models.set_para_file(Some(para.as_path()))
+    {
+        crate::log::warn(format!(
+            "meetings: the live transcript cannot use the TinyASR paragraph model ({error}); continuing without it"
+        ));
+    }
+    models.set_threads(super::transcription::inference_threads().max(1) as usize);
+    // Live never waits for language identification: `auto` starts in the
+    // plan's default language so text arrives as the speaker talks; the final
+    // pass is the one that runs tinylid (the plan's `detect` is ignored here).
+    let mut session = match tinyasr::Session::new(&models, plan.language, tinyasr::Options::default())
+    {
+        Ok(session) => session,
+        Err(error) => {
+            crate::log::error(format!(
+                "meetings: the live transcript cannot recognise {:?} with {} ({error})",
+                plan.language, spec.file
+            ));
+            live.fail(codes::MODEL_INVALID);
+            return;
+        }
+    };
+
+    let mut fed_ms: u64 = 0;
+    loop {
+        if live.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(TICK);
+        if live.stop.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let Ok(probe) = probe_wav(&partial) else {
+            continue;
+        };
+        if probe.duration_ms <= 0 {
+            continue;
+        }
+        let available = probe.duration_ms as u64;
+        if available <= fed_ms + TAIL_MS {
+            continue;
+        }
+
+        let want = (available - fed_ms).min(MAX_READ_MS);
+        let samples = match slice(partial.as_path(), fed_ms, want) {
+            Ok(samples) => samples,
+            Err(error) => {
+                live.fail(error);
+                continue;
+            }
+        };
+        if samples.is_empty() {
+            continue;
+        }
+        fed_ms += (samples.len() as u64 * 1000) / u64::from(RECORD_RATE);
+
+        // The mark goes down before the push and comes up after it: a process
+        // that dies inside native inference leaves it behind for the next run.
+        let _ = std::fs::write(&mark, b"1");
+        let events = session.push(&samples);
+        let _ = std::fs::remove_file(&mark);
+        apply_events(&live, events);
+        live.set_covered(fed_ms as i64);
+    }
+
+    // Freeze what was heard. The last `Partial` becomes a `Commit` here, and
+    // with the paragraph model bound a `Replace` may reformat the preview.
+    let _ = std::fs::write(&mark, b"1");
+    let events = session.finish();
+    let _ = std::fs::remove_file(&mark);
+    apply_events(&live, events);
+    live.clear_partial();
+}
+
+/// Feed TinyASR's streaming events into the view the floating window reads.
+///
+/// `Commit` words are final and appended as lines; `Partial` is replacement
+/// text for the open tail and never enters the line ring; `Eou` is a diagnostic
+/// with no text of its own; `Replace` (only at `finish` with `tinypar`) swaps
+/// the preview lines. None of this reaches the final transcript.
+fn apply_events(live: &Live, events: Vec<tinyasr::Event>) {
+    for event in events {
+        match event {
+            tinyasr::Event::Commit(words) => {
+                let lines = lines_from_words(&words);
+                live.commit(&lines);
+            }
+            tinyasr::Event::Partial { open, tail } => {
+                let text = tinyasr_engine::join_words(open.iter().chain(tail.iter()));
+                live.set_partial(text.trim().to_string());
+            }
+            tinyasr::Event::Eou { .. } => {}
+            tinyasr::Event::Replace(words) => {
+                live.replace(&lines_from_words(&words));
+            }
+        }
+    }
+}
+
+/// One piece of words as preview lines: one line per `tinypar` break, with
+/// times converted from the engine's seconds to the meeting's milliseconds.
+fn lines_from_words(words: &[tinyasr::Word]) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    let mut current = String::new();
+    let mut start_ms: Option<i64> = None;
+    let flush = |lines: &mut Vec<Line>, current: &mut String, start_ms: &mut Option<i64>| {
+        let text = current.trim();
+        if !text.is_empty() {
+            lines.push(Line {
+                at_ms: start_ms.unwrap_or(0).max(0),
+                text: text.to_string(),
+            });
+        }
+        current.clear();
+        *start_ms = None;
+    };
+    for word in words {
+        if word.text.chars().all(|ch| ch == '\n') {
+            flush(&mut lines, &mut current, &mut start_ms);
+            continue;
+        }
+        for (index, piece) in word.text.split('\n').enumerate() {
+            if index > 0 {
+                flush(&mut lines, &mut current, &mut start_ms);
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            if start_ms.is_none() {
+                start_ms = Some((word.start * 1000.0).round() as i64);
+            }
+            if !current.is_empty() && !word.join {
+                let last = current.chars().last();
+                let first = piece.chars().next();
+                let adjacent = last.is_some_and(char::is_whitespace)
+                    || first.is_some_and(char::is_whitespace);
+                if !adjacent {
+                    current.push(' ');
+                }
+            }
+            current.push_str(piece);
+        }
+    }
+    flush(&mut lines, &mut current, &mut start_ms);
+    lines
 }
 
 /// The decoder: one engine, one sentence at a time, in the order they were said.
@@ -608,5 +884,166 @@ mod tests {
         let view = live.snapshot();
         assert_eq!(view.error.as_deref(), Some("invalid_audio"));
         assert_eq!(view.lines.len(), 1, "the lines stay readable");
+    }
+
+    fn word(text: &str, start: f32, end: f32, join: bool) -> tinyasr::Word {
+        tinyasr::Word {
+            text: text.to_string(),
+            start,
+            end,
+            join,
+        }
+    }
+
+    /// `Partial` is replacement text: it never enters the line ring, a new
+    /// partial overwrites the old one, and a commit clears it so committed
+    /// words are not shown twice.
+    #[test]
+    fn a_partial_replaces_itself_and_clears_on_commit() {
+        let live = Live::default();
+        apply_events(
+            &live,
+            vec![tinyasr::Event::Partial {
+                open: vec![word("hello", 0.0, 0.4, false)],
+                tail: vec![word("wor", 0.4, 0.6, false)],
+            }],
+        );
+        let view = live.snapshot();
+        assert_eq!(view.partial, "hello wor");
+        assert!(view.lines.is_empty(), "partial is not a committed line");
+
+        apply_events(
+            &live,
+            vec![tinyasr::Event::Partial {
+                open: vec![word("hello", 0.0, 0.4, false)],
+                tail: vec![word("world", 0.4, 0.8, false)],
+            }],
+        );
+        assert_eq!(live.snapshot().partial, "hello world", "replaced, not appended");
+
+        apply_events(
+            &live,
+            vec![tinyasr::Event::Commit(vec![
+                word("hello", 0.0, 0.4, false),
+                word("world", 0.4, 0.8, false),
+            ])],
+        );
+        let view = live.snapshot();
+        assert_eq!(view.lines.len(), 1);
+        assert_eq!(view.lines[0].text, "hello world");
+        assert_eq!(view.lines[0].at_ms, 0);
+        assert!(view.partial.is_empty(), "the commit takes over the preview");
+    }
+
+    /// An end-of-turn diagnostic carries a probability, not text: it must not
+    /// duplicate or clear what is on screen.
+    #[test]
+    fn an_eou_event_adds_no_text_and_leaves_the_preview_alone() {
+        let live = Live::default();
+        apply_events(
+            &live,
+            vec![tinyasr::Event::Partial {
+                open: vec![word("one", 0.0, 0.3, false)],
+                tail: Vec::new(),
+            }],
+        );
+        let before = live.snapshot();
+        apply_events(
+            &live,
+            vec![tinyasr::Event::Eou { at: 0.48, p: 0.9 }],
+        );
+        let after = live.snapshot();
+        assert_eq!(after.partial, before.partial);
+        assert_eq!(after.lines, before.lines);
+    }
+
+    /// `Replace` is the paragraph model's formatting at `finish`: it replaces
+    /// the visible lines rather than appending a second copy of the text.
+    #[test]
+    fn a_replace_swaps_the_preview_lines() {
+        let live = Live::default();
+        apply_events(
+            &live,
+            vec![
+                tinyasr::Event::Commit(vec![word("first", 0.0, 0.2, false)]),
+                tinyasr::Event::Commit(vec![word("second", 0.3, 0.5, false)]),
+            ],
+        );
+        assert_eq!(live.snapshot().lines.len(), 2);
+
+        apply_events(
+            &live,
+            vec![tinyasr::Event::Replace(vec![
+                word("first", 0.0, 0.2, false),
+                word("\n", 0.2, 0.2, false),
+                word("second", 0.3, 0.5, false),
+            ])],
+        );
+        let view = live.snapshot();
+        assert_eq!(view.lines.len(), 2);
+        assert_eq!(view.lines[0].text, "first");
+        assert_eq!(view.lines[1].text, "second");
+        assert_eq!(view.lines[1].at_ms, 300);
+        assert!(view.partial.is_empty());
+    }
+
+    #[test]
+    fn commit_words_keep_their_millisecond_times_and_the_ring_bound() {
+        let live = Live::default();
+        for batch in 0..4 {
+            let lines: Vec<Line> = (0..3)
+                .map(|index| Line {
+                    at_ms: (batch * 3 + index) * 1_000,
+                    text: format!("line {batch}-{index}"),
+                })
+                .collect();
+            live.commit(&lines);
+        }
+        let view = live.snapshot();
+        assert_eq!(view.lines.len(), RING, "the ring is bounded");
+        assert_eq!(view.lines.last().expect("last").text, "line 3-2");
+        assert_eq!(view.lines.last().expect("last").at_ms, 11_000);
+
+        live.set_partial("open".into());
+        live.set_covered(12_000);
+        let view = live.snapshot();
+        assert_eq!(view.partial, "open");
+        assert_eq!(view.covered_ms, 12_000);
+        live.clear_partial();
+        assert!(live.snapshot().partial.is_empty());
+    }
+
+    #[test]
+    fn joined_words_become_one_line_without_spaces() {
+        let lines = lines_from_words(&[
+            word("你", 0.0, 0.1, true),
+            word("好", 0.1, 0.2, true),
+            word("world", 0.2, 0.3, false),
+        ]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "你好 world");
+        assert_eq!(lines[0].at_ms, 0);
+    }
+
+    /// The TinyASR pass loads its model on its own thread and reports a
+    /// missing one as a stable code: it must never take the recording down or
+    /// leave the view without saying why the preview is quiet.
+    #[test]
+    fn a_tinyasr_live_pass_without_a_model_reports_a_code() {
+        let root = temp_root("tinyasr-nomodel");
+        let layout = MeetingLayout::new(&root);
+        layout.ensure().expect("layout");
+        let id = model::new_id();
+        let spec = crate::meetings::tinyasr_model::pack_spec("tinyasr-zh").expect("zh");
+        let store = TinyAsrStore::new(&root, spec);
+        let plan = crate::meetings::tinyasr_model::plan_for_setting("zh", "zh-CN");
+        let pass = Pass::start(layout, &id, LiveSpec::TinyAsr { store, spec, plan });
+        let live = pass.live();
+        pass.finish();
+        let view = live.snapshot();
+        assert_eq!(view.error.as_deref(), Some(codes::MODEL_INVALID));
+        assert!(view.lines.is_empty());
+        assert!(view.partial.is_empty());
+        std::fs::remove_dir_all(&root).ok();
     }
 }

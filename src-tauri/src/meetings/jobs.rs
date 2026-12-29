@@ -16,8 +16,10 @@ use super::model::{
     self, codes, JOB_CANCELED, JOB_FAILED, JOB_INTERRUPTED, JOB_RUNNING, JOB_SUCCEEDED,
 };
 use super::store::Store;
-use super::transcription::{self, ModelStore};
-use super::Result;
+use super::tinyasr_engine;
+use super::tinyasr_model::{TinyAsrPackSpec, TinyAsrPlan, TinyAsrStore};
+use super::transcription::{self, EngineStore};
+use super::{Error, Result};
 
 /// Event name the page listens to. One event per meaningful change, not per
 /// token: the plan caps surface updates and asks the page to draw its own clock.
@@ -35,17 +37,29 @@ pub struct JobEvent {
     pub version: i64,
 }
 
+/// The frozen TinyASR selection for a job whose model is a language pack.
+///
+/// Frozen at queue time like the language column: changing the model or the
+/// language setting later cannot change what this job runs.
+pub struct TinyAsrJob {
+    pub store: TinyAsrStore,
+    pub spec: &'static TinyAsrPackSpec,
+    pub plan: TinyAsrPlan,
+}
+
 /// Everything a job needs. Owned values only, so the thread takes no borrow of
 /// the service.
 pub struct JobContext {
     pub db: PathBuf,
     pub audio: PathBuf,
-    pub models: ModelStore,
+    pub models: EngineStore,
     pub job_id: String,
     pub meeting_id: String,
     pub language: String,
     pub cancel: Arc<AtomicBool>,
     pub app: Option<AppHandle>,
+    /// Present when `models` is TinyASR; absent for Whisper jobs.
+    pub tinyasr: Option<TinyAsrJob>,
 }
 
 fn emit(app: &Option<AppHandle>, job_id: &str, meeting_id: &str, status: &str, progress: i64, error_code: &str, version: i64) {
@@ -189,30 +203,49 @@ fn execute(store: &mut Store, ctx: &JobContext) {
     let job_id = ctx.job_id.clone();
     let meeting_id = ctx.meeting_id.clone();
     let mut last_progress = i32::MIN;
-    let outcome = transcription::transcribe_with_model(
-        &ctx.models.resolved().unwrap_or_else(|| ctx.models.path()),
-        &ctx.audio,
-        &ctx.language,
-        Arc::clone(&ctx.cancel),
-        move |progress| {
-            // Two percent steps keep the event stream quiet enough for the UI
-            // thread while still looking alive on a long meeting.
-            if progress - last_progress >= 2 || progress == 100 {
-                last_progress = progress;
-                emit(
-                    &app,
-                    &job_id,
-                    &meeting_id,
-                    JOB_RUNNING,
-                    i64::from(progress),
-                    "",
-                    0,
-                );
-            }
+    let report = move |progress: i32| {
+        // Two percent steps keep the event stream quiet enough for the UI
+        // thread while still looking alive on a long meeting. The first
+        // report must not subtract from `i32::MIN`, which overflows in debug
+        // builds and would turn a real job into an `INTERNAL` failure.
+        if last_progress == i32::MIN || progress - last_progress >= 2 || progress == 100 {
+            last_progress = progress;
+            emit(
+                &app,
+                &job_id,
+                &meeting_id,
+                JOB_RUNNING,
+                i64::from(progress),
+                "",
+                0,
+            );
+        }
+    };
+    let outcome = match &ctx.models {
+        EngineStore::Whisper(_) => transcription::transcribe_with_model(
+            &ctx.models.resolved().unwrap_or_else(|| ctx.models.path()),
+            &ctx.audio,
+            &ctx.language,
+            Arc::clone(&ctx.cancel),
+            report,
+            // The final pass may use every core; see `inference_threads`.
+            0,
+        ),
+        EngineStore::TinyAsr(_) => match &ctx.tinyasr {
+            Some(job) => tinyasr_engine::transcribe_tinyasr(
+                &job.store,
+                job.spec,
+                &job.plan,
+                &ctx.audio,
+                Arc::clone(&ctx.cancel),
+                report,
+            ),
+            None => Err(Error::conflict(
+                codes::MODEL_MISSING,
+                "the TinyASR language plan was not frozen for this job",
+            )),
         },
-        // The final pass may use every core; see `inference_threads`.
-        0,
-    );
+    };
 
     let (segments, audio_ms) = match outcome {
         Ok(result) => result,
@@ -272,12 +305,15 @@ mod tests {
         let ctx = JobContext {
             db: PathBuf::new(),
             audio: PathBuf::new(),
-            models: ModelStore::new(&std::env::temp_dir()),
+            models: EngineStore::Whisper(super::super::transcription::ModelStore::new(
+                &std::env::temp_dir(),
+            )),
             job_id: "job-does-not-exist".to_string(),
             meeting_id: "meeting-does-not-exist".to_string(),
             language: "zh".to_string(),
             cancel: Arc::new(AtomicBool::new(false)),
             app: None,
+            tinyasr: None,
         };
         // Every attempt — the status twice, then `interrupted` — hits no row.
         assert!(!finish(&mut store, &ctx, JOB_SUCCEEDED, 100, "", 7));

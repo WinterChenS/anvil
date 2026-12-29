@@ -1367,3 +1367,9 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `settings.superbot.title` | 超级 Bot | Super Bot |
 | `settings.superbot.sub` | 常驻协调的运行开关。默认关闭，修改通过本机宿主生效。 | Run switches for the persistent coordinator. Off by default; changes apply through the local host. |
 | `settings.superbot.unavailable` | 当前页面无法读取本机超级 Bot 状态（样例或浏览器模式）。请在桌面应用的本机设置中调整。 | This page cannot read local Super Bot state (sample or browser mode). Adjust it in the desktop app's local settings. |
+| `meetings.livePartial` | 正在识别 | Recognizing |
+| `overlay.recognizing` | 正在识别 | Recognizing |
+| `settings.meeting.model.recommended` | 推荐 | Recommended |
+| `settings.meeting.model.recommendedHint` | 按当前系统语言推荐；安装后可作为正式和实时转写模型。 | Recommended for your current system language; after installing it can serve as the final and live model. |
+| `settings.meeting.model.otherPacks` | 其他语言包（{count}） | Other language packs ({count}) |
+| `settings.meeting.model.hideOtherPacks` | 收起其他语言包（{count}） | Hide other language packs ({count}) |

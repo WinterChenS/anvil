@@ -1255,6 +1255,35 @@
   line-height: 1.6;
 }
 
+/* The live pass's unconfirmed tail is a preview, not a history line: muted and
+   italic, with a small tag, so it cannot be mistaken for a committed sentence. */
+.mtg-segment-partial {
+  cursor: default;
+}
+
+.mtg-segment-partial:hover {
+  background: transparent;
+}
+
+.mtg-segment-partial .mtg-segment-text {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.mtg-partial-tag {
+  display: inline-block;
+  margin-right: var(--space-2);
+  padding: 0 var(--space-2);
+  border-radius: var(--r-full);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-body);
+  font-size: var(--text-2xs);
+  font-style: normal;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
 /* ------------------------------------------------------------- the console */
 
 .mtg-stage {

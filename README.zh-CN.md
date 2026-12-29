@@ -181,6 +181,10 @@ Rust 侧覆盖的是让界面不敢撒谎的那些契约：发现、模型状态
 
 Apache License 2.0 —— 见 [LICENSE](LICENSE)。
 
+会议功能集成了 TinyASR（源码位于 `third_party/tinyasr/`）及其语言模型，均采用
+GPL-3.0-or-later（含应用商店例外）。分发包含 TinyASR 或其模型的构建版本需遵守
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中的义务。
+
 ## 致谢
 
 - [`@earendil-works/pi-coding-agent`](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) —— 内置运行时，以及登录 helper 所驱动的供应商/鉴权模块。

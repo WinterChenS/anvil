@@ -59,6 +59,12 @@ hound = "3.5"
 # Meetings: CPU Whisper inference. No GPU features on purpose — the first
 # release promises a CPU baseline that starts on any Win10 22H2 machine.
 whisper-rs = "0.13.2"
+# Meetings: TinyASR local inference. Vendored source snapshot (no models); the
+# upstream crate is GPL-3.0-or-later, see THIRD_PARTY_NOTICES.md.
+tinyasr = { path = "../third_party/tinyasr" }
+# Meetings: TinyASR language packs download gzip archives and decompress them
+# locally; the pinned SHA-256 is checked before and after extraction.
+flate2 = "1"
 # Controlled model download (fixed URL, SHA-256, resumable). Blocking ureq keeps
 # the download off the async runtime's shoulders; it runs on its own thread.
 ureq = "2.12"
