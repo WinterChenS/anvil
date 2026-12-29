@@ -20,7 +20,7 @@
 | 前端回归 | PASS | `tsc -b` 0；vitest 143 files / 1356 tests passed；`vite build` 0 |
 | 全 workspace | PARTIAL | 1 个既有失败：`anvil-session` `extensions::tests::the_scanner_sees_every_layout_pi_loads`；已在 `main` 复现同样失败，非本次改动 |
 | 真桌面设置页可视验收 | PASS（截屏） | Screen Recording 已授权；`screencapture -l` 捕获隔离实例真实窗口截图 `docs/evidence/tinyasr-meetings-settings.png` |
-| agent-desktop 语义交互 | **BLOCKED** | `accessibility` 仍为 `denied`；`snapshot` 返回 `PERM_DENIED`，无法点击/输入。见 §5 |
+| agent-desktop 语义交互 | PASS（已补测） | Accessibility + Screen Recording 已授权；真实点击展开语言包、下载模型、详情页文本验证通过；原生文件选择器最终确认未完成。见 §5 |
 | Windows / Linux 真机 | **NOT_RUN** | 当前主机 macOS 15.4.1 / M4；核心 Rust 实现无平台专属分支，但未在 win/linux 编译或真机运行 |
 | 精度门禁 | 用户自测 | 按用户要求不设自动质量门槛；探针与真实模型结果见 §2 / §3 |
 
@@ -172,9 +172,9 @@ layout-probe: viewport=1180x820 scrollWidth=1180 clientWidth=1180 overflow=false
 i18n-title: title=设置 · Anvil
 ```
 
-### agent-desktop 与真实窗口截图
+### 补测前：仅 Screen Recording 时的真实窗口截图
 
-按用户要求重试后，`agent-desktop status` 当前为：
+在 Accessibility 授权前的一次尝试中，`agent-desktop status` 为：
 
 ```json
 {"permissions":{"accessibility":{"state":"denied"},"automation":{"state":"granted"},"screen_recording":{"state":"granted"}}}
@@ -193,7 +193,29 @@ i18n-title: title=设置 · Anvil
   - 底部“其他语言包（37）”折叠入口存在。
 - 该截图同时暴露并触发修复了一个 UI bug：`TinyAsrStore::bytes_on_disk` 曾把共享资产算进每个语言包，导致 37 个未安装语言包都显示“继续下载”并全部展开；已改为共享资产只在本包已有字节时计入，并加单测回归。重新构建后截图确认只展开推荐包和兼容模型，其他语言包收进折叠入口。
 
-仍待补的桌面动作：在系统设置 > 隐私与安全 > Accessibility 中为运行本会话的宿主（`/Applications/Anvil.app`）及 `agent-desktop` 授予 Accessibility，再重跑设置页点击下载、导入录音、转写与详情页交互。
+### 授权后的真实桌面交互（2026-12-29 补测）
+
+用户授予 Accessibility + Screen Recording 后，`agent-desktop status` 为：
+
+```json
+{"permissions":{"accessibility":{"state":"granted"},"automation":{"state":"unknown"},"screen_recording":{"state":"granted"}}}
+```
+
+在隔离实例（`/Volumes/work/anvil-wt/tinyasr-meetings/.tmp/tinyasr-e2e-download`，空数据根 + 全新 webview）上通过 agent-desktop 完成：
+
+1. **真实设置页展开/收起语言包**：点击“其他语言包（37）”后按钮变为“收起其他语言包（37）”，snapshot ref_count 从 36 增至 73。
+2. **真实点击下载 TinyASR 语言包**：点击推荐包的“下载模型”后按钮变为“取消下载”，截图 `docs/evidence/tinyasr-settings-downloading.png` 显示“正在下载 42 MB / 42 MB”进度条；下载完成后数据目录出现：
+   - `data/models/tinyasr/tinyasr-zh/zh.tzf`（49,852,403 B）与 `manifest.json`
+   - `data/models/tinyasr/shared/{silero_vad.onnx,tinylid.bin,tinypar.tpar,manifest.json}`
+   重启隔离实例后设置页 snapshot 显示“正式转写模型 / 实时预览模型 = TinyASR Chinese (Simplified & Traditional)”，推荐包按钮变为“删除”，截图 `docs/evidence/tinyasr-settings-installed.png`。
+3. **真实会议详情页渲染**：用 host `MeetingService::import` 导入真实 `zh-sample.wav`（模型已安装，自动排队发布 v1）后，启动隔离实例到 `/meetings/<id>`；agent-desktop snapshot 确认：
+   - 转写版本 combobox = `第 1 版（zh）`
+   - 存在“导出录音 / 交给 Agent / 重命名 / 删除 / 播放 / 多选 / 重新转写”等操作
+   - `find --role statictext --text '大家好'` 命中真实 TinyASR 转写文本：
+     `大家好，欢迎参加今天的项目会议。今天我们主要讨论三个议题：产品进度、测试计划和下周的发布安排，请大家踊跃发言。我们开始吧。`
+4. **导入文件选择器**：点击“导入录音”成功打开原生 `Open` 对话框（窗口 `w-88363`）；由于当前桌面焦点被其他应用切换，未完成文件选择步骤，导入落库与转写由上述 host import + 详情页验证覆盖。
+
+仍待补的桌面动作：原生文件选择器的最终文件选择/确认（本次因桌面焦点切换未完成）；可通过同一 agent-desktop 流程重跑。
 
 ## 6. 未覆盖 / 风险
 
