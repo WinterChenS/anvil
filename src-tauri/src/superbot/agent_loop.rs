@@ -58,6 +58,19 @@ pub(crate) const TOOL_CALL_TIMEOUT_MS: u64 = 65_000;
 const MAX_AUDIT_ARGS_CHARS: usize = 1_024;
 /// Hard bound on session-approved external read roots (runtime only).
 const MAX_EXTERNAL_READ_ROOTS: usize = 64;
+/// Bounded ack-only model calls when a turn would end silently after a
+/// successful async `agent.spawn`.
+const AGENT_SPAWN_ACK_ATTEMPTS: usize = 2;
+/// Bounded host directive carried with a successful async `agent.spawn` tool
+/// result so the next model call knows it must acknowledge the user.
+pub(crate) const AGENT_SPAWN_ACK_DIRECTIVE: &str = "已成功异步启动子代理。现在必须先用自然语言回复用户：已安排什么、接下来会怎样，不要等待子代理同步完成；不要只返回空 reply。";
+/// Explicit instruction appended to the bounded ack-only model call when a
+/// turn would otherwise end silently after a successful async spawn.
+pub(crate) const AGENT_SPAWN_ACK_PROMPT: &str = "\n\n【必须回复用户】\n刚才已成功异步安排子代理。请只输出给用户的一句自然语言回复（例如已安排处理与后续说明），必须填写 reply，不要调用工具，不要等子代理完成。\n";
+/// System error surfaced when both bounded ack-only model calls fail to
+/// produce a non-empty model-generated reply (never fabricate assistant text).
+pub(crate) const AGENT_SPAWN_ACK_MISSING_MESSAGE: &str =
+    "superbot: 子代理已安排，但模型没有生成回复";
 
 /// Concise `【应用操作】` prompt section appended after the tool catalog.
 pub(crate) const APP_ACTION_PROMPT_GUIDE: &str = "应用级功能用 app.read / app.write（arguments: {action, params}）；app.read 只读，app.write 写/敏感并需宿主一次性审批卡、不能自批；动作名、风险与参数以 app.capabilities 返回为准。\n只读：app.capabilities、mcp.list、connector.types/list/presets、connector.call 的只读工具、bot.list/get、skill.list/detail、schedule.overview/list/calendar、channel.overview/list/peers、meeting.list/detail、memory.overview/search、library.overview、session.list/search/detail。\n写/敏感：mcp.add / mcp.test / mcp.probe / mcp.remove、connector.save / connector.import_openapi（OpenAPI 导入）/ connector.toggle / connector.probe / connector.delete、connector.call 写/发工具、bot.save/delete、skill.create/save_file/import/remove、schedule.save/toggle/run_now/delete、channel.save/toggle/restart/delete/send、meeting.start/stop/pause/resume/rename/delete、memory.save/update/delete/switches、library.import/export、session.rename/archive/pin/delete/fork/compact/set_model。\n用户要创建/连接/测试/删除 MCP 或连接器时直接用 mcp.* / connector.* 动作完成，不要让用户自己去设置页点击；缺少必填信息先自然询问，不编造；不要在聊天里索要或复述密钥、token、cookie、MCP env/header 值、连接器 secret；结果已脱敏，只汇报真实状态与下一步；失败如实读取错误，不假装成功。provider 密钥管理、运行时安装/更新与应用更新不在范围内，引导用户到设置页。";
@@ -424,6 +437,9 @@ pub(crate) fn run_turn(
     let mut iteration = 0usize;
     let mut total_calls = 0usize;
     let mut retried_invalid = false;
+    let mut async_spawn_started = false;
+    let mut assistant_reply_committed = false;
+    let mut committed_replies: Vec<String> = Vec::new();
     let turn_key = next_id("turn");
     let mut current_message_id = message_id.unwrap_or_else(|| format!("turn-{at}"));
     let mut turn_policy: Option<TurnPolicy> = None;
@@ -596,43 +612,149 @@ pub(crate) fn run_turn(
             }
         };
         if tool_calls.is_empty() {
-            let applied = superbot.apply_plan_text(&text, at);
-            clear_active_stream(&mut active_stream);
-            if applied {
-                return;
+            let final_reply = pi::parse_reply_text(&text);
+            let final_reply_trimmed = final_reply.trim();
+            let duplicate_reply = !final_reply_trimmed.is_empty()
+                && committed_replies
+                    .iter()
+                    .any(|reply| reply == final_reply_trimmed);
+            let needs_forced_ack = final_reply_trimmed.is_empty()
+                && async_spawn_started
+                && !assistant_reply_committed;
+            let mut steer_reprompt = false;
+            if needs_forced_ack {
+                // Apply any legacy operations in this empty-reply plan first;
+                // a steering race discards it like any stale final plan.
+                let applied = superbot.apply_plan_text(&text, at);
+                clear_active_stream(&mut active_stream);
+                if !applied {
+                    steer_reprompt = true;
+                } else {
+                    for _attempt in 0..AGENT_SPAWN_ACK_ATTEMPTS {
+                        if superbot.has_pending_steer() {
+                            steer_reprompt = true;
+                            break;
+                        }
+                        if shutdown_or_disabled(superbot) {
+                            stop_background_operators(superbot);
+                            return;
+                        }
+                        if superbot.agent_cancel.load(Ordering::SeqCst) {
+                            superbot.append_message(
+                                "system",
+                                "superbot: 用户已停止本轮工具循环".to_string(),
+                                at,
+                            );
+                            stop_background_operators(superbot);
+                            return;
+                        }
+                        let ack_prompt = compose_ack_prompt(&base_prompt, &entries, &steering);
+                        let (ack_text, ack_stream) = reason_call(
+                            superbot,
+                            &system,
+                            ack_prompt,
+                            &images,
+                            at,
+                            &turn_key,
+                            &current_message_id,
+                        );
+                        active_stream = ack_stream;
+                        let Some(ack_text) = ack_text else {
+                            return;
+                        };
+                        if superbot.has_pending_steer() {
+                            clear_active_stream(&mut active_stream);
+                            steer_reprompt = true;
+                            break;
+                        }
+                        if shutdown_or_disabled(superbot) {
+                            clear_active_stream(&mut active_stream);
+                            stop_background_operators(superbot);
+                            return;
+                        }
+                        if superbot.agent_cancel.load(Ordering::SeqCst) {
+                            clear_active_stream(&mut active_stream);
+                            superbot.append_message(
+                                "system",
+                                "superbot: 用户已停止本轮工具循环".to_string(),
+                                at,
+                            );
+                            stop_background_operators(superbot);
+                            return;
+                        }
+                        let ack_reply = pi::parse_reply_text(&ack_text);
+                        if ack_reply.trim().is_empty() {
+                            clear_active_stream(&mut active_stream);
+                            continue;
+                        }
+                        let committed = superbot
+                            .commit_assistant_reply(&ack_reply, at)
+                            .is_some();
+                        clear_active_stream(&mut active_stream);
+                        if committed {
+                            assistant_reply_committed = true;
+                            return;
+                        }
+                        // Steering raced in before the commit: discard the
+                        // stale ack and re-prompt with the newest input.
+                        steer_reprompt = true;
+                        break;
+                    }
+                    if !steer_reprompt {
+                        superbot.append_message(
+                            "system",
+                            AGENT_SPAWN_ACK_MISSING_MESSAGE.to_string(),
+                            at,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                let applied = if duplicate_reply {
+                    superbot.apply_plan_text_without_reply(&text, at)
+                } else {
+                    superbot.apply_plan_text(&text, at)
+                };
+                clear_active_stream(&mut active_stream);
+                if applied {
+                    return;
+                }
+                steer_reprompt = true;
             }
-            // Steering arrived between the top check and the reply commit;
-            // apply_plan_text discarded the stale reply without side effects.
-            if iteration >= MAX_AGENT_ITERATIONS {
-                superbot.append_message(
-                    "system",
-                    format!("superbot: 工具循环达到上限 {MAX_AGENT_ITERATIONS} 次模型调用，已停止本轮"),
+            if steer_reprompt {
+                // Steering arrived between the top check and the reply commit;
+                // apply_plan_text discarded the stale reply without side effects.
+                if iteration >= MAX_AGENT_ITERATIONS {
+                    superbot.append_message(
+                        "system",
+                        format!("superbot: 工具循环达到上限 {MAX_AGENT_ITERATIONS} 次模型调用，已停止本轮"),
+                        at,
+                    );
+                    stop_background_operators(superbot);
+                    return;
+                }
+                let arrived = superbot.take_pending_steer();
+                if let Some(latest) = latest_steering_message_id(&arrived) {
+                    current_message_id = latest;
+                }
+                merge_steering(&mut steering, arrived);
+                let steer_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
+                let (next_text, next_stream) = reason_call(
+                    superbot,
+                    &system,
+                    steer_prompt,
+                    &images,
                     at,
+                    &turn_key,
+                    &current_message_id,
                 );
-                stop_background_operators(superbot);
-                return;
+                active_stream = next_stream;
+                text = match next_text {
+                    Some(text) => text,
+                    None => return,
+                };
+                continue;
             }
-            let arrived = superbot.take_pending_steer();
-            if let Some(latest) = latest_steering_message_id(&arrived) {
-                current_message_id = latest;
-            }
-            merge_steering(&mut steering, arrived);
-            let steer_prompt = compose_turn_prompt(&base_prompt, &entries, &steering);
-            let (next_text, next_stream) = reason_call(
-                superbot,
-                &system,
-                steer_prompt,
-                &images,
-                at,
-                &turn_key,
-                &current_message_id,
-            );
-            active_stream = next_stream;
-            text = match next_text {
-                Some(text) => text,
-                None => return,
-            };
-            continue;
         }
         // A tool-call turn shows real tool activity rather than a streamed
         // reply draft: clear the draft before any tool runs.
@@ -667,6 +789,20 @@ pub(crate) fn run_turn(
             );
             stop_background_operators(superbot);
             return;
+        }
+        // ANVI-SPAWN-ACK-01: when a tool-call response also carries the
+        // model's own natural-language reply and includes `agent.spawn`,
+        // commit that model-generated acknowledgement before the tools run so
+        // the user sees it next to the spawned subagent instead of waiting
+        // for a possibly empty final reply.
+        if tool_calls.iter().any(|call| call.name == "agent.spawn") {
+            let reply = pi::parse_reply_text(&text);
+            if !reply.trim().is_empty()
+                && superbot.commit_assistant_reply(&reply, at).is_some()
+            {
+                assistant_reply_committed = true;
+                committed_replies.push(reply.trim().to_string());
+            }
         }
         for requested in &tool_calls {
             // Steering arrived since the last boundary: keep the completed
@@ -718,6 +854,9 @@ pub(crate) fn run_turn(
             superbot.set_busy_operation(Some(BusyOperation::Thinking));
             if outcome.untrusted {
                 untrusted_seen = true;
+            }
+            if agent_spawn_started_async(&call.name, &outcome) {
+                async_spawn_started = true;
             }
             entries.push(format_tool_entry(&call, &outcome));
         }
@@ -932,6 +1071,45 @@ fn compose_turn_prompt(
     format!("{bounded_base}{tool_section}{steering_section}")
 }
 
+/// True only for a successful structured `agent.spawn` result whose state is
+/// `running`/`started` (an async subagent actually started); failed, rejected,
+/// approval-pending or terminal spawn results never trigger the ack path.
+fn agent_spawn_started_async(name: &str, outcome: &ToolOutcome) -> bool {
+    if name != "agent.spawn" || !outcome.result.ok || outcome.result.approval_required {
+        return false;
+    }
+    let Some(output) = outcome.result.output.as_deref() else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(output) else {
+        return false;
+    };
+    matches!(
+        value.get("state").and_then(Value::as_str),
+        Some("running" | "started")
+    )
+}
+
+/// Bounded ack-only prompt: original task, real tool results and steering plus
+/// the explicit instruction to produce one natural-language reply.
+fn compose_ack_prompt(
+    base: &str,
+    entries: &[String],
+    steering: &VecDeque<super::SteeringInput>,
+) -> String {
+    let instruction_chars = AGENT_SPAWN_ACK_PROMPT.chars().count();
+    let limit = MAX_TOOL_PROMPT_CHARS
+        .saturating_sub(instruction_chars)
+        .max(1);
+    let bounded_base = super::store::truncate_chars(base, limit);
+    let mut prompt = compose_turn_prompt(&bounded_base, entries, steering);
+    if prompt.chars().count() > limit {
+        prompt = super::store::truncate_chars(&prompt, limit);
+    }
+    prompt.push_str(AGENT_SPAWN_ACK_PROMPT);
+    prompt
+}
+
 fn format_tool_entry(call: &ToolCall, outcome: &ToolOutcome) -> String {
     let args = args_summary_redacted(&call.arguments);
     let mut line = format!(
@@ -979,6 +1157,10 @@ fn format_tool_entry(call: &ToolCall, outcome: &ToolOutcome) -> String {
             "结果（失败）：{}\n",
             super::store::clean_text(message, 400)
         ));
+    }
+    if agent_spawn_started_async(&call.name, outcome) {
+        line.push_str(AGENT_SPAWN_ACK_DIRECTIVE);
+        line.push('\n');
     }
     line
 }

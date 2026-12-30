@@ -320,6 +320,9 @@ fn prompts_require_async_subagent_delegation_for_substantive_tasks() {
         "agent.spawn 本身异步、立即返回 running",
         "不要在同一回合里用长时间 agent.wait 阻塞对话",
         "派发后用简短自然语言告诉用户已安排",
+        "调用 agent.spawn 时必须同时或立刻给用户一句自然语言回复（写入同一次 JSON 的 reply，或工具返回后立刻在 reply 里说明已安排）",
+        "不能只返回 tool_calls 空 reply 就结束回合",
+        "不要等子代理完成才回复",
         "进展会在右侧栏的子代理页实时显示",
         "并发上限 2",
         "只有非常简单的闲聊、确认或单句问答才由你直接回复",
@@ -334,6 +337,9 @@ fn prompts_require_async_subagent_delegation_for_substantive_tasks() {
     for expected in [
         "异步子代理默认用于实质性任务",
         "默认先用 tool_calls 调用 agent.spawn（role 选 researcher 或 worker）交给异步子代理处理",
+        "调用 agent.spawn 时必须同时或立刻给用户一句自然语言回复（写入同一次 JSON 的 reply，或工具返回后立刻在 reply 里说明已安排）",
+        "不能只返回 tool_calls 空 reply 就结束回合",
+        "不要等子代理完成才回复",
         "agent.spawn 本身异步、立即返回 running",
         "不要在同一回合里用长时间 agent.wait 阻塞对话",
         "并发上限 2",
@@ -346,6 +352,34 @@ fn prompts_require_async_subagent_delegation_for_substantive_tasks() {
     ] {
         assert!(system.contains(expected), "missing system phrase: {expected}");
     }
+}
+
+#[test]
+fn async_spawn_ack_directive_and_bounded_prompt_keep_reply_model_generated() {
+    let directive = super::agent_loop::AGENT_SPAWN_ACK_DIRECTIVE;
+    for expected in [
+        "已成功异步启动子代理",
+        "必须先用自然语言回复用户",
+        "不要等待子代理同步完成",
+        "不要只返回空 reply",
+    ] {
+        assert!(directive.contains(expected), "missing directive phrase: {expected}");
+    }
+    assert!(directive.chars().count() <= 120, "directive must stay bounded");
+    let ack_prompt = super::agent_loop::AGENT_SPAWN_ACK_PROMPT;
+    for expected in [
+        "刚才已成功异步安排子代理",
+        "必须填写 reply",
+        "不要调用工具",
+        "不要等子代理完成",
+    ] {
+        assert!(ack_prompt.contains(expected), "missing ack prompt phrase: {expected}");
+    }
+    assert!(
+        super::agent_loop::AGENT_SPAWN_ACK_MISSING_MESSAGE
+            .contains("子代理已安排，但模型没有生成回复"),
+        "missing visible non-silent error"
+    );
 }
 
 #[test]

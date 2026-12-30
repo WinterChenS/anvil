@@ -1182,7 +1182,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "agent.spawn",
-            "Start an async subagent in one of the bounded read-only roles (researcher, worker; browser is refused). The call returns immediately with state=running while the subagent works in the background, and the user watches its live progress in the right sidebar Subagents tab; do not block the same turn with a long agent.wait, report back after host events or real results arrive.",
+            "Start an async subagent in one of the bounded read-only roles (researcher, worker; browser is refused). The call returns immediately with state=running while the subagent works in the background, and the user watches its live progress in the right sidebar Subagents tab; always tell the user in natural language right after dispatching (in the same JSON reply or a immediately reply), never end the turn with tool_calls and an empty reply, do not block the same turn with a long agent.wait, do not wait for the subagent to finish, and report back after host events or real results arrive.",
             object_schema(
                 json!({
                     "role": enum_prop(&["browser", "researcher", "worker"]),
@@ -1408,6 +1408,8 @@ mod tests {
             "state=running",
             "right sidebar Subagents tab",
             "do not block the same turn with a long agent.wait",
+            "always tell the user in natural language right after dispatching",
+            "never end the turn with tool_calls and an empty reply",
         ] {
             assert!(spawn.description.contains(expected), "missing: {expected}");
         }

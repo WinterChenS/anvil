@@ -2303,6 +2303,328 @@ fn agent_send_maps_steer_to_bus_and_stop_to_real_cancel() {
     harness.cleanup();
 }
 
+// ───────────────────── ANVI-SPAWN-ACK-01 async spawn acknowledgement ─────────────────────
+
+#[test]
+fn agent_spawn_pre_tool_reply_is_committed_and_empty_final_does_not_force_ack() {
+    let harness = make("spawn-pretool-ack");
+    let fake = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "已经安排子代理整理资料，有结果我马上告诉你。",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "整理资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({ "reply": "" }));
+
+    harness.send("帮我整理资料");
+
+    assert_eq!(fake.dispatched().len(), 1, "spawn must happen exactly once");
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "pre-tool ack means no extra ack call: {}", requests.len());
+    assert!(
+        requests[1].prompt.contains(super::agent_loop::AGENT_SPAWN_ACK_DIRECTIVE),
+        "tool result directive missing: {}",
+        requests[1].prompt
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["已经安排子代理整理资料，有结果我马上告诉你。"]
+    );
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(1));
+    harness.cleanup();
+}
+
+#[test]
+fn agent_spawn_empty_reply_forces_bounded_ack_only_model_call_and_commits_model_reply() {
+    let harness = make("spawn-forced-ack");
+    let fake = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "整理资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({ "reply": "" }));
+    harness.reasoner.push(json!({
+        "reply": "已安排子代理整理资料，稍后把结果告诉你。"
+    }));
+
+    harness.send("帮我整理资料");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 3, "empty final reply triggers one ack-only call");
+    let ack_prompt = &requests[2].prompt;
+    for expected in [
+        "【必须回复用户】",
+        "刚才已成功异步安排子代理",
+        "必须填写 reply",
+        "不要调用工具",
+        "不要等子代理完成",
+        "【工具调用与结果】",
+        super::agent_loop::AGENT_SPAWN_ACK_DIRECTIVE,
+        "整理资料",
+    ] {
+        assert!(ack_prompt.contains(expected), "ack prompt missing {expected}: {ack_prompt}");
+    }
+    assert_eq!(fake.dispatched().len(), 1, "ack-only call executes no tools");
+    let events = events(&harness.data_dir);
+    assert_eq!(
+        events.iter().filter(|event| event["kind"] == json!("tool_call")).count(),
+        1,
+        "only the original agent.spawn was executed: {events:?}"
+    );
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["已安排子代理整理资料，稍后把结果告诉你。"]
+    );
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(1));
+    harness.cleanup();
+}
+
+#[test]
+fn agent_spawn_ack_empty_or_invalid_twice_surfaces_system_error_without_fake_reply() {
+    let harness = make("spawn-ack-missing");
+    let fake = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "整理资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({ "reply": "" }));
+    harness.reasoner.push(json!({ "reply": "   " }));
+    harness.reasoner.push_text("not a json envelope");
+
+    harness.send("帮我整理资料");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 4, "at most two ack attempts");
+    let snapshot = harness.snapshot();
+    assert!(
+        role_texts(&snapshot, "assistant").is_empty(),
+        "host must not fabricate assistant text: {snapshot}"
+    );
+    assert_eq!(
+        role_texts(&snapshot, "system").last().map(String::as_str),
+        Some(super::agent_loop::AGENT_SPAWN_ACK_MISSING_MESSAGE)
+    );
+    assert_eq!(fake.dispatched().len(), 1);
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(1));
+    harness.cleanup();
+}
+
+#[test]
+fn agent_spawn_failed_or_rejected_does_not_force_ack() {
+    let harness = make("spawn-ack-no-false-trigger");
+    let fake = FakeAgentService::new();
+    fake.push_dispatch(Err("模拟原生派发失败".into()));
+    harness.superbot.set_agent_service(fake.clone());
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            {
+                "name": "agent.spawn",
+                "arguments": { "role": "researcher", "goal": "会失败的子代理" },
+                "callId": "spawn-fail"
+            },
+            {
+                "name": "agent.spawn",
+                "arguments": { "role": "browser", "goal": "不支持的浏览器角色" },
+                "callId": "spawn-rejected"
+            }
+        ]
+    }));
+    harness.reasoner.push(json!({ "reply": "" }));
+
+    harness.send("尝试失败和拒绝的子代理");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2, "no ack call for failed/rejected spawn");
+    let snapshot = harness.snapshot();
+    assert!(role_texts(&snapshot, "assistant").is_empty(), "{snapshot}");
+    assert!(
+        !role_texts(&snapshot, "system")
+            .iter()
+            .any(|line| line == super::agent_loop::AGENT_SPAWN_ACK_MISSING_MESSAGE),
+        "no forced-ack error for failed spawn: {snapshot}"
+    );
+    assert_eq!(fake.dispatched().len(), 1, "only the valid call reached dispatch");
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(0));
+    assert_eq!(
+        snapshot["workspace"]["agents"]["agents"][0]["state"],
+        json!("failed")
+    );
+    harness.cleanup();
+}
+
+#[test]
+fn agent_spawn_pre_tool_reply_then_different_final_commits_both_and_duplicate_is_skipped() {
+    let different = make("spawn-pretool-different-final");
+    let fake = FakeAgentService::new();
+    different.superbot.set_agent_service(fake.clone());
+    different.reasoner.push(json!({
+        "reply": "已安排子代理调研。",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "调研资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    different.reasoner.push(json!({
+        "reply": "子代理还在处理，结果出来后我再汇报。"
+    }));
+    different.send("帮我调研");
+    let snapshot = different.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["已安排子代理调研。", "子代理还在处理，结果出来后我再汇报。"]
+    );
+    assert_eq!(fake.dispatched().len(), 1);
+    different.cleanup();
+
+    let duplicate = make("spawn-pretool-duplicate-final");
+    let fake = FakeAgentService::new();
+    duplicate.superbot.set_agent_service(fake.clone());
+    duplicate.reasoner.push(json!({
+        "reply": "已安排子代理调研。",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "调研资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    duplicate.reasoner.push(json!({ "reply": "已安排子代理调研。" }));
+    duplicate.send("帮我调研");
+    let snapshot = duplicate.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["已安排子代理调研。"],
+        "exact duplicate final reply must be skipped"
+    );
+    assert_eq!(fake.dispatched().len(), 1);
+    duplicate.cleanup();
+}
+
+#[test]
+fn steering_or_stop_during_spawn_ack_discards_stale_ack() {
+    let harness = make("spawn-ack-steer");
+    let fake = FakeAgentService::new();
+    harness.superbot.set_agent_service(fake.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "整理资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    harness.reasoner.push(json!({ "reply": "" }));
+    harness.reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        json!({ "reply": "已安排子代理（补充前的旧回复）。" }),
+    );
+    harness.reasoner.push(json!({
+        "reply": "收到补充，已调整安排。"
+    }));
+
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "帮我整理资料" }), START)
+        .expect("send");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("ack model call entered");
+    harness
+        .superbot
+        .command(
+            json!({ "type": "send", "text": "补充：先只看日志" }),
+            START + 1,
+        )
+        .expect("send steering");
+    release_tx.send(()).expect("release ack call");
+    wait_idle(&harness.superbot, START);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 4, "ack call then steering-aware reply");
+    assert!(requests[3].prompt.contains("【用户补充（Steering）】"));
+    assert!(requests[3].prompt.contains("补充：先只看日志"));
+    assert!(requests[3].prompt.contains("【工具调用与结果】"));
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant"),
+        vec!["收到补充，已调整安排。"],
+        "stale ack must be discarded after steering"
+    );
+    assert!(role_texts(&snapshot, "system").is_empty(), "{snapshot}");
+    assert_eq!(fake.dispatched().len(), 1);
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(1));
+    harness.cleanup();
+
+    let stopped = make("spawn-ack-stop");
+    let fake = FakeAgentService::new();
+    stopped.superbot.set_agent_service(fake.clone());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    stopped.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [{
+            "name": "agent.spawn",
+            "arguments": { "role": "researcher", "goal": "整理资料" },
+            "callId": "spawn-1"
+        }]
+    }));
+    stopped.reasoner.push(json!({ "reply": "" }));
+    stopped.reasoner.push_blocked(
+        entered_tx,
+        release_rx,
+        json!({ "reply": "已安排子代理（停止前的旧回复）。" }),
+    );
+    stopped
+        .superbot
+        .command(json!({ "type": "send", "text": "帮我整理资料" }), START)
+        .expect("send stopped");
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("ack model call entered before stop");
+    stopped
+        .superbot
+        .command(json!({ "type": "stop" }), START)
+        .expect("stop");
+    release_tx.send(()).expect("release stopped ack call");
+    wait_idle(&stopped.superbot, START);
+
+    assert_eq!(stopped.requests().len(), 3, "no steering re-prompt after stop");
+    let snapshot = stopped.snapshot();
+    assert!(
+        role_texts(&snapshot, "assistant").is_empty(),
+        "stale ack must not be committed after stop: {snapshot}"
+    );
+    assert_eq!(
+        role_texts(&snapshot, "system").last().map(String::as_str),
+        Some("superbot: 用户已停止本轮工具循环")
+    );
+    assert_eq!(fake.dispatched().len(), 1);
+    assert_eq!(snapshot["workspace"]["agents"]["active"], json!(1));
+    stopped.cleanup();
+}
+
 #[test]
 fn unfinished_agents_are_marked_interrupted_on_restart_and_never_replayed() {
     let harness = make("agent-restart");

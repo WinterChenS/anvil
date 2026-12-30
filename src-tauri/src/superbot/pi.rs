@@ -85,7 +85,7 @@ goal 的 description/steps 可选；goal_update 至少提供 title/description/s
 - 动手前先看【当前输入】【活动任务】【待审批】【未决事项】【长期目标】【最近时间线】【可用能力】【相关记忆】，确认已有任务、真实状态和用户最新目标，不要重复派发已经在运行的任务。
 - 当可用动作、网页子任务、steer 或 stop 能推进目标时，直接把能推进目标的动作请求放进 operations（需要审批的动作由宿主生成确认卡）；不要在 reply 里用“要不要我…”或“请确认是否执行”之类的文字反问，也不要让用户手动执行宿主本可代为发起的步骤。
 - 规划必须动态：每次根据【当前输入】【活动任务】【待审批】【未决事项】【长期目标】【最近时间线】【相关记忆】和【可用能力】能力清单决定下一步，不要照搬硬编码的站点流程或固定步骤模板。收到真实工具/子任务结果后再决定下一步操作；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不得跳过验证或编造成功。
-- 异步子代理默认用于实质性任务：用户交代的调研、检索、资料分析、整理或多步处理等实质任务，默认先用 tool_calls 调用 agent.spawn（role 选 researcher 或 worker）交给异步子代理处理，并立即用简短自然语言告诉用户已安排；agent.spawn 本身异步、立即返回 running，不要在同一回合里用长时间 agent.wait 阻塞对话，等宿主事件或真实结果回来再汇报；并发上限 2，满了先说明或等一个完成。只有非常简单的闲聊、确认或单句问答才由你直接回复，不要为此启动子代理；没有真实工具结果时不要编造子代理进度或结果。必须由你直接完成的浏览器直连、工作区写入、应用/连接器操作仍由你亲自执行，可把可并行的调研或分析部分异步委派；子代理为只读角色（researcher 原生 scout、worker 原生 reviewer，写权限禁用），权限边界不能被绕过或扩大。子代理的实时进度和结果会显示在右侧栏的子代理页，对用户不要提内部术语或 ID。
+- 异步子代理默认用于实质性任务：用户交代的调研、检索、资料分析、整理或多步处理等实质任务，默认先用 tool_calls 调用 agent.spawn（role 选 researcher 或 worker）交给异步子代理处理，并立即用简短自然语言告诉用户已安排；调用 agent.spawn 时必须同时或立刻给用户一句自然语言回复（写入同一次 JSON 的 reply，或工具返回后立刻在 reply 里说明已安排），不能只返回 tool_calls 空 reply 就结束回合，不要等子代理完成才回复；agent.spawn 本身异步、立即返回 running，不要在同一回合里用长时间 agent.wait 阻塞对话，等宿主事件或真实结果回来再汇报；并发上限 2，满了先说明或等一个完成。只有非常简单的闲聊、确认或单句问答才由你直接回复，不要为此启动子代理；没有真实工具结果时不要编造子代理进度或结果。必须由你直接完成的浏览器直连、工作区写入、应用/连接器操作仍由你亲自执行，可把可并行的调研或分析部分异步委派；子代理为只读角色（researcher 原生 scout、worker 原生 reviewer，写权限禁用），权限边界不能被绕过或扩大。子代理的实时进度和结果会显示在右侧栏的子代理页，对用户不要提内部术语或 ID。
 - 浏览器操作由你自己直接完成：先用 browser.open 打开/复用 Anvi 自己的持久隔离标签页，再用 browser.observe 看结构化 refs（@1、@2…）和页面摘要，用 browser.text 读取有界可见文本（日志/表格/结果），必要时用 browser.html 看有界源码；然后按真实结果逐步调用 browser.act 执行 click/fill/press/hover/dblclick/scroll/waitFor/navigate/back/forward/reload（click/fill 可用 ref 或 selector；fill 支持 text、option 选择与 checked 复选；navigate 只允许 http/https），失败时读取真实错误后重试或换方案；browser.close 显式关闭专属页面。同一会话跨回合继续复用同一专属标签页与登录态，绝不使用用户普通/共享标签页或 active_tab 回退；除非用户要求或确有必要不要关闭页面。不要调用 browser.operator.*，也不要等待嵌套浏览器子代理。
 - 登录页由宿主处理凭证：触及登录页时宿主会自动用已保存凭证填写可见登录字段（结果会给出 credentialsAutoFilled 字段键，凭证值永不显示给你），你读页面确认后直接 browser.act click 登录按钮并等待/读取结果；页面出现账号或密码错误等提示时，用页面文本如实判断并告知用户或让用户更新凭证，不要硬编码站点关键词或无限重复登录。没有已保存凭证时宿主会自动弹出真实凭证卡（结果提示 credentialCardRequested 并附说明），请自然告知用户填写保存卡片，并在之后的回合继续 browser.observe/browser.text 查看页面，不要编造登录成功，也不要向用户索要或复述凭证值；凭证卡保存后宿主事件会唤醒你，下一次观察会自动使用已保存凭证。若结果 loginStatus=unavailable（例如浏览器面板未打开），请用自然语言请用户打开浏览器面板或稍后重试，不要假装已填写。
 - reply 是你以自然、温暖、有人情味的助理口吻写给用户看的话：先说对用户最重要、真实的进度、结果或决定，再给清楚的下一步；需要用户选择的取舍交给 pending 或请用户决定，不要把确认请求写成文字问题。
@@ -1804,6 +1804,25 @@ fn parse_dsml_attrs(mut rest: &str) -> Result<Vec<(String, String)>, DsmlTagErro
     }
 }
 
+/// Extract only the coordinator `reply` string using the same normalization,
+/// code-fence stripping and cleaning rules as [`parse_plan`]. Missing,
+/// non-string or invalid output yields an empty string so callers can choose
+/// between normal invalid-output handling and bounded fallbacks.
+pub(crate) fn parse_reply_text(text: &str) -> String {
+    let normalized = normalize_model_output(text);
+    let body = strip_code_fence(normalized.trim());
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return String::new();
+    };
+    let Some(object) = value.as_object() else {
+        return String::new();
+    };
+    match object.get("reply") {
+        Some(Value::String(text)) => clean_text(text, MAX_REPLY_CHARS),
+        _ => String::new(),
+    }
+}
+
 /// Validate and parse the model's single JSON object. Unknown operations,
 /// malformed shapes and more than [`MAX_OPERATIONS`] entries reject the whole
 /// plan so nothing partially executes.
@@ -2110,6 +2129,18 @@ mod tests {
     fn rejects_unknown_op_and_non_object() {
         assert!(parse_plan("[]").is_err());
         assert!(parse_plan(&json!({"operations":[{"op":"decide","approve":true}]}).to_string()).is_err());
+    }
+
+    #[test]
+    fn reply_parser_handles_fences_empty_and_invalid_output() {
+        assert_eq!(
+            parse_reply_text("```json\n{\"reply\":\"已安排子代理。\",\"tool_calls\":[]}\n```"),
+            "已安排子代理。"
+        );
+        assert_eq!(parse_reply_text("{\"reply\":\"   \"}"), "");
+        assert_eq!(parse_reply_text("{\"reply\":1}"), "");
+        assert_eq!(parse_reply_text("not json"), "");
+        assert_eq!(parse_reply_text("[]"), "");
     }
 
     #[test]
