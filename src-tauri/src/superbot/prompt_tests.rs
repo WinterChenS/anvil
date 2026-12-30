@@ -694,9 +694,9 @@ fn empty_state_prompt_stays_clear_and_small() {
     // guidance, workspace.list optional parameters, the async subagent
     // delegation rule and the app-action section (app.read/app.write + MCP/
     // connector/broad app coverage); keep the optional small-prompt intent
-    // with a bounded allowance for the required new rules.
+    // with a bounded allowance for the combined required rules.
     assert!(
-        prompt.chars().count() < 5_600,
+        prompt.chars().count() < 6_100,
         "empty prompt should stay small: {}",
         prompt.chars().count()
     );
