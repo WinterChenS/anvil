@@ -100,6 +100,7 @@ import {
   type ScheduleInlineController,
 } from './scheduleInline'
 import SuperbotSidebar, { type SidebarCommand, type SidebarTab } from './SuperbotSidebar'
+import { anviSubagentActive } from './AnviPanels'
 import { CollabEventCard } from './CollabEventCard'
 import { useAnviUi } from './useAnviUi'
 import { useStreamFollowScroll } from './useStreamFollowScroll'
@@ -1188,6 +1189,21 @@ export default function SuperbotPage() {
   const anvi = useAnviUi()
   const anviRefresh = anvi.refresh
   const anviEvents = anvi.snapshot.events
+  // A newly observed active subagent opens the right sidebar on the subagents
+  // tab once. Each agent id is remembered, so snapshot refreshes and a manual
+  // collapse never fight the user; terminal-only rows never open the sidebar.
+  // When the browser pane owns the column the sidebar stays pending and shows
+  // the subagents tab as soon as the browser pane closes.
+  const autoOpenedSubagentsRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    const fresh = anvi.snapshot.subagents.filter(
+      (agent) => anviSubagentActive(agent) && !autoOpenedSubagentsRef.current.has(agent.agentId),
+    )
+    if (fresh.length === 0) return
+    for (const agent of fresh) autoOpenedSubagentsRef.current.add(agent.agentId)
+    setSidebarTab('agents')
+    setSidebarOpen(true)
+  }, [anvi.snapshot.subagents])
   const allCollabEvents = useMemo(() => selectTimelineCollabEvents(anviEvents), [anviEvents])
   // Collaboration/process cards are task-debug detail: the main conversation
   // keeps them out unless the reader explicitly enabled the preference. The

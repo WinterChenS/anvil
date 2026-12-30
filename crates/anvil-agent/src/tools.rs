@@ -1180,7 +1180,7 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
         ),
         spec(
             "agent.spawn",
-            "Start a subagent in one of the bounded roles (browser, researcher, worker).",
+            "Start an async subagent in one of the bounded read-only roles (researcher, worker; browser is refused). The call returns immediately with state=running while the subagent works in the background, and the user watches its live progress in the right sidebar Subagents tab; do not block the same turn with a long agent.wait, report back after host events or real results arrive.",
             object_schema(
                 json!({
                     "role": enum_prop(&["browser", "researcher", "worker"]),
@@ -1351,6 +1351,21 @@ mod tests {
         let browser_act = registry.get("browser.act").expect("browser.act");
         assert_eq!(browser_act.risk, ToolRisk::Write);
         assert!(browser_act.requires_approval);
+    }
+
+    #[test]
+    fn agent_spawn_spec_describes_async_dispatch_and_sidebar_progress() {
+        let registry = ToolRegistry::with_builtin_catalog().expect("catalog");
+        let spawn = registry.get("agent.spawn").expect("agent.spawn");
+        for expected in [
+            "Start an async subagent",
+            "state=running",
+            "right sidebar Subagents tab",
+            "do not block the same turn with a long agent.wait",
+        ] {
+            assert!(spawn.description.contains(expected), "missing: {expected}");
+        }
+        assert!(!spawn.description.contains("bounded roles (browser"));
     }
 
     #[test]

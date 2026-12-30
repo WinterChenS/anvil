@@ -7,7 +7,9 @@
 //! * [`anvi_ui_snapshot`] reads a bounded, value-free window of the workspace
 //!   store under `<dataDir>/anvi/workspaces/workspace-default` (`workspace.json`,
 //!   `plan.json`, `tasks.json`, `events.jsonl`, `audit.jsonl`, `files/`,
-//!   `skills/**/SKILL.md`) plus the read-only browser session record. When the
+//!   `skills/**/SKILL.md`), the bounded subagent metadata (`agents.json`) merged
+//!   with the read-only native lifecycle statuses for the Anvi subagent owner
+//!   session plus the read-only browser session record. When the
 //!   workspace directory was never initialized it returns `initialized: false`
 //!   and creates nothing; it never calls the browser broker, never starts or
 //!   stops a run and never reads the user's shared `active_tab`.
@@ -34,7 +36,8 @@ use anvil_agent::policy::{AuditDecision, AuditEntry, AuditLog, RiskClass, Worksp
 use anvil_agent::redact;
 use anvil_agent::workspace::{self, WorkspaceStatus, WorkspaceStore};
 use anvil_browser_session::{BrowserBroker, BrowserSessionRecord, SessionState};
-use serde::Serialize;
+use anvil_session::native_lifecycle::{session_run_statuses, NativeRunStatusView};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Manager};
 
@@ -42,6 +45,9 @@ use super::{
     activation_status_label, AnviBrowserRuntime, AnviRuntimeHandle, DEFAULT_WORKSPACE_ID,
 };
 use crate::state::HostState;
+use crate::superbot::actions::redact_output;
+use crate::superbot::agents::{AgentRecord, AGENTS_FILE, MAX_AGENTS_FILE_BYTES};
+use crate::superbot::subagent::ANVI_AGENT_OWNER_SESSION;
 
 /// Maximum workspace events returned by one snapshot page.
 pub const ANVI_UI_MAX_EVENTS: usize = 100;
@@ -79,6 +85,20 @@ pub const ANVI_UI_MAX_AUDIT_ENTRIES: usize = 500;
 pub const ANVI_UI_MAX_SKILL_FILE_BYTES: usize = 8 * 1024;
 /// Maximum directory depth walked for workspace skills.
 pub const ANVI_UI_MAX_SKILL_DEPTH: usize = 3;
+/// Maximum subagent process rows returned by one snapshot (newest kept).
+pub const ANVI_UI_MAX_SUBAGENTS: usize = 16;
+/// Maximum recent tool names kept per subagent progress row.
+pub const ANVI_UI_MAX_SUBAGENT_RECENT_TOOLS: usize = 8;
+/// Bound for one subagent goal summary.
+pub const ANVI_UI_MAX_SUBAGENT_GOAL_BYTES: usize = 256;
+/// Bound for one subagent result summary.
+pub const ANVI_UI_MAX_SUBAGENT_RESULT_BYTES: usize = 600;
+/// Bound for one subagent error text.
+pub const ANVI_UI_MAX_SUBAGENT_ERROR_BYTES: usize = 400;
+/// Bound for one subagent tool name.
+pub const ANVI_UI_MAX_SUBAGENT_TOOL_BYTES: usize = 64;
+/// Bound for one subagent model id.
+pub const ANVI_UI_MAX_SUBAGENT_MODEL_BYTES: usize = 128;
 
 /// Snapshot cursor request parsed from the optional command argument.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -104,6 +124,7 @@ struct UiSnapshot {
     audit_skipped: usize,
     browser: Option<BrowserUiState>,
     tasks: Vec<UiTask>,
+    subagents: Vec<UiSubagent>,
     files: Vec<UiFile>,
     supervisor_actions: Vec<UiSupervisorAction>,
     truncated: bool,
@@ -205,6 +226,44 @@ struct UiTask {
     detail: String,
     agent: Option<String>,
     updated_at: u64,
+}
+
+/// One bounded subagent process row: the persisted `agents.json` record merged
+/// by `runId` with the live native lifecycle status for owner `superbot:anvi`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiSubagent {
+    agent_id: String,
+    role: String,
+    native_role: String,
+    goal_summary: String,
+    state: String,
+    run_id: Option<String>,
+    created_at: u64,
+    updated_at: u64,
+    result_summary: Option<String>,
+    error: Option<String>,
+    /// Native lifecycle state observed for the same `runId`; `None` when the
+    /// native status was unavailable or no binding exists yet.
+    native_state: Option<String>,
+    /// Effective/resolved/requested model id for the same `runId`, when known.
+    model: Option<String>,
+    progress: Option<UiSubagentProgress>,
+    /// True when this row was merged with a real native lifecycle status.
+    native_observed: bool,
+}
+
+/// Bounded live child progress read from the native model evidence
+/// (`modelEvidence.children[].progress`); never prompt, output or thinking text.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiSubagentProgress {
+    tool_count: Option<u64>,
+    turn_count: Option<u64>,
+    current_tool: Option<String>,
+    activity_state: Option<String>,
+    recent_tools: Vec<String>,
+    observed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -389,6 +448,7 @@ pub fn build_ui_snapshot(
         audit_skipped: 0,
         browser,
         tasks: Vec::new(),
+        subagents: Vec::new(),
         files: Vec::new(),
         supervisor_actions: Vec::new(),
         truncated: false,
@@ -401,6 +461,7 @@ pub fn build_ui_snapshot(
             Ok(store) => {
                 snapshot.initialized = true;
                 populate_from_store(&store, request, &mut snapshot, &mut truncated, &mut has_more);
+                populate_subagents(data_dir, &store, &mut snapshot, &mut truncated);
             }
             Err(error) => {
                 snapshot.workspace_error = Some(error.code().to_string());
@@ -545,6 +606,177 @@ fn populate_from_store(
         plan_progress,
         skills,
     });
+}
+
+/// Additive subagent process rows: persisted `agents.json` records (newest
+/// [`ANVI_UI_MAX_SUBAGENTS`]) merged by `runId` with the live native lifecycle
+/// statuses owned by `superbot:anvi`. A native read failure (missing/corrupt
+/// policy, legacy switch, platform gate) degrades to the persisted records
+/// with no native progress instead of failing the snapshot.
+fn populate_subagents(
+    data_dir: &Path,
+    store: &WorkspaceStore,
+    snapshot: &mut UiSnapshot,
+    truncated: &mut bool,
+) {
+    let records = read_agent_records(store.root());
+    if records.is_empty() {
+        return;
+    }
+    let statuses = session_run_statuses(data_dir, ANVI_AGENT_OWNER_SESSION).unwrap_or_default();
+    let start = records.len().saturating_sub(ANVI_UI_MAX_SUBAGENTS);
+    if start > 0 {
+        *truncated = true;
+    }
+    for record in records.iter().skip(start) {
+        let status = record
+            .run_id
+            .as_deref()
+            .and_then(|run_id| statuses.iter().find(|status| status.run_id == run_id));
+        snapshot
+            .subagents
+            .push(map_subagent(record, status, truncated));
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredAgentRecords {
+    #[serde(default)]
+    agents: Vec<AgentRecord>,
+}
+
+/// Read the bounded `agents.json` metadata file at the workspace root. A
+/// missing, symlinked or malformed file yields no rows.
+fn read_agent_records(root: &Path) -> Vec<AgentRecord> {
+    let path = root.join(AGENTS_FILE);
+    let Ok(text) = read_file_head(&path, MAX_AGENTS_FILE_BYTES) else {
+        return Vec::new();
+    };
+    match serde_json::from_str::<StoredAgentRecords>(&text) {
+        Ok(stored) => stored.agents,
+        Err(_) => Vec::new(),
+    }
+}
+
+fn map_subagent(
+    record: &AgentRecord,
+    status: Option<&NativeRunStatusView>,
+    truncated: &mut bool,
+) -> UiSubagent {
+    let (native_state, model, progress) = match status {
+        Some(status) => (
+            Some(clip_inline(status.state.as_str(), 32)),
+            subagent_model(status)
+                .map(|model| clip_inline(&model, ANVI_UI_MAX_SUBAGENT_MODEL_BYTES)),
+            subagent_progress(status),
+        ),
+        None => (None, None, None),
+    };
+    UiSubagent {
+        agent_id: clip_inline(&record.agent_id, 128),
+        role: clip_inline(&record.role, 32),
+        native_role: clip_inline(&record.native_role, 32),
+        goal_summary: clip_subagent_inline(
+            &record.goal_summary,
+            ANVI_UI_MAX_SUBAGENT_GOAL_BYTES,
+            truncated,
+        ),
+        state: clip_inline(&record.state, 32),
+        run_id: record.run_id.as_deref().map(|id| clip_inline(id, 128)),
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        result_summary: record.result_summary.as_deref().map(|text| {
+            clip_subagent_text(text, ANVI_UI_MAX_SUBAGENT_RESULT_BYTES, truncated)
+        }),
+        error: record
+            .error
+            .as_deref()
+            .map(|text| clip_subagent_inline(text, ANVI_UI_MAX_SUBAGENT_ERROR_BYTES, truncated)),
+        native_state,
+        model,
+        progress,
+        native_observed: status.is_some(),
+    }
+}
+
+/// Best available model identity for a native run: reported effective model,
+/// then resolved model, then the requested model id; never invented.
+fn subagent_model(status: &NativeRunStatusView) -> Option<String> {
+    if let Some(evidence) = status.model_evidence.as_ref() {
+        for model in [
+            evidence.effective_model.as_ref(),
+            evidence.resolved_model.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let id = model.full_id();
+            if !id.trim().is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    status
+        .requested
+        .model
+        .clone()
+        .filter(|model| !model.trim().is_empty())
+}
+
+fn subagent_progress(status: &NativeRunStatusView) -> Option<UiSubagentProgress> {
+    let progress = status
+        .model_evidence
+        .as_ref()?
+        .children
+        .iter()
+        .find_map(|child| child.progress.as_ref())
+        .filter(|progress| !progress.is_empty())?;
+    let start = progress
+        .recent_tools
+        .len()
+        .saturating_sub(ANVI_UI_MAX_SUBAGENT_RECENT_TOOLS);
+    Some(UiSubagentProgress {
+        tool_count: progress.tool_count,
+        turn_count: progress.turn_count,
+        current_tool: progress.current_tool.as_deref().map(|tool| {
+            clip_subagent_label(tool, ANVI_UI_MAX_SUBAGENT_TOOL_BYTES)
+        }),
+        activity_state: progress
+            .activity_state
+            .as_deref()
+            .map(|state| clip_inline(state, 32)),
+        recent_tools: progress.recent_tools[start..]
+            .iter()
+            .map(|tool| clip_subagent_label(tool, ANVI_UI_MAX_SUBAGENT_TOOL_BYTES))
+            .collect(),
+        observed_at: progress.observed_at_ms,
+    })
+}
+
+/// Redact secret-like tokens from subagent text before it enters the snapshot;
+/// `agents.json` is normally already host-redacted, this is defense in depth.
+fn redact_subagent_text(text: &str) -> String {
+    redact_output(text, usize::MAX)
+}
+
+fn clip_subagent_inline(text: &str, max_bytes: usize, truncated: &mut bool) -> String {
+    let cleaned = redact::sanitize_inline(&redact_subagent_text(text), usize::MAX);
+    if cleaned.len() > max_bytes {
+        *truncated = true;
+    }
+    redact::truncate_with_ellipsis(&cleaned, max_bytes)
+}
+
+fn clip_subagent_text(text: &str, max_bytes: usize, truncated: &mut bool) -> String {
+    let cleaned = redact::sanitize_text(&redact_subagent_text(text), usize::MAX);
+    if cleaned.len() > max_bytes {
+        *truncated = true;
+    }
+    redact::truncate_with_ellipsis(&cleaned, max_bytes)
+}
+
+fn clip_subagent_label(text: &str, max_bytes: usize) -> String {
+    clip_inline(&redact_subagent_text(text), max_bytes)
 }
 
 fn map_event(event: &AgentEvent, truncated: &mut bool) -> UiEvent {
@@ -1056,6 +1288,11 @@ fn fit_response(mut snapshot: UiSnapshot) -> Value {
             snapshot.files.drain(snapshot.files.len() - drop..);
         } else if !snapshot.files.is_empty() {
             snapshot.files.clear();
+        } else if snapshot.subagents.len() > 1 {
+            let drop = (snapshot.subagents.len() / 2).max(1);
+            snapshot.subagents.drain(..drop);
+        } else if !snapshot.subagents.is_empty() {
+            snapshot.subagents.clear();
         } else if let Some(workspace) = snapshot.workspace.as_mut() {
             if workspace.plan.steps.len() > 1 {
                 let drop = (workspace.plan.steps.len() / 2).max(1);
@@ -2182,5 +2419,264 @@ mod tests {
         assert!(snapshot["browser"]["tabId"].is_null());
         assert!(snapshot["browser"]["activationStatus"].is_null());
         assert_eq!(broker.calls(), 0);
+    }
+
+    fn subagent_record(
+        agent_id: &str,
+        state: &str,
+        run_id: Option<&str>,
+        goal_summary: &str,
+    ) -> AgentRecord {
+        AgentRecord {
+            agent_id: agent_id.to_string(),
+            role: "researcher".to_string(),
+            native_role: "scout".to_string(),
+            goal_summary: goal_summary.to_string(),
+            idempotency_key: None,
+            state: state.to_string(),
+            run_id: run_id.map(str::to_string),
+            created_at: NOW,
+            updated_at: NOW + 10,
+            result_summary: None,
+            error: None,
+        }
+    }
+
+    fn write_agents_file(root: &Path, records: &[AgentRecord]) {
+        let payload = json!({ "version": 1, "agents": records });
+        fs::write(
+            root.join(AGENTS_FILE),
+            serde_json::to_vec(&payload).expect("agents json"),
+        )
+        .expect("write agents.json");
+    }
+
+    #[test]
+    fn snapshot_reports_bounded_redacted_subagents_from_agents_json() {
+        let dir = scratch("subagents");
+        let root = workspace_root(&dir);
+        let _store = open_workspace(&dir);
+        let mut records: Vec<AgentRecord> = Vec::new();
+        for index in 1..=20_u32 {
+            let mut record = subagent_record(
+                &format!("anvi-agent-{index}"),
+                "completed",
+                Some(&format!("00000000-0000-4000-8000-{index:012}")),
+                &format!("task {index}"),
+            );
+            match index {
+                20 => {
+                    record.state = "running".to_string();
+                    record.goal_summary =
+                        format!("调研竞品定价 password={{SECRET_SENTINEL}}");
+                    record.updated_at = NOW + 20;
+                }
+                19 => {
+                    record.result_summary = Some(format!(
+                        "done api_key={{SECRET_SENTINEL}} {}",
+                        "r".repeat(900)
+                    ));
+                }
+                18 => {
+                    record.state = "failed".to_string();
+                    record.error = Some(format!(
+                        "failed password={{SECRET_SENTINEL}} second line"
+                    ));
+                }
+                _ => {}
+            }
+            records.push(record);
+        }
+        write_agents_file(&root, &records);
+
+        let snapshot = build_ui_snapshot(&dir, None, &SnapshotRequest::default());
+        assert_eq!(snapshot["initialized"], json!(true));
+        let subagents = snapshot["subagents"].as_array().expect("subagents array");
+        assert_eq!(subagents.len(), ANVI_UI_MAX_SUBAGENTS);
+        assert_eq!(snapshot["truncated"], json!(true));
+        assert_eq!(subagents[0]["agentId"], json!("anvi-agent-5"));
+        assert_eq!(subagents[15]["agentId"], json!("anvi-agent-20"));
+
+        let running = &subagents[15];
+        assert_eq!(running["state"], json!("running"));
+        assert_eq!(running["role"], json!("researcher"));
+        assert_eq!(running["nativeRole"], json!("scout"));
+        assert_eq!(running["createdAt"], json!(NOW));
+        assert_eq!(running["updatedAt"], json!(NOW + 20));
+        assert_eq!(running["nativeObserved"], json!(false));
+        assert!(running["nativeState"].is_null());
+        assert!(running["model"].is_null());
+        assert!(running["progress"].is_null());
+        assert!(running["resultSummary"].is_null());
+        assert_eq!(running["goalSummary"], json!("调研竞品定价 password=***"));
+
+        let completed = &subagents[14];
+        assert_eq!(completed["agentId"], json!("anvi-agent-19"));
+        let result = completed["resultSummary"].as_str().expect("result summary");
+        assert!(result.starts_with("done api_key=***"), "{result}");
+        assert!(result.ends_with("..."), "oversized result must be clipped: {result}");
+        assert!(result.len() <= ANVI_UI_MAX_SUBAGENT_RESULT_BYTES);
+
+        let failed = &subagents[13];
+        assert_eq!(failed["agentId"], json!("anvi-agent-18"));
+        assert_eq!(failed["state"], json!("failed"));
+        assert_eq!(failed["error"], json!("failed password=*** second line"));
+
+        let serialized = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        assert!(!serialized.contains(SECRET_SENTINEL), "secret sentinel leaked");
+        assert!(serialized.len() <= ANVI_UI_MAX_RESPONSE_BYTES);
+
+        // A malformed agents.json degrades to no subagents instead of failing.
+        let broken = scratch("subagents-broken");
+        let broken_root = workspace_root(&broken);
+        let _broken_store = open_workspace(&broken);
+        fs::write(broken_root.join(AGENTS_FILE), "not-json").expect("broken agents.json");
+        let broken_snapshot = build_ui_snapshot(&broken, None, &SnapshotRequest::default());
+        assert_eq!(broken_snapshot["initialized"], json!(true));
+        assert!(broken_snapshot["workspaceError"].is_null());
+        assert_eq!(broken_snapshot["subagents"], json!([]));
+    }
+
+    #[test]
+    fn snapshot_merges_native_status_progress_and_degrades_when_native_read_fails() {
+        use anvil_session::native_lifecycle::{
+            create_binding, save_binding, NativeRunDraft, NativeRunMode, NativeRunOperation,
+            NativeRunState,
+        };
+        use anvil_session::native_subagents::{
+            prepare_native_state, roots as native_roots, write_mode, SubagentRuntimeMode,
+        };
+        use anvil_session::subagents::{
+            save_model_evidence, ChildModelEvidence, ChildProgress, ModelEvidenceDocument,
+            ModelValue, NormalizedMode, NormalizedOperation, ReportedModel, RunIdentity,
+            MODEL_EVIDENCE_SCHEMA,
+        };
+
+        let dir = scratch("subagents-native");
+        let root = workspace_root(&dir);
+        let _store = open_workspace(&dir);
+        let run_id = "00000000-0000-4000-8000-000000000001";
+
+        write_mode(&dir, SubagentRuntimeMode::Native).expect("native switch");
+        prepare_native_state(&dir).expect("prepare native state");
+        let (native, _) = native_roots(&dir).expect("native roots");
+        let async_dir = PathBuf::from(&native.temp_dir)
+            .join("pi-subagents-uid-501")
+            .join("async-subagent-runs")
+            .join(run_id);
+        fs::create_dir_all(&async_dir).expect("async dir");
+        let binding = create_binding(
+            &dir,
+            &NativeRunDraft {
+                run_id: run_id.to_string(),
+                owner_session: ANVI_AGENT_OWNER_SESSION.to_string(),
+                mode: NativeRunMode::Async,
+                operation: NativeRunOperation::Single,
+                agents: vec!["scout".to_string()],
+                requested_model: None,
+                requested_thinking: Some("low".to_string()),
+                requested_timeout_ms: Some(120_000),
+                cwd: "/tmp/fixture-workspace".to_string(),
+                label: Some("anvi:agent".to_string()),
+                task_digest: None,
+                async_dir: Some(async_dir.to_string_lossy().into_owned()),
+                parent: None,
+                created_at_ms: NOW,
+                host_deadline_cap_ms: None,
+            },
+        )
+        .expect("create binding");
+        let mut binding = binding;
+        binding.state = NativeRunState::Running;
+        binding.updated_at_ms = NOW + 500;
+        save_binding(&dir, &binding).expect("save running binding");
+        let mut child = ChildModelEvidence {
+            index: 0,
+            agent: Some("scout".to_string()),
+            effective_model: Some(ReportedModel {
+                provider: "fixture".to_string(),
+                model: "deterministic-1".to_string(),
+                source: "reported".to_string(),
+                observed_at_ms: Some(NOW + 500),
+            }),
+            status: "running".to_string(),
+            ..Default::default()
+        };
+        child.progress = Some(ChildProgress {
+            tool_count: Some(4),
+            turn_count: Some(2),
+            tokens: Some(1_200),
+            current_tool: Some("grep".to_string()),
+            activity_state: Some("working".to_string()),
+            recent_tools: vec!["read".to_string(), "grep".to_string(), "bash".to_string()],
+            observed_at_ms: Some(NOW + 500),
+        });
+        let evidence = ModelEvidenceDocument {
+            schema: MODEL_EVIDENCE_SCHEMA,
+            run_id: run_id.to_string(),
+            owner_session: ANVI_AGENT_OWNER_SESSION.to_string(),
+            mode: NormalizedMode::Async,
+            operation: NormalizedOperation::Single,
+            identity: RunIdentity::default(),
+            requested_model: ModelValue::default(),
+            requested_thinking: ModelValue::default(),
+            children: vec![child],
+            conflicts: Vec::new(),
+            late_observations: Vec::new(),
+            offsets: Default::default(),
+            status: "partial".to_string(),
+            created_at_ms: NOW,
+            updated_at_ms: NOW + 500,
+        };
+        save_model_evidence(&dir, &evidence).expect("save model evidence");
+
+        let mut running = subagent_record("anvi-agent-1", "running", Some(run_id), "调研竞品定价");
+        running.result_summary = None;
+        let terminal = subagent_record(
+            "anvi-agent-2",
+            "completed",
+            Some("00000000-0000-4000-8000-000000000002"),
+            "整理结论",
+        );
+        write_agents_file(&root, &[running, terminal]);
+
+        let snapshot = build_ui_snapshot(&dir, None, &SnapshotRequest::default());
+        assert_eq!(snapshot["initialized"], json!(true));
+        let subagents = snapshot["subagents"].as_array().expect("subagents array");
+        assert_eq!(subagents.len(), 2);
+
+        let live = &subagents[0];
+        assert_eq!(live["agentId"], json!("anvi-agent-1"));
+        assert_eq!(live["nativeObserved"], json!(true));
+        assert_eq!(live["nativeState"], json!("running"));
+        assert_eq!(live["model"], json!("fixture/deterministic-1"));
+        assert_eq!(live["progress"]["toolCount"], json!(4));
+        assert_eq!(live["progress"]["turnCount"], json!(2));
+        assert_eq!(live["progress"]["currentTool"], json!("grep"));
+        assert_eq!(live["progress"]["activityState"], json!("working"));
+        assert_eq!(live["progress"]["recentTools"], json!(["read", "grep", "bash"]));
+        assert_eq!(live["progress"]["observedAt"], json!(NOW + 500));
+
+        let unmatched = &subagents[1];
+        assert_eq!(unmatched["agentId"], json!("anvi-agent-2"));
+        assert_eq!(unmatched["nativeObserved"], json!(false));
+        assert!(unmatched["nativeState"].is_null());
+        assert!(unmatched["progress"].is_null());
+
+        // Corrupt native policy: the native read fails and the snapshot
+        // degrades to the persisted records without erroring.
+        fs::write(dir.join("pi-subagents").join("config.json"), "{")
+            .expect("corrupt native config");
+        let degraded = build_ui_snapshot(&dir, None, &SnapshotRequest::default());
+        assert_eq!(degraded["initialized"], json!(true));
+        assert!(degraded["workspaceError"].is_null());
+        let rows = degraded["subagents"].as_array().expect("degraded subagents");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["agentId"], json!("anvi-agent-1"));
+        assert_eq!(rows[0]["state"], json!("running"));
+        assert_eq!(rows[0]["nativeObserved"], json!(false));
+        assert!(rows[0]["nativeState"].is_null());
+        assert!(rows[0]["model"].is_null());
+        assert!(rows[0]["progress"].is_null());
     }
 }

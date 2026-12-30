@@ -310,6 +310,45 @@ fn task_prompt_guidance_reinforces_dynamic_planning_and_model_planned_login() {
 }
 
 #[test]
+fn prompts_require_async_subagent_delegation_for_substantive_tasks() {
+    let guidance = super::TASK_PROMPT_GUIDANCE;
+    for expected in [
+        "异步子代理规则",
+        "用户交代的实质性任务",
+        "默认先用 tool_calls 调用 agent.spawn 交给异步子代理处理",
+        "role 选 researcher 或 worker",
+        "agent.spawn 本身异步、立即返回 running",
+        "不要在同一回合里用长时间 agent.wait 阻塞对话",
+        "派发后用简短自然语言告诉用户已安排",
+        "进展会在右侧栏的子代理页实时显示",
+        "并发上限 2",
+        "只有非常简单的闲聊、确认或单句问答才由你直接回复",
+        "不要为此启动子代理",
+        "没有真实工具结果时不要编造子代理进度或结果",
+        "必须由你直接完成的浏览器直连、工作区写入、应用/连接器操作仍由你亲自执行",
+        "权限边界不能被绕过或扩大",
+    ] {
+        assert!(guidance.contains(expected), "missing guidance phrase: {expected}");
+    }
+    let system = pi::SYSTEM_PROMPT;
+    for expected in [
+        "异步子代理默认用于实质性任务",
+        "默认先用 tool_calls 调用 agent.spawn（role 选 researcher 或 worker）交给异步子代理处理",
+        "agent.spawn 本身异步、立即返回 running",
+        "不要在同一回合里用长时间 agent.wait 阻塞对话",
+        "并发上限 2",
+        "只有非常简单的闲聊、确认或单句问答才由你直接回复",
+        "不要为此启动子代理",
+        "没有真实工具结果时不要编造子代理进度或结果",
+        "子代理的实时进度和结果会显示在右侧栏的子代理页",
+        "agent.spawn 是异步非阻塞派发（立即返回 running 和真实 runId，不阻塞当前回合）",
+        "权限边界不能被绕过或扩大",
+    ] {
+        assert!(system.contains(expected), "missing system phrase: {expected}");
+    }
+}
+
+#[test]
 fn prompts_keep_memory_save_and_search_silent_without_confirmation() {
     for (label, prompt) in [
         ("system", pi::SYSTEM_PROMPT),
@@ -639,10 +678,11 @@ fn empty_state_prompt_stays_clear_and_small() {
         assert!(prompt.contains(needle), "plan guide missing {needle}: {prompt}");
     }
     // The empty prompt was already ~3,994 chars before the external path
-    // guidance and workspace.list optional parameters; keep the same bounded
-    // small-prompt intent with a modest 300-char allowance for the new rules.
+    // guidance and workspace.list optional parameters; the async subagent
+    // delegation rule added ~420 chars. Keep the bounded small-prompt intent
+    // with the modest allowance raised for that required rule.
     assert!(
-        prompt.chars().count() < 4_300,
+        prompt.chars().count() < 4_750,
         "empty prompt should stay small: {}",
         prompt.chars().count()
     );

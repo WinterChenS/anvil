@@ -65,7 +65,7 @@ pub(super) const BROWSER_OWNER_SESSION: &str =
 /// Separate owner session for Anvi workspace subagents (`agent.spawn`, ANVI-ARCH-05).
 /// Isolating it keeps Anvi agent wakes/deliveries from colliding with the legacy
 /// generic `superbot:main` observer (and its generic cancel refused foreign bindings).
-pub(super) const ANVI_AGENT_OWNER_SESSION: &str = "superbot:anvi";
+pub(crate) const ANVI_AGENT_OWNER_SESSION: &str = "superbot:anvi";
 /// Read-only native roles an Anvi subagent may map to. `worker` (native write)
 /// stays disabled until a workspace-only filesystem sandbox exists; the Anvi
 /// `worker` role is mapped to the read-only `reviewer` and says so honestly.

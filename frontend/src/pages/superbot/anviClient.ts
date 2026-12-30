@@ -22,6 +22,8 @@ const MAX_PARSE_FILES = 500
 const MAX_PARSE_SKILLS = 100
 const MAX_PARSE_TASKS = 200
 const MAX_PARSE_ACTIONS = 100
+const MAX_PARSE_SUBAGENTS = 32
+const MAX_PARSE_SUBAGENT_RECENT_TOOLS = 16
 const MAX_PARSE_PLAN_STEPS = 50
 const MAX_ID_CHARS = 256
 const MAX_TITLE_CHARS = 512
@@ -144,6 +146,37 @@ export interface AnviUiSupervisorAction {
   summary: string
 }
 
+/** Bounded live progress from the native child model evidence (no raw output). */
+export interface AnviUiSubagentProgress {
+  toolCount: number | null
+  turnCount: number | null
+  currentTool: string | null
+  activityState: string | null
+  recentTools: string[]
+  observedAt: number | null
+}
+
+/** One bounded subagent process row (agents.json merged with native status). */
+export interface AnviUiSubagent {
+  agentId: string
+  role: string
+  nativeRole: string
+  goalSummary: string
+  state: string
+  runId: string | null
+  createdAt: number
+  updatedAt: number
+  resultSummary: string | null
+  error: string | null
+  /** Native lifecycle state for the same run id; null when unknown. */
+  nativeState: string | null
+  /** Effective/resolved/requested model id for the same run id; null if unknown. */
+  model: string | null
+  progress: AnviUiSubagentProgress | null
+  /** True only when merged with a real native lifecycle status. */
+  nativeObserved: boolean
+}
+
 export interface AnviUiSnapshot {
   generatedAt: number
   initialized: boolean
@@ -155,6 +188,9 @@ export interface AnviUiSnapshot {
   auditSkipped: number
   browser: AnviUiBrowser | null
   tasks: AnviUiTask[]
+  subagents: AnviUiSubagent[]
+  /** False when an older host omits the additive `subagents` field. */
+  subagentsAvailable: boolean
   files: AnviUiFile[]
   supervisorActions: AnviUiSupervisorAction[]
   truncated: boolean
@@ -226,6 +262,8 @@ export function emptyAnviUiSnapshot(): AnviUiSnapshot {
     auditSkipped: 0,
     browser: null,
     tasks: [],
+    subagents: [],
+    subagentsAvailable: false,
     files: [],
     supervisorActions: [],
     truncated: false,
@@ -325,6 +363,16 @@ function optionalNonNegativeDefault(
 ): number {
   const value = raw[key]
   if (value === undefined) return fallback
+  return nonNegativeInteger(value, `${label}.${key}`)
+}
+
+function optionalNullableNonNegative(
+  raw: Record<string, unknown>,
+  key: string,
+  label: string,
+): number | null {
+  const value = raw[key]
+  if (value === undefined || value === null) return null
   return nonNegativeInteger(value, `${label}.${key}`)
 }
 
@@ -540,6 +588,54 @@ function readTask(value: unknown, index: number): AnviUiTask {
   }
 }
 
+function readSubagentProgress(value: unknown, label: string): AnviUiSubagentProgress | null {
+  if (value === undefined || value === null) return null
+  const raw = record(value, label)
+  let recentTools: string[] = []
+  const recentRaw = raw.recentTools
+  if (recentRaw !== undefined) {
+    if (!Array.isArray(recentRaw)) throw invalid(`${label}.recentTools must be an array`)
+    if (recentRaw.length > MAX_PARSE_SUBAGENT_RECENT_TOOLS) {
+      throw invalid(`${label}.recentTools exceeds ${MAX_PARSE_SUBAGENT_RECENT_TOOLS} entries`)
+    }
+    recentTools = recentRaw.map((entry, at) => {
+      if (typeof entry !== 'string') throw invalid(`${label}.recentTools[${at}] must be a string`)
+      return boundedText(entry, `${label}.recentTools[${at}]`, 128)
+    })
+  }
+  return {
+    toolCount: optionalNullableNonNegative(raw, 'toolCount', label),
+    turnCount: optionalNullableNonNegative(raw, 'turnCount', label),
+    currentTool: optionalString(raw, 'currentTool', label, 128),
+    activityState: optionalString(raw, 'activityState', label, 64),
+    recentTools,
+    observedAt: optionalNullableNonNegative(raw, 'observedAt', label),
+  }
+}
+
+function readSubagent(value: unknown, index: number): AnviUiSubagent {
+  const label = `subagents[${index}]`
+  const raw = record(value, label)
+  const agentId = requiredString(raw, 'agentId', label, MAX_ID_CHARS)
+  if (!agentId) throw invalid(`${label}.agentId must not be empty`)
+  return {
+    agentId,
+    role: requiredString(raw, 'role', label, 64),
+    nativeRole: requiredString(raw, 'nativeRole', label, 64),
+    goalSummary: optionalStringDefault(raw, 'goalSummary', label, '', MAX_SUMMARY_CHARS),
+    state: requiredString(raw, 'state', label, 64),
+    runId: optionalString(raw, 'runId', label, MAX_ID_CHARS),
+    createdAt: optionalNonNegativeDefault(raw, 'createdAt', label, 0),
+    updatedAt: optionalNonNegativeDefault(raw, 'updatedAt', label, 0),
+    resultSummary: optionalString(raw, 'resultSummary', label, MAX_SUMMARY_CHARS),
+    error: optionalString(raw, 'error', label, MAX_SUMMARY_CHARS),
+    nativeState: optionalString(raw, 'nativeState', label, 64),
+    model: optionalString(raw, 'model', label, MAX_ID_CHARS),
+    progress: readSubagentProgress(raw.progress, `${label}.progress`),
+    nativeObserved: optionalBooleanDefault(raw, 'nativeObserved', label, false),
+  }
+}
+
 function readSupervisorAction(value: unknown, index: number): AnviUiSupervisorAction {
   const label = `supervisorActions[${index}]`
   const raw = record(value, label)
@@ -572,6 +668,14 @@ export function parseAnviUiSnapshot(value: unknown): AnviUiSnapshot {
     auditSkipped: optionalNonNegativeDefault(raw, 'auditSkipped', 'snapshot', 0),
     browser: readBrowser(raw.browser),
     tasks: boundedArray<AnviUiTask>(raw, 'tasks', 'snapshot', MAX_PARSE_TASKS, readTask),
+    subagents: boundedArray<AnviUiSubagent>(
+      raw,
+      'subagents',
+      'snapshot',
+      MAX_PARSE_SUBAGENTS,
+      readSubagent,
+    ),
+    subagentsAvailable: raw.subagents !== undefined,
     files: boundedArray<AnviUiFile>(raw, 'files', 'snapshot', MAX_PARSE_FILES, readFile),
     supervisorActions: boundedArray<AnviUiSupervisorAction>(
       raw,

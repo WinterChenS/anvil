@@ -99,9 +99,65 @@ function anviSnapshot(overrides: Record<string, unknown> = {}) {
       { path: 'memory.md', bytes: 12, updatedAt: NOW + 1000 },
     ],
     supervisorActions: [],
+    subagents: [],
     truncated: false,
     hasMore: false,
     ...overrides,
+  }
+}
+
+function subagent(overrides: Record<string, unknown> = {}) {
+  return {
+    agentId: 'anvi-agent-1',
+    role: 'researcher',
+    nativeRole: 'scout',
+    goalSummary: '调研竞品定价',
+    state: 'running',
+    runId: 'run-live',
+    createdAt: NOW,
+    updatedAt: NOW + 150,
+    resultSummary: null,
+    error: null,
+    nativeState: 'running',
+    model: 'fixture/deterministic-1',
+    progress: {
+      toolCount: 5,
+      turnCount: 3,
+      currentTool: 'grep',
+      activityState: 'working',
+      recentTools: ['read', 'grep'],
+      observedAt: NOW + 160,
+    },
+    nativeObserved: true,
+    ...overrides,
+  }
+}
+
+function subagentStatusEvent(
+  seq: number,
+  agentId: string,
+  status: string,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    seq,
+    kind: 'task_status',
+    agent: 'host',
+    at: NOW + seq * 10,
+    taskId: null,
+    sessionId: null,
+    summary: 'anvi_agent',
+    payload: {
+      kind: 'anvi_agent',
+      agentId,
+      status,
+      state: status,
+      goalSummary: '调研竞品定价',
+      updatedAt: NOW + seq * 10,
+      ...overrides,
+    },
+    untrusted: false,
+    redacted: true,
   }
 }
 
@@ -1053,6 +1109,228 @@ describe('audit and collaboration panel', () => {
   })
 })
 
+describe('subagent process view and auto-open', () => {
+  it('shows live subagent progress, process rows, result and error without raw ids', async () => {
+    const events = [
+      subagentStatusEvent(11, 'anvi-agent-1', 'running'),
+      subagentStatusEvent(12, 'anvi-agent-2', 'completed', {
+        goalSummary: '整理结论',
+        resultSummary: '三条结论已整理',
+      }),
+      {
+        seq: 13,
+        kind: 'agent_message',
+        agent: 'host',
+        at: NOW + 130,
+        taskId: null,
+        sessionId: null,
+        summary: '子代理结果（agentId=anvi-agent-2）：三条结论已整理',
+        payload: {
+          agentId: 'anvi-agent-2',
+          kind: 'reply',
+          summary: '子代理结果（agentId=anvi-agent-2）：三条结论已整理',
+        },
+        untrusted: false,
+        redacted: true,
+      },
+      subagentStatusEvent(14, 'anvi-agent-3', 'failed', {
+        goalSummary: '核对数据',
+        error: '子代理失败：超时',
+      }),
+    ]
+    installHost({
+      anvi: anviSnapshot({
+        events,
+        subagents: [
+          subagent(),
+          subagent({
+            agentId: 'anvi-agent-2',
+            role: 'worker',
+            nativeRole: 'reviewer',
+            goalSummary: '整理结论',
+            state: 'completed',
+            runId: 'run-done',
+            updatedAt: NOW + 200,
+            resultSummary: '三条结论已整理',
+            nativeState: 'completed',
+            progress: null,
+          }),
+          subagent({
+            agentId: 'anvi-agent-3',
+            role: 'worker',
+            nativeRole: 'reviewer',
+            goalSummary: '核对数据',
+            state: 'failed',
+            runId: 'run-fail',
+            updatedAt: NOW + 50,
+            error: '子代理失败：超时',
+            nativeState: null,
+            model: null,
+            progress: null,
+            nativeObserved: false,
+          }),
+        ],
+      }),
+    })
+    renderAt()
+    const sidebar = await screen.findByTestId('superbot-sidebar')
+    expect(screen.getByTestId('superbot-side-tab-agents')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByTestId('superbot-side-tab-agents-count')).toHaveTextContent('1')
+    const panel = await within(sidebar).findByTestId('superbot-side-agents')
+    expect(within(panel).getByTestId('superbot-agents-count')).toHaveTextContent(
+      '1 个运行中 · 共 3 个',
+    )
+
+    const list = within(panel).getByTestId('superbot-agents-list')
+    expect(Array.from(list.children).map((node) => node.getAttribute('data-testid'))).toEqual([
+      'superbot-agent-anvi-agent-1',
+      'superbot-agent-anvi-agent-2',
+      'superbot-agent-anvi-agent-3',
+    ])
+
+    const running = within(panel).getByTestId('superbot-agent-anvi-agent-1')
+    expect(running).toHaveAttribute('data-active', 'true')
+    expect(running).toHaveAttribute('data-status', 'running')
+    expect(within(panel).getByTestId('superbot-agent-status-anvi-agent-1')).toHaveTextContent('运行中')
+    expect(running).toHaveTextContent('调研')
+    expect(running).toHaveTextContent('原生角色 scout')
+    expect(within(panel).getByTestId('superbot-agent-model-anvi-agent-1')).toHaveTextContent(
+      'fixture/deterministic-1',
+    )
+    const progress = within(panel).getByTestId('superbot-agent-progress-anvi-agent-1')
+    expect(progress).toHaveTextContent('5 次工具调用 · 3 轮 · 工作中')
+    expect(progress).toHaveTextContent('当前工具：grep')
+    expect(progress).toHaveTextContent('最近工具：read · grep')
+    expect(within(panel).queryByTestId('superbot-agent-waiting-anvi-agent-1')).toBeNull()
+    expect(within(panel).getByTestId('superbot-agent-event-anvi-agent-1-11')).toHaveTextContent(
+      '运行中',
+    )
+    expect(within(panel).getByTestId('superbot-agent-event-anvi-agent-1-11')).toHaveTextContent(
+      '调研竞品定价',
+    )
+
+    const completed = within(panel).getByTestId('superbot-agent-anvi-agent-2')
+    expect(completed).toHaveAttribute('data-active', 'false')
+    expect(within(panel).getByTestId('superbot-agent-status-anvi-agent-2')).toHaveTextContent('已完成')
+    expect(within(panel).getByTestId('superbot-agent-result-anvi-agent-2')).toHaveTextContent(
+      '三条结论已整理',
+    )
+    expect(within(panel).getByTestId('superbot-agent-event-anvi-agent-2-12')).toHaveTextContent(
+      '已完成',
+    )
+    expect(within(panel).getByTestId('superbot-agent-event-anvi-agent-2-12')).toHaveTextContent(
+      '三条结论已整理',
+    )
+    expect(within(panel).queryByTestId('superbot-agent-event-anvi-agent-2-13')).toBeNull()
+
+    expect(within(panel).getByTestId('superbot-agent-status-anvi-agent-3')).toHaveTextContent('失败')
+    expect(within(panel).getByTestId('superbot-agent-error-anvi-agent-3')).toHaveTextContent(
+      '子代理失败：超时',
+    )
+    expect(within(panel).getByTestId('superbot-agent-event-anvi-agent-3-14')).toHaveTextContent('失败')
+    expect(panel.textContent ?? '').not.toContain('agentId=')
+  })
+
+  it('auto-opens the agents tab once per new active subagent and never on terminal-only rows', async () => {
+    const host = installHost({ anviPending: true })
+    renderAt()
+    await screen.findByTestId('superbot-page')
+    await waitFor(() => expect(host.listenerCount('anvil://anvi-changed')).toBeGreaterThan(0))
+    // Initial useAnviUi read + the refresh-triggered read both stay pending.
+    await waitFor(() => expect(host.anviCalls().length).toBe(2))
+    const refreshAnvi = async (next: unknown) => {
+      const before = host.anviCalls().length
+      await act(async () => {
+        host.triggerEvent('anvil://anvi-changed', {})
+      })
+      await waitFor(() => expect(host.anviCalls().length).toBe(before + 1))
+      await act(async () => {
+        host.resolveAnvi(next)
+      })
+    }
+
+    // Terminal-only history never opens the sidebar.
+    await act(async () => {
+      host.resolveAnvi(
+        anviSnapshot({
+          subagents: [
+            subagent({
+              agentId: 'anvi-agent-0',
+              state: 'completed',
+              nativeState: 'completed',
+              progress: null,
+              resultSummary: '旧结果',
+            }),
+          ],
+        }),
+      )
+    })
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+
+    // A new running subagent opens the sidebar on the agents tab with a badge.
+    await refreshAnvi(anviSnapshot({ subagents: [subagent()] }))
+    await screen.findByTestId('superbot-sidebar')
+    expect(screen.getByTestId('superbot-side-tab-agents')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByTestId('superbot-side-tab-agents-count')).toHaveTextContent('1')
+
+    // A manual tab change is not overridden by further snapshots for the same agent.
+    await userEvent.setup().click(screen.getByTestId('superbot-side-tab-goals'))
+    expect(screen.getByTestId('superbot-side-tab-goals')).toHaveAttribute('aria-selected', 'true')
+    await refreshAnvi(
+      anviSnapshot({ generatedAt: NOW + 1000, subagents: [subagent({ updatedAt: NOW + 400 })] }),
+    )
+    expect(screen.getByTestId('superbot-side-tab-goals')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByTestId('superbot-side-agents')).toBeNull()
+
+    // A manual collapse stays collapsed for the same agent id.
+    fireEvent.click(screen.getByTestId('superbot-sidebar-toggle'))
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+    await refreshAnvi(
+      anviSnapshot({ generatedAt: NOW + 2000, subagents: [subagent({ updatedAt: NOW + 500 })] }),
+    )
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+
+    // A second, newly active subagent opens the sidebar again on the agents tab.
+    await refreshAnvi(
+      anviSnapshot({
+        generatedAt: NOW + 3000,
+        subagents: [
+          subagent({ updatedAt: NOW + 500 }),
+          subagent({ agentId: 'anvi-agent-2', runId: 'run-live-2', goalSummary: '整理结论' }),
+        ],
+      }),
+    )
+    await screen.findByTestId('superbot-sidebar')
+    expect(screen.getByTestId('superbot-side-tab-agents')).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByTestId('superbot-side-tab-agents-count')).toHaveTextContent('2')
+  })
+
+  it('keeps an open browser pane and shows the agents tab once it closes', async () => {
+    const host = installHost({ anviPending: true })
+    renderAt()
+    await screen.findByTestId('superbot-page')
+    await waitFor(() => expect(host.listenerCount('anvil://browser-show')).toBe(1))
+    await waitFor(() => expect(host.anviCalls().length).toBe(2))
+    await act(async () => {
+      host.triggerEvent('anvil://browser-show', {
+        url: 'https://example.test/page',
+        tabId: 'tab-9',
+      })
+    })
+    await screen.findByTestId('superbot-browser-pane')
+    await act(async () => {
+      host.resolveAnvi(anviSnapshot({ subagents: [subagent()] }))
+    })
+    // The auto-open never closes or replaces the browser pane.
+    expect(screen.getByTestId('superbot-browser-pane')).toBeInTheDocument()
+    expect(screen.queryByTestId('superbot-sidebar')).toBeNull()
+    fireEvent.click(screen.getByTestId('superbot-browser-close'))
+    const sidebar = await screen.findByTestId('superbot-sidebar')
+    expect(screen.getByTestId('superbot-side-tab-agents')).toHaveAttribute('aria-selected', 'true')
+    expect(within(sidebar).getByTestId('superbot-side-agents')).toBeInTheDocument()
+  })
+})
+
 describe('sidebar tabs, refresh lifecycle and privacy', () => {
   it('exposes workspace/audit as accessible tabs and moves to them with arrow keys', async () => {
     installHost({ anvi: anviSnapshot() })
@@ -1070,6 +1348,11 @@ describe('sidebar tabs, refresh lifecycle and privacy', () => {
     expect(await screen.findByTestId('superbot-side-workspace')).toBeInTheDocument()
     const panel = sidebar.querySelector('[role="tabpanel"]')
     expect(panel).toHaveAttribute('aria-labelledby', 'sb-side-tab-workspace')
+    await user.keyboard('{ArrowRight}')
+    const agentsTab = screen.getByTestId('superbot-side-tab-agents')
+    expect(agentsTab).toHaveAttribute('aria-selected', 'true')
+    expect(agentsTab).toHaveFocus()
+    expect(await screen.findByTestId('superbot-side-agents')).toBeInTheDocument()
     await user.keyboard('{ArrowRight}')
     expect(screen.getByTestId('superbot-side-tab-audit')).toHaveAttribute('aria-selected', 'true')
     expect(await screen.findByTestId('superbot-side-audit')).toBeInTheDocument()

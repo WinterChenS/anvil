@@ -582,7 +582,7 @@ describe('snapshot goals parsing', () => {
 })
 
 describe('functional right sidebar', () => {
-  it('renders seven pill tabs, loads real schedules with viewer offset and navigates to /schedules', async () => {
+  it('renders eight pill tabs, loads real schedules with viewer offset and navigates to /schedules', async () => {
     const host = installHost({
       snapshot: baseSnapshot(),
       schedules: scheduleView([
@@ -604,6 +604,7 @@ describe('functional right sidebar', () => {
       'persona',
       'memory',
       'workspace',
+      'agents',
       'audit',
     ])
     expect(screen.getByTestId('superbot-side-tab-goals')).toHaveTextContent('目标')
@@ -613,7 +614,9 @@ describe('functional right sidebar', () => {
     expect(screen.getByTestId('superbot-side-tab-persona')).toHaveTextContent('人设')
     expect(screen.getByTestId('superbot-side-tab-memory')).toHaveTextContent('记忆')
     expect(screen.getByTestId('superbot-side-tab-workspace')).toHaveTextContent('工作区')
+    expect(screen.getByTestId('superbot-side-tab-agents')).toHaveTextContent('子代理')
     expect(screen.getByTestId('superbot-side-tab-audit')).toHaveTextContent('协作记录')
+    expect(screen.queryByTestId('superbot-side-tab-agents-count')).toBeNull()
     expect(screen.queryByText('收件箱')).toBeNull()
     expect(screen.getByTestId('superbot-layout')).toHaveClass('has-side')
     expect(screen.getByTestId('superbot-layout')).toHaveAttribute('data-sidebar', 'open')
@@ -1165,6 +1168,7 @@ describe('persisted approval selection and browser replacement', () => {
     expect(sidebar).toHaveTextContent('Approvals')
     expect(sidebar).toHaveTextContent('Persona')
     expect(sidebar).toHaveTextContent('Memory')
+    expect(sidebar).toHaveTextContent('Subagents')
     expect(sidebar.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
     expect(await screen.findByTestId('superbot-schedule-sc-en')).toHaveTextContent('Standup reminder')
     await user.click(screen.getByTestId('superbot-side-tab-goals'))
@@ -1191,6 +1195,11 @@ describe('persisted approval selection and browser replacement', () => {
     expect(within(memory).getByTestId('superbot-memory-edit-mem-en')).toHaveTextContent('Edit')
     expect(within(memory).getByTestId('superbot-memory-delete-mem-en')).toHaveTextContent('Delete')
     expect(memory.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
+    await user.click(screen.getByTestId('superbot-side-tab-agents'))
+    expect(await screen.findByTestId('superbot-agents-unavailable')).toHaveTextContent(
+      'This host version does not report subagent process data yet.',
+    )
+    expect(screen.getByTestId('superbot-side-agents').textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
     expect(screen.getByTestId('superbot-sidebar-toggle')).toHaveTextContent('Hide sidebar')
   })
 })

@@ -4469,3 +4469,85 @@ body.is-resizing-rail * {
     gap: 0;
   }
 }
+
+/* Subagent process view (right sidebar `子代理` tab). */
+.sb-side-tab > .sb-side-tab-count {
+  flex: none;
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: var(--r-full);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-2xs);
+  font-weight: 650;
+  line-height: 1.4;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.sb-goal-badge.is-running,
+.sb-goal-badge.is-starting,
+.sb-goal-badge.is-pending {
+  border-color: color-mix(in oklab, var(--accent) 35%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.sb-goal-badge.is-failed,
+.sb-goal-badge.is-interrupted,
+.sb-goal-badge.is-timed_out {
+  border-color: color-mix(in oklab, var(--danger) 35%, var(--border));
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.sb-goal-badge.is-stopped,
+.sb-goal-badge.is-cancelled {
+  border-color: color-mix(in oklab, var(--warn) 35%, var(--border));
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.sb-agent-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-md);
+  background: color-mix(in oklab, var(--fg) 3%, transparent);
+}
+
+.sb-agent-error {
+  color: var(--danger);
+}
+
+.sb-agent-process {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0 0 0 var(--space-3);
+  border-left: 2px solid var(--border);
+  list-style: none;
+}
+
+.sb-agent-process-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--text-2xs);
+  line-height: 1.45;
+}
+
+.sb-agent-process-label {
+  flex: none;
+  color: var(--fg-2);
+  font-weight: 600;
+}
+
+.sb-agent-process-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

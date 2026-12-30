@@ -17,7 +17,13 @@ import {
   emptyAnviUiPlanProgress,
   sendAnviUiCommand,
 } from './anviClient'
-import type { AnviUiFile, AnviUiSnapshot, AnviUiWorkspace } from './anviClient'
+import type {
+  AnviUiEvent,
+  AnviUiFile,
+  AnviUiSnapshot,
+  AnviUiSubagent,
+  AnviUiWorkspace,
+} from './anviClient'
 import type { AnviUiReadFailure } from './useAnviUi'
 import {
   collabEventDetailRows,
@@ -49,6 +55,68 @@ const MAX_PANEL_EVENTS = 50
 const MAX_PANEL_AUDIT = 50
 const MAX_PANEL_ACTIONS = 12
 const MAX_ERROR_CHARS = 200
+const MAX_AGENT_TITLE_CHARS = 140
+const MAX_AGENT_TEXT_CHARS = 280
+const MAX_AGENT_TOOL_CHARS = 64
+const MAX_PROCESS_ROWS = 6
+const MAX_PROCESS_TEXT_CHARS = 220
+
+const AGENT_STATUS_KEYS: Record<string, MessageKey> = {
+  starting: 'superbot.agents.status.starting',
+  running: 'superbot.agents.status.running',
+  pending: 'superbot.agents.status.pending',
+  completed: 'superbot.agents.status.completed',
+  failed: 'superbot.agents.status.failed',
+  stopped: 'superbot.agents.status.stopped',
+  interrupted: 'superbot.agents.status.interrupted',
+  cancelled: 'superbot.agents.status.cancelled',
+  timed_out: 'superbot.agents.status.timed_out',
+  unknown: 'superbot.agents.status.unknown',
+}
+
+const AGENT_ROLE_KEYS: Record<string, MessageKey> = {
+  researcher: 'superbot.agents.role.researcher',
+  worker: 'superbot.agents.role.worker',
+}
+
+const AGENT_ACTIVITY_KEYS: Record<string, MessageKey> = {
+  working: 'superbot.agents.activity.working',
+  waiting: 'superbot.agents.activity.waiting',
+  thinking: 'superbot.agents.activity.thinking',
+  idle: 'superbot.agents.activity.idle',
+}
+
+/** States that end a subagent run; an active row is anything else. */
+const TERMINAL_AGENT_STATES = new Set([
+  'completed',
+  'failed',
+  'stopped',
+  'interrupted',
+  'cancelled',
+  'timed_out',
+])
+
+/**
+ * Effective display status for one subagent row: a terminal persisted state
+ * wins, otherwise a terminal native lifecycle state wins, otherwise the
+ * persisted state (so a stale `running` record never hides a terminal run).
+ */
+export function anviSubagentStatus(agent: AnviUiSubagent): string {
+  if (TERMINAL_AGENT_STATES.has(agent.state)) return agent.state
+  if (agent.nativeState && TERMINAL_AGENT_STATES.has(agent.nativeState)) {
+    return agent.nativeState
+  }
+  return agent.state
+}
+
+export function anviSubagentActive(agent: AnviUiSubagent): boolean {
+  const status = anviSubagentStatus(agent)
+  return status === 'starting' || status === 'running' || status === 'pending'
+}
+
+export function anviSubagentActiveCount(subagents: AnviUiSubagent[]): number {
+  return subagents.filter(anviSubagentActive).length
+}
 
 const PLAN_STEP_STATUS_KEYS: Record<string, MessageKey> = {
   todo: 'superbot.anvi.plan.step.todo',
@@ -143,6 +211,81 @@ function formatBytes(bytes: number): string {
 function statusLabel(t: Translate, keys: Record<string, MessageKey>, raw: string): string {
   const key = keys[raw]
   return key ? t(key) : raw
+}
+
+function subagentStatusLabel(t: Translate, raw: string): string {
+  const key = AGENT_STATUS_KEYS[raw]
+  return key ? t(key) : t('superbot.agents.status.unknown')
+}
+
+interface SubagentProcessRow {
+  seq: number
+  label: string
+  text: string
+  at: number
+}
+
+/**
+ * Process rows for one subagent come from the host-written `task_status`
+ * events whose bounded payload marks `kind: "anvi_agent"` and the agent id.
+ * Only status, goal and bounded result/error text are shown; raw internal ids
+ * from message bodies are never rendered.
+ */
+function subagentProcessRows(
+  agent: AnviUiSubagent,
+  events: AnviUiEvent[],
+  t: Translate,
+): SubagentProcessRow[] {
+  const rows: SubagentProcessRow[] = []
+  for (const event of events) {
+    const payload = event.payload
+    if (payload.kind !== 'anvi_agent' || payload.agentId !== agent.agentId) continue
+    const status = typeof payload.status === 'string' ? payload.status : ''
+    const textSource = [payload.resultSummary, payload.error, payload.goalSummary].find(
+      (value): value is string => typeof value === 'string' && value.trim() !== '',
+    )
+    rows.push({
+      seq: event.seq,
+      label: subagentStatusLabel(t, status || agent.state),
+      text: clip(textSource ?? '', MAX_PROCESS_TEXT_CHARS),
+      at: event.at,
+    })
+  }
+  return rows.slice(-MAX_PROCESS_ROWS)
+}
+
+/** Bounded live progress lines from native model evidence; never raw output. */
+function subagentProgressLines(agent: AnviUiSubagent, t: Translate): string[] {
+  const progress = agent.progress
+  if (!progress) return []
+  const lines: string[] = []
+  const counts: string[] = []
+  if (progress.toolCount !== null) {
+    counts.push(t('superbot.agents.progress.tools', { count: progress.toolCount }))
+  }
+  if (progress.turnCount !== null) {
+    counts.push(t('superbot.agents.progress.turns', { count: progress.turnCount }))
+  }
+  const activityKey = progress.activityState ? AGENT_ACTIVITY_KEYS[progress.activityState] : undefined
+  if (activityKey) counts.push(t(activityKey))
+  if (counts.length > 0) lines.push(counts.join(' · '))
+  if (progress.currentTool) {
+    lines.push(
+      t('superbot.agents.progress.currentTool', {
+        tool: clip(progress.currentTool, MAX_AGENT_TOOL_CHARS),
+      }),
+    )
+  }
+  if (progress.recentTools.length > 0) {
+    lines.push(
+      t('superbot.agents.progress.recentTools', {
+        tools: progress.recentTools
+          .map((tool) => clip(tool, MAX_AGENT_TOOL_CHARS))
+          .join(' · '),
+      }),
+    )
+  }
+  return lines
 }
 
 function PanelState({
@@ -971,6 +1114,199 @@ export function AnviAuditPanel({
           <Icon name="chevron" size={12} />
         </button>
       </div>
+    </div>
+  )
+}
+
+/**
+ * Right-sidebar subagent process view: persisted `agents.json` rows merged
+ * with the live native lifecycle status/progress from `anvi_ui_snapshot`
+ * (`subagents`), plus the bounded `task_status` process rows from the same
+ * snapshot's events. Older hosts without the field show an honest unavailable
+ * state instead of crashing.
+ */
+export function AnviAgentsPanel({
+  snapshot,
+  loading,
+  error,
+  language,
+  t,
+  onRefresh,
+}: PanelBaseProps) {
+  const subagents = snapshot.subagents
+  const activeCount = anviSubagentActiveCount(subagents)
+  const ordered = [...subagents].sort((left, right) => {
+    const active = Number(anviSubagentActive(right)) - Number(anviSubagentActive(left))
+    if (active !== 0) return active
+    return right.updatedAt - left.updatedAt || right.createdAt - left.createdAt
+  })
+  return (
+    <div className="sb-side-panel sb-anvi-panel" data-testid="superbot-side-agents">
+      <PanelState
+        error={error}
+        errorKey="superbot.agents.error"
+        loading={loading}
+        snapshot={snapshot}
+        onRefresh={onRefresh}
+        t={t}
+      />
+      <div className="sb-anvi-section-head">
+        <h3 className="sb-anvi-section-title">{t('superbot.side.tab.agents')}</h3>
+        <button
+          type="button"
+          className="sb-btn sb-btn-sm"
+          data-testid="superbot-agents-refresh"
+          aria-label={t('superbot.retry')}
+          onClick={onRefresh}
+        >
+          <Icon name="refresh" size={12} />
+          <span>{t('superbot.retry')}</span>
+        </button>
+      </div>
+      {!snapshot.subagentsAvailable && !error && !(loading && snapshot.generatedAt === 0) ? (
+        <p className="sb-side-empty" data-testid="superbot-agents-unavailable">
+          {t('superbot.agents.unavailable')}
+        </p>
+      ) : null}
+      {snapshot.subagentsAvailable ? (
+        <>
+          <p className="sb-side-summary" data-testid="superbot-agents-count">
+            {t('superbot.agents.count', { active: activeCount, total: subagents.length })}
+          </p>
+          {ordered.length === 0 ? (
+            <p className="sb-side-empty" data-testid="superbot-agents-empty">
+              {t('superbot.agents.empty')}
+            </p>
+          ) : (
+            <ul className="sb-side-list" data-testid="superbot-agents-list">
+              {ordered.map((agent) => {
+                const status = anviSubagentStatus(agent)
+                const active = anviSubagentActive(agent)
+                const roleKey = AGENT_ROLE_KEYS[agent.role]
+                const roleLabel = roleKey ? t(roleKey) : t('superbot.agents.role.other')
+                const progressLines = subagentProgressLines(agent, t)
+                const processRows = subagentProcessRows(agent, snapshot.events, t)
+                const updated = formatMoment(agent.updatedAt, language)
+                const title = clip(
+                  agent.goalSummary.trim() || t('superbot.agents.untitled'),
+                  MAX_AGENT_TITLE_CHARS,
+                )
+                return (
+                  <li
+                    key={agent.agentId}
+                    className="sb-side-item sb-agent-row"
+                    data-testid={`superbot-agent-${agent.agentId}`}
+                    data-status={status}
+                    data-active={active ? 'true' : 'false'}
+                  >
+                    <span className="sb-side-item-icon" aria-hidden="true">
+                      <Icon name="bot" size={14} />
+                    </span>
+                    <div className="sb-side-item-copy">
+                      <div className="sb-goal-head">
+                        <p className="sb-side-item-title">{title}</p>
+                        <span
+                          className={`sb-goal-badge is-${status}`}
+                          data-testid={`superbot-agent-status-${agent.agentId}`}
+                        >
+                          {subagentStatusLabel(t, status)}
+                        </span>
+                      </div>
+                      <p
+                        className="sb-side-item-meta"
+                        data-testid={`superbot-agent-meta-${agent.agentId}`}
+                      >
+                        <span>{roleLabel}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {t('superbot.agents.nativeRole', { role: agent.nativeRole })}
+                        </span>
+                        {agent.model ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <span data-testid={`superbot-agent-model-${agent.agentId}`}>
+                              {agent.model}
+                            </span>
+                          </>
+                        ) : null}
+                        {updated ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <time dateTime={new Date(agent.updatedAt).toISOString()}>
+                              {t('superbot.agents.updated', { time: updated })}
+                            </time>
+                          </>
+                        ) : null}
+                      </p>
+                      {progressLines.length > 0 ? (
+                        <div
+                          className="sb-agent-progress"
+                          data-testid={`superbot-agent-progress-${agent.agentId}`}
+                        >
+                          {progressLines.map((line) => (
+                            <p key={line} className="sb-side-item-meta">
+                              {line}
+                            </p>
+                          ))}
+                        </div>
+                      ) : active ? (
+                        <p
+                          className="sb-side-item-meta"
+                          data-testid={`superbot-agent-waiting-${agent.agentId}`}
+                        >
+                          {t('superbot.agents.progress.waiting')}
+                        </p>
+                      ) : null}
+                      {agent.resultSummary ? (
+                        <p
+                          className="sb-side-item-text sb-agent-result"
+                          data-testid={`superbot-agent-result-${agent.agentId}`}
+                        >
+                          {clip(agent.resultSummary, MAX_AGENT_TEXT_CHARS)}
+                        </p>
+                      ) : null}
+                      {agent.error ? (
+                        <p
+                          className="sb-side-item-text sb-agent-error"
+                          role="status"
+                          data-testid={`superbot-agent-error-${agent.agentId}`}
+                        >
+                          {clip(agent.error, MAX_AGENT_TEXT_CHARS)}
+                        </p>
+                      ) : null}
+                      {processRows.length > 0 ? (
+                        <ol
+                          className="sb-agent-process"
+                          data-testid={`superbot-agent-process-${agent.agentId}`}
+                        >
+                          {processRows.map((row) => {
+                            const clock = formatMoment(row.at, language)
+                            return (
+                              <li
+                                key={row.seq}
+                                className="sb-agent-process-row"
+                                data-testid={`superbot-agent-event-${agent.agentId}-${row.seq}`}
+                              >
+                                <span className="sb-agent-process-label">{row.label}</span>
+                                {row.text ? (
+                                  <span className="sb-agent-process-text">{row.text}</span>
+                                ) : null}
+                                {clock ? (
+                                  <time dateTime={new Date(row.at).toISOString()}>{clock}</time>
+                                ) : null}
+                              </li>
+                            )
+                          })}
+                        </ol>
+                      ) : null}
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </>
+      ) : null}
     </div>
   )
 }

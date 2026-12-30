@@ -92,6 +92,33 @@ const PLAN = {
 
 const PLAN_PROGRESS = { total: 2, done: 1, doing: 0, todo: 1, blocked: 0, skipped: 0, percent: 50 }
 
+function subagent(overrides: Record<string, unknown> = {}) {
+  return {
+    agentId: 'anvi-agent-1',
+    role: 'researcher',
+    nativeRole: 'scout',
+    goalSummary: '调研竞品定价',
+    state: 'running',
+    runId: 'run-1',
+    createdAt: 900,
+    updatedAt: 980,
+    resultSummary: null,
+    error: null,
+    nativeState: 'running',
+    model: 'fixture/deterministic-1',
+    progress: {
+      toolCount: 3,
+      turnCount: 2,
+      currentTool: 'grep',
+      activityState: 'working',
+      recentTools: ['read', 'grep'],
+      observedAt: 990,
+    },
+    nativeObserved: true,
+    ...overrides,
+  }
+}
+
 function snapshot() {
   return {
     generatedAt: 1000,
@@ -173,6 +200,7 @@ function snapshot() {
         updatedAt: 950,
       },
     ],
+    subagents: [subagent()],
     files: [{ path: 'notes/plan.md', bytes: 12, updatedAt: 950 }],
     supervisorActions: [
       { seq: 2, kind: 'ask_user_for_credentials', summary: 'https://example.test' },
@@ -234,6 +262,29 @@ describe('parseAnviUiSnapshot', () => {
     expect(parsed.supervisorActions).toEqual([
       { seq: 2, kind: 'ask_user_for_credentials', summary: 'https://example.test' },
     ])
+    expect(parsed.subagentsAvailable).toBe(true)
+    expect(parsed.subagents).toHaveLength(1)
+    expect(parsed.subagents[0]).toMatchObject({
+      agentId: 'anvi-agent-1',
+      role: 'researcher',
+      nativeRole: 'scout',
+      goalSummary: '调研竞品定价',
+      state: 'running',
+      runId: 'run-1',
+      resultSummary: null,
+      error: null,
+      nativeState: 'running',
+      model: 'fixture/deterministic-1',
+      nativeObserved: true,
+    })
+    expect(parsed.subagents[0].progress).toEqual({
+      toolCount: 3,
+      turnCount: 2,
+      currentTool: 'grep',
+      activityState: 'working',
+      recentTools: ['read', 'grep'],
+      observedAt: 990,
+    })
     expect(parsed.truncated).toBe(false)
     expect(parsed.hasMore).toBe(false)
   })
@@ -245,6 +296,8 @@ describe('parseAnviUiSnapshot', () => {
     expect(parsed.audit).toEqual([])
     expect(parsed.files).toEqual([])
     expect(parsed.tasks).toEqual([])
+    expect(parsed.subagents).toEqual([])
+    expect(parsed.subagentsAvailable).toBe(false)
     expect(parsed.supervisorActions).toEqual([])
     expect(parsed.browser).toBeNull()
     expect(parsed.workspace).toBeNull()
@@ -252,6 +305,40 @@ describe('parseAnviUiSnapshot', () => {
     expect(parsed.latestEventSeq).toBe(0)
     expect(parsed.truncated).toBe(false)
     expect(parsed.hasMore).toBe(false)
+  })
+
+  it('tolerates minimal subagent rows and null progress', () => {
+    const parsed = parseAnviUiSnapshot({
+      initialized: true,
+      subagents: [
+        {
+          agentId: 'anvi-agent-2',
+          role: 'worker',
+          nativeRole: 'reviewer',
+          state: 'starting',
+          progress: null,
+        },
+      ],
+    })
+    expect(parsed.subagentsAvailable).toBe(true)
+    expect(parsed.subagents).toEqual([
+      {
+        agentId: 'anvi-agent-2',
+        role: 'worker',
+        nativeRole: 'reviewer',
+        goalSummary: '',
+        state: 'starting',
+        runId: null,
+        createdAt: 0,
+        updatedAt: 0,
+        resultSummary: null,
+        error: null,
+        nativeState: null,
+        model: null,
+        progress: null,
+        nativeObserved: false,
+      },
+    ])
   })
 
   it('rejects malformed present fields instead of trusting the object', () => {
@@ -296,6 +383,25 @@ describe('parseAnviUiSnapshot', () => {
       [{ ...base, workspace: { ...base.workspace, skills: [{ path: 'x' }] } }, /skills\[0\]\.name/],
       [{ ...base, supervisorActions: [{ seq: 1, kind: 9 }] }, /supervisorActions\[0\]\.kind/],
       [{ ...base, workspaceError: 4 }, /snapshot\.workspaceError/],
+      [{ ...base, subagents: 'none' }, /snapshot\.subagents must be an array/],
+      [
+        { ...base, subagents: Array.from({ length: 33 }, () => subagent()) },
+        /snapshot\.subagents exceeds 32 entries/,
+      ],
+      [{ ...base, subagents: [subagent({ agentId: '' })] }, /subagents\[0\]\.agentId/],
+      [{ ...base, subagents: [subagent({ state: 7 })] }, /subagents\[0\]\.state/],
+      [
+        { ...base, subagents: [subagent({ progress: { currentTool: 7 } })] },
+        /subagents\[0\]\.progress\.currentTool/,
+      ],
+      [
+        { ...base, subagents: [subagent({ progress: { toolCount: -1 } })] },
+        /subagents\[0\]\.progress\.toolCount/,
+      ],
+      [
+        { ...base, subagents: [subagent({ progress: { recentTools: [1] } })] },
+        /subagents\[0\]\.progress\.recentTools\[0\]/,
+      ],
     ]
     for (const [input, pattern] of cases) {
       expect(() => parseAnviUiSnapshot(input), JSON.stringify(input).slice(0, 120)).toThrow(pattern)

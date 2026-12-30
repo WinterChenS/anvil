@@ -1,12 +1,13 @@
 // The right-side utility sidebar for /superbot.
 //
-// Seven pill tabs over real host data: long-term goals (snapshot `goals`),
+// Eight pill tabs over real host data: long-term goals (snapshot `goals`),
 // scheduled tasks (`schedule_overview`), persisted approval decision history
 // (snapshot `approvalHistory`), read-only persona/runtime facts (snapshot +
 // bundled Pi status + model catalog), memory (`memory_overview`), the trusted
 // Anvi workspace (workspace files / plan / skills / browser session from
-// `anvi_ui_snapshot`) and the collaboration + audit log (`anvi_ui_snapshot`
-// events and `audit.jsonl` entries). Schedules and persona only read; memory
+// `anvi_ui_snapshot`), the live subagent process view (`anvi_ui_snapshot`
+// `subagents` + agent process events) and the collaboration + audit log
+// (`anvi_ui_snapshot` events and `audit.jsonl` entries). Schedules and persona only read; memory
 // rows can be edited, deleted or promoted through the host memory commands the
 // settings page already uses, and goals pause, resume, complete, delete or
 // toggle steps through the host `superbot_command` path. Every state update
@@ -49,7 +50,12 @@ import {
   type SuperbotGoalStepStatus,
   type SuperbotSnapshot,
 } from './client'
-import { AnviAuditPanel, AnviWorkspacePanel } from './AnviPanels'
+import {
+  AnviAgentsPanel,
+  AnviAuditPanel,
+  AnviWorkspacePanel,
+  anviSubagentActiveCount,
+} from './AnviPanels'
 import type { AnviUiReadState } from './useAnviUi'
 
 export type SidebarTab =
@@ -59,6 +65,7 @@ export type SidebarTab =
   | 'persona'
   | 'memory'
   | 'workspace'
+  | 'agents'
   | 'audit'
 
 /** Result of one sidebar-initiated host command; failures stay local to the panel. */
@@ -76,6 +83,7 @@ const TAB_ORDER: SidebarTab[] = [
   'persona',
   'memory',
   'workspace',
+  'agents',
   'audit',
 ]
 
@@ -86,6 +94,7 @@ const TAB_META: Array<{ id: SidebarTab; icon: string; labelKey: MessageKey }> = 
   { id: 'persona', icon: 'bot', labelKey: 'superbot.side.tab.persona' },
   { id: 'memory', icon: 'database', labelKey: 'superbot.side.tab.memory' },
   { id: 'workspace', icon: 'folder', labelKey: 'superbot.side.tab.workspace' },
+  { id: 'agents', icon: 'bot', labelKey: 'superbot.side.tab.agents' },
   { id: 'audit', icon: 'layers', labelKey: 'superbot.side.tab.audit' },
 ]
 
@@ -1263,6 +1272,7 @@ export default function SuperbotSidebar({
   }
 
   const active = TAB_META.find((entry) => entry.id === tab) ?? TAB_META[0]
+  const activeAgentCount = anviSubagentActiveCount(anvi.snapshot.subagents)
 
   return (
     <aside
@@ -1303,6 +1313,18 @@ export default function SuperbotSidebar({
             >
               <Icon name={entry.icon} size={13} />
               <span>{t(entry.labelKey)}</span>
+              {entry.id === 'agents' && activeAgentCount > 0 ? (
+                <span
+                  className="sb-side-tab-count"
+                  data-testid="superbot-side-tab-agents-count"
+                  aria-label={t('superbot.agents.count', {
+                    active: activeAgentCount,
+                    total: anvi.snapshot.subagents.length,
+                  })}
+                >
+                  {activeAgentCount}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -1363,6 +1385,16 @@ export default function SuperbotSidebar({
             onRefresh={onAnviRefresh}
             canOpenBrowser={snapshot.enabled}
             onOpenBrowser={onOpenBrowser}
+          />
+        ) : null}
+        {tab === 'agents' ? (
+          <AnviAgentsPanel
+            snapshot={anvi.snapshot}
+            loading={anvi.loading}
+            error={anvi.error}
+            language={language}
+            t={t}
+            onRefresh={onAnviRefresh}
           />
         ) : null}
         {tab === 'audit' ? (

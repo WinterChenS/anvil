@@ -1318,6 +1318,7 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.tab.approvals` | 批准记录 | Approvals |
 | `superbot.side.tab.persona` | 人设 | Persona |
 | `superbot.side.tab.memory` | 记忆 | Memory |
+| `superbot.side.tab.agents` | 子代理 | Subagents |
 | `superbot.side.collapse` | 隐藏侧栏 | Hide sidebar |
 | `superbot.side.expand` | 显示侧栏 | Show sidebar |
 | `superbot.side.close` | 收起侧栏 | Collapse sidebar |
@@ -1333,6 +1334,39 @@ Source baseline: prototype `assets/studio.js` `I18N` at commit `112fcae854b324d2
 | `superbot.side.approvals.decision.approved` | 已批准 | Approved |
 | `superbot.side.approvals.decision.rejected` | 已拒绝 | Rejected |
 | `superbot.side.approvals.decision.expired` | 已过期 | Expired |
+| `superbot.agents.error` | 读取子代理进程失败：{message} | Could not read the subagent process: {message} |
+| `superbot.agents.unavailable` | 当前宿主还没有提供子代理进程数据，暂时看不到进度。 | This host version does not report subagent process data yet. |
+| `superbot.agents.empty` | 还没有子代理任务。你交代实质性任务后，Anvi 会安排异步子代理，进度会显示在这里。 | No subagent tasks yet. When you hand Anvi substantive work, it delegates to async subagents and their progress shows here. |
+| `superbot.agents.count` | {active} 个运行中 · 共 {total} 个 | {active} running · {total} total |
+| `superbot.agents.untitled` | 未命名子代理任务 | Untitled subagent task |
+| `superbot.agents.updated` | 更新于 {time} | Updated {time} |
+| `superbot.agents.nativeRole` | 原生角色 {role} | Native role {role} |
+| `superbot.agents.role.researcher` | 调研 | Research |
+| `superbot.agents.role.worker` | 处理 | Work |
+| `superbot.agents.role.other` | 子代理 | Subagent |
+| `superbot.agents.progress.tools` | {count} 次工具调用 | {count} tool calls |
+| `superbot.agents.progress.turns` | {count} 轮 | {count} turns |
+| `superbot.agents.progress.currentTool` | 当前工具：{tool} | Current tool: {tool} |
+| `superbot.agents.progress.recentTools` | 最近工具：{tools} | Recent tools: {tools} |
+| `superbot.agents.progress.waiting` | 等待子代理返回进展… | Waiting for subagent progress… |
+| `superbot.agents.result` | 结果 | Result |
+| `superbot.agents.errorLabel` | 失败原因 | Error |
+| `superbot.agents.process` | 过程 | Process |
+| `superbot.agents.processEmpty` | 还没有过程记录。 | No process records yet. |
+| `superbot.agents.status.starting` | 准备中 | Starting |
+| `superbot.agents.status.running` | 运行中 | Running |
+| `superbot.agents.status.pending` | 排队中 | Queued |
+| `superbot.agents.status.completed` | 已完成 | Completed |
+| `superbot.agents.status.failed` | 失败 | Failed |
+| `superbot.agents.status.stopped` | 已停止 | Stopped |
+| `superbot.agents.status.interrupted` | 已中断 | Interrupted |
+| `superbot.agents.status.cancelled` | 已取消 | Cancelled |
+| `superbot.agents.status.timed_out` | 已超时 | Timed out |
+| `superbot.agents.status.unknown` | 状态未知 | Unknown state |
+| `superbot.agents.activity.working` | 工作中 | Working |
+| `superbot.agents.activity.waiting` | 等待中 | Waiting |
+| `superbot.agents.activity.thinking` | 思考中 | Thinking |
+| `superbot.agents.activity.idle` | 空闲 | Idle |
 | `superbot.side.persona.identityNote` | 本机常驻协调者，拥有独立时间线；每次操作都由宿主校验，写入需经本机确认。 | Local persistent coordinator with its own timeline; every action is host-validated and writes need local confirmation. |
 | `superbot.side.persona.status` | 运行状态 | Status |
 | `superbot.side.persona.proactive` | 主动跟进 | Proactive follow-ups |
