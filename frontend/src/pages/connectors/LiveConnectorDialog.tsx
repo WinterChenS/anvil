@@ -341,7 +341,8 @@ function FieldInput({
     placeholder: field.secret && stored
       ? t('connectors.form.secretStored')
       : field.placeholder,
-    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => onChange(event.target.value),
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
+      onChange(event.target.value),
   }
   return (
     <label className="cx-field">
@@ -362,6 +363,8 @@ function FieldInput({
         <input type="password" autoComplete="new-password" {...common} />
       ) : field.kind === 'number' ? (
         <input type="number" inputMode="numeric" {...common} />
+      ) : field.kind === 'textarea' ? (
+        <textarea className="mono" rows={8} spellCheck={false} {...common} />
       ) : (
         <input type="text" {...common} />
       )}

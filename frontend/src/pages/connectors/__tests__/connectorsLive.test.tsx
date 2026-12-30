@@ -355,3 +355,140 @@ describe('live connector localization', () => {
     expect(form.textContent).not.toMatch(/[\u4e00-\u9fff]/)
   })
 })
+
+describe('declarative HTTP connector form', () => {
+  const httpType: ConnectorType = {
+    id: 'HTTP',
+    name: 'HTTP 接口',
+    description: '声明式 HTTP',
+    capabilities: ['read', 'write'],
+    fields: [
+      { key: 'baseUrl', label: '接口地址（baseUrl）', hint: '', placeholder: 'https://api.example.com', kind: 'text', secret: false, required: true, options: [] },
+      {
+        key: 'authType',
+        label: '认证方式',
+        hint: '',
+        placeholder: '',
+        kind: 'select',
+        secret: false,
+        required: false,
+        options: [
+          { value: 'none', label: '无认证' },
+          { value: 'bearer', label: 'Bearer 令牌' },
+          { value: 'header', label: '自定义请求头' },
+          { value: 'basic', label: 'Basic 用户名与密码' },
+        ],
+      },
+      { key: 'token', label: '令牌 / 密码（token）', hint: '', placeholder: '', kind: 'password', secret: true, required: false, options: [] },
+      { key: 'tools', label: '工具定义（JSON 数组）', hint: '', placeholder: '[]', kind: 'textarea', secret: false, required: true, options: [] },
+    ],
+    tools: [],
+    count: 0,
+  }
+
+  function httpOverview(connectors: ConnectorRecord[]): ConnectorOverview {
+    return {
+      types: [httpType],
+      connectors,
+      stats: {
+        total: connectors.length,
+        connected: 0,
+        unverified: connectors.length,
+        failed: 0,
+        calls: 0,
+        failures: 0,
+        tools: 0,
+      },
+      activity: [],
+      updatedAt: '2026-11-15T00:00:00Z',
+    }
+  }
+
+  it('renders tools as a textarea and submits the HTTP draft', async () => {
+    const user = userEvent.setup()
+    const saves: Array<{ draft?: { kind?: string; name?: string; config?: Record<string, string> } }> = []
+    const toolsJson = '[{"name":"list_contacts","method":"GET","path":"/contacts","readOnly":true}]'
+    ;(window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__ = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        if (command === 'connectors_overview') return httpOverview([])
+        if (command === 'connector_save') {
+          saves.push(args as { draft?: { kind?: string; name?: string; config?: Record<string, string> } })
+          return httpOverview([
+            record({
+              id: 'cn-http',
+              kind: 'HTTP',
+              kindName: 'HTTP 接口',
+              name: 'Contacts',
+              state: 'declared',
+              probedAt: null,
+              config: { baseUrl: 'https://api.example.test', authType: 'bearer', token: '' },
+              secretsSet: ['token'],
+              capabilities: ['read', 'write'],
+              tools: [{ name: 'list_contacts', description: '列出联系人', write: false, calls: 0, failures: 0 }],
+              calls: 0,
+              failures: 0,
+              lastCallAt: null,
+            }),
+          ])
+        }
+        if (command === 'session_list') return { sessions: [], total: 0 }
+        if (command === 'session_projects') return []
+        return null
+      },
+    } as unknown as TauriInternals
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('connector-add-HTTP')).toBeInTheDocument())
+    await user.click(screen.getByTestId('connector-add-HTTP'))
+    const dialog = await screen.findByTestId('connector-dialog')
+    await user.type(within(dialog).getByTestId('connector-form-name'), 'Contacts')
+    await user.type(within(dialog).getByTestId('connector-field-baseUrl'), 'https://api.example.test')
+    await user.selectOptions(within(dialog).getByTestId('connector-field-authType'), 'bearer')
+    await user.type(within(dialog).getByTestId('connector-field-token'), 'tok-123')
+    const tools = within(dialog).getByTestId('connector-field-tools')
+    expect(tools.tagName).toBe('TEXTAREA')
+    await user.click(tools)
+    await user.paste(toolsJson)
+    expect(within(dialog).getByRole('option', { name: 'Bearer 令牌' })).toBeInTheDocument()
+    await user.click(within(dialog).getByTestId('connector-form-submit'))
+    await waitFor(() => expect(saves).toHaveLength(1))
+    expect(saves[0].draft).toMatchObject({
+      kind: 'HTTP',
+      name: 'Contacts',
+      config: {
+        baseUrl: 'https://api.example.test',
+        authType: 'bearer',
+        token: 'tok-123',
+        tools: toolsJson,
+      },
+    })
+  })
+
+  it('shows saved HTTP tools in the edit form and marks the stored token', async () => {
+    const user = userEvent.setup()
+    const toolsJson = '[{"name":"list_contacts","method":"GET","path":"/contacts","readOnly":true}]'
+    installHost(async () =>
+      httpOverview([
+        record({
+          id: 'cn-http-edit',
+          kind: 'HTTP',
+          kindName: 'HTTP 接口',
+          name: 'Contacts',
+          state: 'connected',
+          config: { baseUrl: 'https://api.example.test', authType: 'bearer', token: '', tools: toolsJson },
+          secretsSet: ['token'],
+          capabilities: ['read', 'write'],
+          tools: [{ name: 'list_contacts', description: '列出联系人', write: false, calls: 2, failures: 0 }],
+        }),
+      ]),
+    )
+    renderPage()
+    await waitFor(() => expect(screen.getByTestId('connector-action-cn-http-edit')).toBeInTheDocument())
+    await user.click(screen.getByTestId('connector-action-cn-http-edit'))
+    const detail = await screen.findByTestId('connector-dialog')
+    await user.click(within(detail).getByTestId('connector-edit'))
+    const form = await screen.findByTestId('connector-dialog')
+    expect((within(form).getByTestId('connector-field-tools') as HTMLTextAreaElement).value).toBe(toolsJson)
+    expect(within(form).getByTestId('connector-field-baseUrl')).toHaveValue('https://api.example.test')
+    expect(within(form).getByTestId('connector-field-token')).toHaveAttribute('placeholder', '留空表示不修改已保存的值')
+  })
+})

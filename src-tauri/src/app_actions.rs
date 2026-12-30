@@ -96,11 +96,18 @@ pub(crate) const ACTIONS: &[AppActionDef] = &[
     // Connectors
     action!("connector.types", Read, "{}", "列出连接器类型、字段与工具（不含凭据值）"),
     action!("connector.list", Read, "{}", "读取脱敏连接器概览与统计"),
+    action!("connector.presets", Read, "{}", "列出内置声明式 HTTP 连接器预设模板（不含凭据）"),
     action!(
         "connector.save",
         Write,
         "{id?,kind,name,config}",
         "新建或更新连接器草稿/凭据（secret 字段只写不读）"
+    ),
+    action!(
+        "connector.import_openapi",
+        Write,
+        "{name,document,baseUrl?,authType?,token?,username?,headerName?,headerValue?,probePath?}",
+        "把 OpenAPI 3 子集文档转换为声明式 HTTP 连接器并保存（secret 只写不读）"
     ),
     action!("connector.toggle", Write, "{id,enabled}", "启用或停用连接器"),
     action!("connector.probe", SensitiveWrite, "{id}", "真实探测连接器凭据与连通性"),
@@ -256,8 +263,17 @@ pub(crate) fn action_def(name: &str) -> Option<&'static AppActionDef> {
 
 /// Resolve the effective risk class for an action call. `connector.call`
 /// depends on the tool: read/list/search tools are Read, write/send tools are
-/// SensitiveWrite. Unknown tool names are not treated as read-only.
+/// SensitiveWrite. Declarative HTTP tools use their declared `readOnly` flag
+/// when the catalog row is available; unknown tool names fail closed.
 pub(crate) fn resolve_risk(name: &str, params: &Value) -> Option<RiskClass> {
+    resolve_risk_for(None, name, params)
+}
+
+pub(crate) fn resolve_risk_for(
+    catalog: Option<&CatalogState>,
+    name: &str,
+    params: &Value,
+) -> Option<RiskClass> {
     let def = action_def(name)?;
     if name == "connector.call" {
         let tool = params
@@ -267,6 +283,29 @@ pub(crate) fn resolve_risk(name: &str, params: &Value) -> Option<RiskClass> {
             .unwrap_or("");
         if tool.is_empty() {
             return Some(SensitiveWrite);
+        }
+        if let (Some(catalog), Some(connector_id)) = (
+            catalog,
+            params
+                .get("connector")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+        ) {
+            let row = catalog.with_service(|service| {
+                service
+                    .store()
+                    .connector(connector_id)
+                    .map_err(|error| error.to_wire())
+            });
+            if let Ok(Some(row)) = row {
+                if let Some(write) = crate::connectors::tool_write_flag(&row, tool) {
+                    return Some(if write { SensitiveWrite } else { Read });
+                }
+                if row.kind.eq_ignore_ascii_case("HTTP") {
+                    return Some(SensitiveWrite);
+                }
+            }
         }
         if crate::connectors::is_write_tool(tool) {
             return Some(SensitiveWrite);
@@ -339,7 +378,7 @@ pub(crate) fn dispatch_with_states(
     let Some(def) = action_def(action) else {
         return failure(action, "unknown_action", format!("unknown action: {action}"));
     };
-    let risk = resolve_risk(action, params).unwrap_or(def.risk);
+    let risk = resolve_risk_for(catalog, action, params).unwrap_or(def.risk);
     let is_read = risk == Read;
     match (mode, is_read) {
         (AppActionMode::Read, false) => {
@@ -358,7 +397,7 @@ pub(crate) fn dispatch_with_states(
         }
         _ => {}
     }
-    let map = match validate_envelope(params) {
+    let map = match validate_envelope(action, params) {
         Ok(map) => map,
         Err(error) => return failure(action, "invalid_params", error),
     };
@@ -437,27 +476,62 @@ fn dispatch_inner(host: &ActionHost<'_>, action: &str, map: &Map<String, Value>)
 
 // ───────────────────────── Envelope / validation ─────────────────────────
 
-fn validate_envelope(params: &Value) -> Result<Map<String, Value>, String> {
+/// OpenAPI import is the one action that carries a document; its envelope is
+/// bounded separately so the ordinary 32 KiB action limit stays in force.
+pub(crate) const MAX_REQUEST_BODY_BYTES: usize =
+    crate::connectors::MAX_OPENAPI_DOCUMENT_BYTES + 16 * 1024 + 1024;
+
+fn validate_envelope(action: &str, params: &Value) -> Result<Map<String, Value>, String> {
     let map = match params {
         Value::Null => Map::new(),
         Value::Object(map) => map.clone(),
         _ => return Err("params must be a JSON object".into()),
     };
+    let import = action == "connector.import_openapi";
+    let max_bytes = if import {
+        crate::connectors::MAX_OPENAPI_DOCUMENT_BYTES + 16 * 1024
+    } else if action == "connector.save" {
+        // Up to 16 KiB of tools JSON inside config, plus JSON string escaping.
+        64 * 1024
+    } else {
+        MAX_PARAMS_BYTES
+    };
     let encoded = serde_json::to_vec(&map).map_err(|error| error.to_string())?;
-    if encoded.len() > MAX_PARAMS_BYTES {
-        return Err(format!("params exceeds {MAX_PARAMS_BYTES} bytes"));
+    if encoded.len() > max_bytes {
+        return Err(format!("params exceeds {max_bytes} bytes"));
     }
     let mut nodes = 0usize;
-    check_tree(&Value::Object(map.clone()), 0, &mut nodes)?;
+    let max_nodes = if import { 50_000 } else { 2_000 };
+    let max_string_chars = if import {
+        crate::connectors::MAX_OPENAPI_DOCUMENT_BYTES + 1_024
+    } else if action == "connector.save" {
+        // HTTP `tools` declarations are bounded to 16 KiB of JSON.
+        17_000
+    } else {
+        MAX_INPUT_STRING_CHARS
+    };
+    check_tree(
+        &Value::Object(map.clone()),
+        0,
+        &mut nodes,
+        max_nodes,
+        max_string_chars,
+    )?;
     Ok(map)
 }
 
-fn check_tree(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), String> {
+fn check_tree(
+    value: &Value,
+    depth: usize,
+    nodes: &mut usize,
+    max_nodes: usize,
+    max_string_chars: usize,
+) -> Result<(), String> {
     if depth > 12 {
         return Err("params nesting is too deep".into());
     }
     *nodes = nodes.saturating_add(1);
-    if *nodes > 2_000 {
+    if *nodes > max_nodes {
         return Err("params has too many nodes".into());
     }
     match value {
@@ -472,17 +546,17 @@ fn check_tree(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), Stri
                 if key.len() > 128 || key.chars().any(char::is_control) {
                     return Err("parameter key is invalid".into());
                 }
-                check_tree(child, depth + 1, nodes)?;
+                check_tree(child, depth + 1, nodes, max_nodes, max_string_chars)?;
             }
         }
         Value::Array(items) => {
             for item in items {
-                check_tree(item, depth + 1, nodes)?;
+                check_tree(item, depth + 1, nodes, max_nodes, max_string_chars)?;
             }
         }
         Value::String(text) => {
-            if text.chars().count() > MAX_INPUT_STRING_CHARS {
-                return Err(format!("string value exceeds {MAX_INPUT_STRING_CHARS} characters"));
+            if text.chars().count() > max_string_chars {
+                return Err(format!("string value exceeds {max_string_chars} characters"));
             }
             if text.contains('\0') {
                 return Err("string value contains a NUL byte".into());
@@ -774,6 +848,8 @@ fn is_secret_key(key: &str) -> bool {
         || compact.contains("token")
         || compact.contains("password")
         || compact.contains("authorization")
+        // Declarative HTTP custom auth header value (`headerValue`).
+        || compact.ends_with("headervalue")
 }
 
 fn collect_secret_values(params: &Value, map: &Map<String, Value>) -> Vec<String> {
@@ -1206,6 +1282,69 @@ fn connector_action(host: &ActionHost<'_>, action: &str, map: &Map<String, Value
             let types = serde_json::to_value(connector::types()).map_err(|error| error.to_string())?;
             Ok(json!({ "types": types }))
         }
+        "connector.presets" => {
+            only_keys(map, &[])?;
+            Ok(json!({ "presets": crate::connectors::presets() }))
+        }
+        "connector.import_openapi" => {
+            only_keys(
+                map,
+                &[
+                    "name",
+                    "document",
+                    "baseUrl",
+                    "authType",
+                    "token",
+                    "username",
+                    "headerName",
+                    "headerValue",
+                    "probePath",
+                ],
+            )?;
+            let name = required_text(map, "name", 120)?;
+            let document = map
+                .get("document")
+                .filter(|value| !value.is_null())
+                .ok_or_else(|| "document is required (OpenAPI JSON object or string)".to_string())?;
+            let overrides = crate::connectors::OpenApiOverrides {
+                base_url: optional_text(map, "baseUrl", 2_048)?,
+                auth_type: optional_text(map, "authType", 32)?,
+                token: optional_text(map, "token", 4_096)?,
+                username: optional_text(map, "username", 256)?,
+                header_name: optional_text(map, "headerName", 128)?,
+                header_value: optional_text(map, "headerValue", 4_096)?,
+                probe_path: optional_text(map, "probePath", 512)?,
+            };
+            let config = crate::connectors::import_openapi_config(document, overrides)?;
+            let connector_name = name.clone();
+            let (id, overview) = crate::connectors::save_for_state(
+                catalog,
+                crate::connectors::ConnectorDraft {
+                    id: None,
+                    kind: "HTTP".into(),
+                    name,
+                    config,
+                },
+            )?;
+            let connector = overview
+                .connectors
+                .iter()
+                .find(|row| row.id == id)
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .unwrap_or(Value::Null);
+            let tools = connector.get("tools").cloned().unwrap_or_else(|| json!([]));
+            let tool_count = tools.as_array().map_or(0, Vec::len);
+            Ok(json!({
+                "id": id,
+                "name": connector_name,
+                "kind": "HTTP",
+                "toolCount": tool_count,
+                "tools": tools,
+                "connector": connector,
+            }))
+        }
         "connector.list" => {
             only_keys(map, &["utcOffsetMinutes"])?;
             let offset = optional_i64(map, "utcOffsetMinutes")?.map(|value| value.clamp(-840, 840));
@@ -1219,7 +1358,8 @@ fn connector_action(host: &ActionHost<'_>, action: &str, map: &Map<String, Value
             let descriptor = connector::descriptor(&kind)
                 .ok_or_else(|| format!("unsupported connector kind: {kind}"))?;
             let name = required_text(map, "name", 120)?;
-            let config = string_object(map, "config", 64, 4_096)?;
+            let config_max = if descriptor.id == "HTTP" { 17_000 } else { 4_096 };
+            let config = string_object(map, "config", 64, config_max)?;
             for key in config.keys() {
                 if !descriptor.fields.iter().any(|field| field.key == key.as_str()) {
                     return Err(format!("unknown connector config field: {key}"));
@@ -1303,10 +1443,11 @@ fn connector_action(host: &ActionHost<'_>, action: &str, map: &Map<String, Value
             }
             let value = result.get("value").cloned().unwrap_or(Value::Null);
             let clean = scrub_strings(&value, &secret_values);
+            let write = crate::connectors::call_tool_write_flag(catalog, &connector_id, &tool);
             Ok(json!({
                 "connector": connector_id,
                 "tool": tool,
-                "write": crate::connectors::is_write_tool(&tool),
+                "write": write,
                 "result": clean,
             }))
         }

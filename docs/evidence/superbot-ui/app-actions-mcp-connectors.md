@@ -238,3 +238,28 @@ Result (exit 0):
 - Windows 10 22H2 (primary acceptance platform) and Linux were not re-verified
   in this run; the implementation is platform-neutral Rust and uses existing
   host modules.
+
+## Follow-up: HTTP-CONNECTOR-01 (declarative HTTP connector + OpenAPI import)
+
+The connector action surface now also includes the declarative `HTTP` kind:
+
+- `connector.import_openapi` (Write): converts an OpenAPI 3 subset document
+  (object or JSON string, bounded to 512 KiB) into an HTTP connector config and
+  persists it through the same `connector_save` validation/store/overview path.
+  The bridge body envelope allows the larger import document (and a 64 KiB
+  envelope for `connector.save` so HTTP `tools` JSON survives outer JSON
+  escaping) while every other action keeps the 32 KiB limit.
+- `connector.presets` (Read): lists the built-in `notion-http` template (a
+  declarative HTTP copy of the static Notion connector's three tools; the
+  static `NOTION` kind is untouched).
+- `connector.call` risk classification for HTTP connectors now follows each
+  declared tool's `readOnly` flag (resolved against the catalog row in
+  `app_actions::resolve_risk_for` and forwarded from `Backend::app_action_risk`
+  in the Superbot loop); unknown HTTP tools fail closed.
+- `connector.types` exposes the `HTTP` type and its `textarea` `tools` field;
+  `connectors_overview`, `connector.list`, `/connectors`, `/connector/call` and
+  `connector.call` all expose/use the dynamic tools without credentials.
+
+See `docs/evidence/http-connector/http-connectors.md` for the full schema,
+security boundaries, OpenAPI subset, Notion HTTP copy test and validation
+results.

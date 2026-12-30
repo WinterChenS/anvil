@@ -145,6 +145,11 @@ impl Backend for HostBackend {
         Ok(crate::app_actions::dispatch(&self.app, action, params, mode))
     }
 
+    fn app_action_risk(&self, action: &str, params: &Value) -> Option<anvil_agent::policy::RiskClass> {
+        let catalog = self.app.try_state::<crate::catalog::CatalogState>();
+        crate::app_actions::resolve_risk_for(catalog.as_deref(), action, params)
+    }
+
     fn perform(&self, task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {
         actions::execute_task(&self.app, Some(task_id), prepared, approved)
     }

@@ -146,7 +146,7 @@ fn connector_call(app: &AppHandle, body: &str) -> Value {
 
 /// Parse and bound one `POST /app/read` or `/app/write` body.
 fn parse_app_action_request(body: &str) -> Result<(String, Value), (String, &'static str)> {
-    if body.len() > crate::app_actions::MAX_PARAMS_BYTES + 1024 {
+    if body.len() > crate::app_actions::MAX_REQUEST_BODY_BYTES {
         return Err(("request body is too large".into(), "payload_too_large"));
     }
     let value: Value = serde_json::from_str(body)
@@ -162,6 +162,13 @@ fn parse_app_action_request(body: &str) -> Result<(String, Value), (String, &'st
         .ok_or_else(|| ("action is required and must be a string".to_string(), "invalid_request"))?;
     if action.len() > 64 || action.chars().any(char::is_control) {
         return Err(("action is invalid".into(), "invalid_request"));
+    }
+    // Only OpenAPI import and connector.save carry larger payloads; every other
+    // action keeps the original 32 KiB bridge envelope.
+    if !matches!(action, "connector.import_openapi" | "connector.save")
+        && body.len() > crate::app_actions::MAX_PARAMS_BYTES + 1024
+    {
+        return Err(("request body is too large".into(), "payload_too_large"));
     }
     let params = match object.get("params") {
         None | Some(Value::Null) => json!({}),
@@ -1268,17 +1275,20 @@ try {
 /// only reach it through the loopback bridge: `list` shows what is connected,
 /// `call` runs one tool. No secret is ever printed.
 const CONNECTOR_CLI: &str = r##"#!/usr/bin/env node
-// Use an Anvil connector (mail / Notion / DingTalk docs).
+// Use an Anvil connector (mail / Notion / DingTalk docs / declarative HTTP).
 //
 //   node anvil-connector.mjs list
 //   node anvil-connector.mjs call '{"connector":"cn-1763...","tool":"mail_list","params":{"count":5}}'
 //
 // The connector id comes from `list`. Tool names and their parameters are
-// printed by `list` as well.
+// printed by `list` as well; declarative HTTP connectors declare their own
+// tools in config.tools (readOnly tools are read, others need write approval).
 //
 // Create, toggle, probe and delete connectors through the app action CLI:
 //   node anvil-app.mjs read '{"action":"connector.list"}'
+//   node anvil-app.mjs read '{"action":"connector.presets"}'
 //   node anvil-app.mjs write '{"action":"connector.save","params":{"kind":"NOTION","name":"notes","config":{"token":"..."}}}'
+//   node anvil-app.mjs write '{"action":"connector.import_openapi","params":{"name":"contacts","document":{...},"token":"..."}}'
 //   node anvil-app.mjs write '{"action":"connector.toggle","params":{"id":"cn-...","enabled":true}}'
 //   node anvil-app.mjs write '{"action":"connector.probe","params":{"id":"cn-..."}}'
 //   node anvil-app.mjs write '{"action":"connector.delete","params":{"id":"cn-..."}}'
@@ -1486,6 +1496,8 @@ const APP_CLI: &str = r##"#!/usr/bin/env node
 //   node anvil-app.mjs write '{"action":"mcp.add","params":{"runtimeId":"pi","name":"demo","transport":"stdio","command":"npx","args":["-y","demo-mcp"]}}'
 //   node anvil-app.mjs write '{"action":"mcp.test","params":{"transport":"http","url":"https://example.com/mcp"}}'
 //   node anvil-app.mjs write '{"action":"connector.save","params":{"kind":"NOTION","name":"notes","config":{"token":"..."}}}'
+//   node anvil-app.mjs read '{"action":"connector.presets"}'
+//   node anvil-app.mjs write '{"action":"connector.import_openapi","params":{"name":"contacts","document":{"openapi":"3.0.0",...}}}'
 //   node anvil-app.mjs write '{"action":"connector.toggle","params":{"id":"cn-...","enabled":true}}'
 //   node anvil-app.mjs write '{"action":"schedule.save","params":{"name":"每日站会","cron":"0 9 * * 1-5","agentId":"default","prompt":"汇总今天的会议记录"}}'
 //
@@ -1599,6 +1611,24 @@ mod bridge_tests {
             parse_app_action_request(&huge).expect_err("too large").1,
             "payload_too_large"
         );
+        // OpenAPI import carries a bounded document through the same bridge
+        // envelope; the action-specific 32 KiB/512 KiB limits are applied by
+        // the dispatcher, not by rejecting the request body here.
+        let document = format!(
+            r#"{{"action":"connector.import_openapi","params":{{"name":"demo","document":"{}"}}}}"#,
+            " ".repeat(40 * 1024)
+        );
+        let (action, params) = parse_app_action_request(&document).expect("import body accepted");
+        assert_eq!(action, "connector.import_openapi");
+        assert_eq!(params["name"], json!("demo"));
+        let too_large = format!(
+            r#"{{"action":"connector.import_openapi","params":{{"document":"{}"}}}}"#,
+            " ".repeat(crate::app_actions::MAX_REQUEST_BODY_BYTES)
+        );
+        assert_eq!(
+            parse_app_action_request(&too_large).expect_err("too large").1,
+            "payload_too_large"
+        );
     }
 
     #[test]
@@ -1613,6 +1643,8 @@ mod bridge_tests {
             "mcp.list",
             "mcp.add",
             "connector.save",
+            "connector.import_openapi",
+            "connector.presets",
             "process.exit(2)",
             "process.exit(data.ok ? 0 : 1)",
             "bridge.json",
@@ -1621,6 +1653,8 @@ mod bridge_tests {
         }
         assert!(CONNECTOR_CLI.contains("anvil-app.mjs"));
         assert!(CONNECTOR_CLI.contains("connector.save"));
+        assert!(CONNECTOR_CLI.contains("connector.import_openapi"));
+        assert!(CONNECTOR_CLI.contains("connector.presets"));
     }
 
     #[test]

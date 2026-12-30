@@ -170,6 +170,12 @@ pub(crate) trait Backend: Send + Sync {
     ) -> Result<Value, String> {
         Err("superbot: app actions are unavailable".to_string())
     }
+    /// Effective risk class of an app action, used before policy approval so
+    /// declarative connector tools are classified from their stored config.
+    /// The default has no catalog and keeps the static/name heuristic.
+    fn app_action_risk(&self, action: &str, params: &Value) -> Option<anvil_agent::policy::RiskClass> {
+        crate::app_actions::resolve_risk(action, params)
+    }
     /// Execute one prepared action for a coordinator task; defaults to
     /// [`Backend::execute`] so existing backends keep their exact semantics.
     fn perform(&self, _task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {

@@ -8,7 +8,7 @@
  */
 import { invokeHost, isTauriHost } from '../../host/tauri'
 
-export type ConnectorFieldKind = 'text' | 'password' | 'number' | 'select' | 'tags'
+export type ConnectorFieldKind = 'text' | 'password' | 'number' | 'select' | 'tags' | 'textarea'
 
 export interface ConnectorFieldOption {
   value: string

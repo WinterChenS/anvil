@@ -16,6 +16,7 @@ pub mod channel;
 pub mod clock;
 pub mod connector;
 pub mod error;
+pub mod http_connector;
 pub mod ids;
 pub mod mcp;
 pub mod model;

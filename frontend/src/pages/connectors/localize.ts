@@ -14,12 +14,14 @@ const TYPE_NAME_KEYS: Record<string, MessageKey> = {
   MAIL: 'connectors.type.mailLive',
   NOTION: 'connectors.type.notionLive',
   DINGTALK_DOC: 'connectors.type.dingtalkDoc',
+  HTTP: 'connectors.type.httpLive',
 }
 
 const TYPE_DESC_KEYS: Record<string, MessageKey> = {
   MAIL: 'connectors.typeDesc.mail',
   NOTION: 'connectors.typeDesc.notion',
   DINGTALK_DOC: 'connectors.typeDesc.dingtalkDoc',
+  HTTP: 'connectors.typeDesc.http',
 }
 
 const FIELD_KEYS: Record<string, { label: MessageKey; hint?: MessageKey }> = {
@@ -80,6 +82,17 @@ const FIELD_KEYS: Record<string, { label: MessageKey; hint?: MessageKey }> = {
     label: 'connectors.field.dingtalk.allowWrite.label',
     hint: 'connectors.field.dingtalk.allowWrite.hint',
   },
+  'HTTP.baseUrl': { label: 'connectors.field.http.baseUrl.label', hint: 'connectors.field.http.baseUrl.hint' },
+  'HTTP.authType': { label: 'connectors.field.http.authType.label', hint: 'connectors.field.http.authType.hint' },
+  'HTTP.token': { label: 'connectors.field.http.token.label', hint: 'connectors.field.http.token.hint' },
+  'HTTP.username': { label: 'connectors.field.http.username.label', hint: 'connectors.field.http.username.hint' },
+  'HTTP.headerName': { label: 'connectors.field.http.headerName.label', hint: 'connectors.field.http.headerName.hint' },
+  'HTTP.headerValue': {
+    label: 'connectors.field.http.headerValue.label',
+    hint: 'connectors.field.http.headerValue.hint',
+  },
+  'HTTP.probePath': { label: 'connectors.field.http.probePath.label', hint: 'connectors.field.http.probePath.hint' },
+  'HTTP.tools': { label: 'connectors.field.http.tools.label', hint: 'connectors.field.http.tools.hint' },
 }
 
 const TOOL_KEYS: Record<string, MessageKey> = {
@@ -140,7 +153,17 @@ export function connectorOptionLabel(
         ? option.value === 'true'
           ? 'connectors.option.yes'
           : 'connectors.option.no'
-        : undefined
+        : field.key === 'authType'
+          ? option.value === 'none'
+            ? 'connectors.option.authNone'
+            : option.value === 'bearer'
+              ? 'connectors.option.authBearer'
+              : option.value === 'header'
+                ? 'connectors.option.authHeader'
+                : option.value === 'basic'
+                  ? 'connectors.option.authBasic'
+                  : undefined
+          : undefined
   if (!key) return option.label
   return t(key as MessageKey)
 }
@@ -157,6 +180,9 @@ export function connectorAccountOf(connector: ConnectorRecord, t: Translate): st
   }
   if (upper(connector.kind) === 'NOTION') {
     return config.workspaceName || 'Notion'
+  }
+  if (upper(connector.kind) === 'HTTP') {
+    return config.baseUrl || connectorKindLabel(connector.kind, connector.kindName, t)
   }
   return config.operatorId
     ? `operator · ${config.operatorId}`

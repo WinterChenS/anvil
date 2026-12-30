@@ -9,10 +9,14 @@
 //! Every tool call is written to `connector_calls`, so the page's "本周调用"
 //! numbers are recorded facts rather than a guess from a transcript.
 
+mod declarative;
 mod dingtalk;
 mod http;
 mod mail;
 mod notion;
+mod openapi;
+pub(crate) use openapi::OpenApiOverrides;
+pub(crate) use openapi::MAX_OPENAPI_DOCUMENT_BYTES;
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -100,8 +104,8 @@ impl ProbeOutcome {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolView {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     /// Writes or sends: the page marks these so the user knows what they allow.
     pub write: bool,
     pub calls: u64,
@@ -202,6 +206,69 @@ fn next_id(store: &anvil_catalog::Store) -> String {
 /// A write only counts as one when the tool name says so.
 pub(crate) fn is_write_tool(name: &str) -> bool {
     name.contains("create") || name.contains("send") || name.contains("append")
+}
+
+/// One tool exposed by a configured connector row. Static kinds use their
+/// catalogue descriptor; the declarative `HTTP` kind reads its own JSON array.
+#[derive(Debug, Clone)]
+pub(crate) struct RowTool {
+    pub name: String,
+    pub description: String,
+    pub write: bool,
+}
+
+pub(crate) fn tools_for_row(row: &ConnectorRow) -> Vec<RowTool> {
+    if row.kind.eq_ignore_ascii_case("HTTP") {
+        let raw = config_text(&row.config, "tools");
+        return anvil_catalog::http_connector::parse_tools(&raw)
+            .map(|tools| {
+                tools
+                    .into_iter()
+                    .map(|tool| RowTool {
+                        name: tool.name,
+                        description: tool.description,
+                        write: !tool.read_only,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    let Some(kind) = connector::descriptor(&row.kind) else {
+        return Vec::new();
+    };
+    kind.tools
+        .iter()
+        .map(|(name, description)| RowTool {
+            name: (*name).to_string(),
+            description: (*description).to_string(),
+            write: is_write_tool(name),
+        })
+        .collect()
+}
+
+/// `Some(true)` for a declared write tool, `Some(false)` for a declared
+/// read-only tool, `None` when the row does not declare that tool.
+pub(crate) fn tool_write_flag(row: &ConnectorRow, tool: &str) -> Option<bool> {
+    tools_for_row(row)
+        .into_iter()
+        .find(|entry| entry.name == tool)
+        .map(|entry| entry.write)
+}
+
+/// Write classification for one stored connector tool, used by the app-action
+/// result view. Falls back to the static name heuristic for unknown rows/tools.
+pub(crate) fn call_tool_write_flag(state: &CatalogState, connector_id: &str, tool: &str) -> bool {
+    let row = state
+        .with_service(|service| {
+            service
+                .store()
+                .connector(connector_id)
+                .map_err(|error| error.to_wire())
+        })
+        .ok()
+        .flatten();
+    row.and_then(|row| tool_write_flag(&row, tool))
+        .unwrap_or_else(|| is_write_tool(tool))
 }
 
 fn config_text(config: &serde_json::Map<String, Value>, key: &str) -> String {
@@ -339,6 +406,11 @@ fn build_overview(
         *per_type.entry(row.kind.as_str()).or_default() += 1;
     }
 
+    let row_tools: BTreeMap<String, Vec<RowTool>> = rows
+        .iter()
+        .map(|row| (row.id.clone(), tools_for_row(row)))
+        .collect();
+
     let types: Vec<TypeView> = connector::types()
         .into_iter()
         .map(|kind| TypeView {
@@ -347,23 +419,46 @@ fn build_overview(
             description: kind.description,
             capabilities: kind.capabilities,
             fields: kind.fields,
-            tools: kind
-                .tools
-                .iter()
-                .map(|(name, description)| {
-                    let record = rows
-                        .iter()
-                        .find(|row| row.kind.eq_ignore_ascii_case(kind.id))
-                        .and_then(|row| calls.get(&(row.id.clone(), (*name).to_string())));
-                    ToolView {
-                        name,
-                        description,
-                        write: is_write_tool(name),
-                        calls: record.map_or(0, |entry| entry.0),
-                        failures: record.map_or(0, |entry| entry.1),
+            tools: if kind.id == "HTTP" {
+                let mut merged: BTreeMap<String, ToolView> = BTreeMap::new();
+                for row in rows
+                    .iter()
+                    .filter(|row| row.kind.eq_ignore_ascii_case("HTTP"))
+                {
+                    for tool in row_tools.get(&row.id).into_iter().flatten() {
+                        let record = calls.get(&(row.id.clone(), tool.name.clone()));
+                        let entry = merged
+                            .entry(tool.name.clone())
+                            .or_insert_with(|| ToolView {
+                                name: tool.name.clone(),
+                                description: tool.description.clone(),
+                                write: tool.write,
+                                calls: 0,
+                                failures: 0,
+                            });
+                        entry.calls += record.map_or(0, |entry| entry.0);
+                        entry.failures += record.map_or(0, |entry| entry.1);
                     }
-                })
-                .collect(),
+                }
+                merged.into_values().collect()
+            } else {
+                kind.tools
+                    .iter()
+                    .map(|(name, description)| {
+                        let record = rows
+                            .iter()
+                            .find(|row| row.kind.eq_ignore_ascii_case(kind.id))
+                            .and_then(|row| calls.get(&(row.id.clone(), (*name).to_string())));
+                        ToolView {
+                            name: (*name).to_string(),
+                            description: (*description).to_string(),
+                            write: is_write_tool(name),
+                            calls: record.map_or(0, |entry| entry.0),
+                            failures: record.map_or(0, |entry| entry.1),
+                        }
+                    })
+                    .collect()
+            },
             count: per_type.get(kind.id).copied().unwrap_or(0),
         })
         .collect();
@@ -393,15 +488,17 @@ fn build_overview(
             continue;
         };
         let (config, secrets_set) = kind.public_config(&row.config);
-        let tools: Vec<ToolView> = kind
-            .tools
-            .iter()
-            .map(|(name, description)| {
-                let record = calls.get(&(row.id.clone(), (*name).to_string()));
+        let tools: Vec<ToolView> = row_tools
+            .get(&row.id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tool| {
+                let record = calls.get(&(row.id.clone(), tool.name.clone()));
                 ToolView {
-                    name,
-                    description,
-                    write: is_write_tool(name),
+                    name: tool.name,
+                    description: tool.description,
+                    write: tool.write,
                     calls: record.map_or(0, |entry| entry.0),
                     failures: record.map_or(0, |entry| entry.1),
                 }
@@ -664,6 +761,7 @@ pub(crate) fn probe_for_state(
         "MAIL" => mail::probe(&config),
         "NOTION" => notion::probe(&config),
         "DINGTALK_DOC" => dingtalk::probe(&config),
+        "HTTP" => declarative::probe(&config),
         other => ProbeOutcome::failed(format!("这个版本还不能测试 {other}")),
     };
     let now = anvil_catalog::clock::now_rfc3339();
@@ -734,8 +832,9 @@ pub(crate) fn call_tool_in(
     let Some(kind) = connector::descriptor(&row.kind) else {
         return json!({ "ok": false, "error": format!("未知类型：{}", row.kind) });
     };
-    if !kind.tools.iter().any(|(name, _)| *name == tool) {
-        let names: Vec<&str> = kind.tools.iter().map(|(name, _)| *name).collect();
+    let row_tools = tools_for_row(&row);
+    if !row_tools.iter().any(|entry| entry.name == tool) {
+        let names: Vec<String> = row_tools.iter().map(|entry| entry.name.clone()).collect();
         return json!({
             "ok": false,
             "error": format!("{tool} 不属于这个连接器（可用：{}）", names.join(", ")),
@@ -754,6 +853,7 @@ pub(crate) fn call_tool_in(
         "MAIL" => mail::call(&config, tool, params),
         "NOTION" => notion::call(&config, tool, params),
         "DINGTALK_DOC" => dingtalk::call(&config, tool, params),
+        "HTTP" => declarative::call(&config, tool, params),
         other => Err(format!("这个版本还不能调用 {other}")),
     };
     let elapsed = started.elapsed().as_millis() as i64;
@@ -788,6 +888,11 @@ pub fn list_for_agent(app: &AppHandle) -> Value {
     let Some(state) = app.try_state::<CatalogState>() else {
         return json!({ "ok": false, "error": "catalog is not ready" });
     };
+    list_for_agent_in(&state)
+}
+
+/// Same list against an explicit catalog state (shared by tests).
+pub(crate) fn list_for_agent_in(state: &CatalogState) -> Value {
     match state.with_service(|service| {
         service
             .store()
@@ -800,14 +905,22 @@ pub fn list_for_agent(app: &AppHandle) -> Value {
                 .filter(|row| row.enabled)
                 .filter_map(|row| {
                     let kind = connector::descriptor(&row.kind)?;
+                    let tools: Vec<Value> = tools_for_row(&row)
+                        .into_iter()
+                        .map(|tool| {
+                            json!({
+                                "name": tool.name,
+                                "description": tool.description,
+                                "write": tool.write,
+                            })
+                        })
+                        .collect();
                     Some(json!({
                         "id": row.id,
                         "name": row.name,
                         "type": kind.id,
                         "state": row.state,
-                        "tools": kind.tools.iter().map(|(name, description)| {
-                            json!({ "name": name, "description": description })
-                        }).collect::<Vec<_>>(),
+                        "tools": tools,
                     }))
                 })
                 .collect();
@@ -825,7 +938,47 @@ pub fn field_kind(field: &ConnectorField) -> &'static str {
         FieldKind::Number => "number",
         FieldKind::Select => "select",
         FieldKind::Tags => "tags",
+        FieldKind::Textarea => "textarea",
     }
+}
+
+/// Built-in declarative connector presets exposed by `connector.presets`.
+pub(crate) fn presets() -> Vec<Value> {
+    vec![declarative::notion_http_preset()]
+}
+
+/// HTTP copy of the static Notion connector's tool declarations, for tests.
+/// The static `NOTION` kind is unchanged.
+#[cfg(test)]
+pub(crate) fn notion_http_preset() -> Value {
+    declarative::notion_http_preset()
+}
+
+/// Bounded OpenAPI document → declarative HTTP config map. Shared by the
+/// `connector.import_openapi` action; saving still goes through
+/// [`save_for_state`] so validation, secret keeping and the overview are the
+/// same path as any other connector.
+pub(crate) fn import_openapi_config(
+    document: &Value,
+    overrides: openapi::OpenApiOverrides,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let size = match document {
+        Value::String(text) => text.len(),
+        other => serde_json::to_vec(other).map(|bytes| bytes.len()).unwrap_or(usize::MAX),
+    };
+    if size > openapi::MAX_OPENAPI_DOCUMENT_BYTES {
+        return Err(format!(
+            "OpenAPI 文档超过 {} KiB 上限",
+            openapi::MAX_OPENAPI_DOCUMENT_BYTES / 1024
+        ));
+    }
+    let parsed = match document {
+        Value::String(text) => {
+            serde_json::from_str::<Value>(text).map_err(|error| format!("OpenAPI 文档不是合法 JSON：{error}"))?
+        }
+        other => other.clone(),
+    };
+    openapi::convert(&parsed, &overrides)
 }
 
 /// Select options are serialised with the descriptor; this keeps the helper
@@ -1016,5 +1169,776 @@ mod tests {
         apply_dingtalk_channel_fallback(&mut config, &channel, &peers);
         assert_eq!(config_text(&config, "appKey"), "key-new");
         assert_eq!(config_text(&config, "appSecret"), "manual-secret");
+    }
+
+    // ───────────────── Declarative HTTP connector tests ─────────────────
+
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::declarative;
+
+    static NEXT_HTTP_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    struct HttpTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl HttpTempDir {
+        fn new(label: &str) -> Self {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0);
+            let seq = NEXT_HTTP_TEMP.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "anvil-http-connector-{label}-{}-{stamp}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for HttpTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn http_catalog(temp: &HttpTempDir) -> CatalogState {
+        let home = temp.path.join("home");
+        std::fs::create_dir_all(&home).expect("home");
+        CatalogState::new(temp.path.join("catalog.db"), home)
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl RecordedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    struct MockReply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        delay: Duration,
+    }
+
+    impl MockReply {
+        fn json(status: u16, body: Value) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: serde_json::to_vec(&body).unwrap_or_default(),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn text(status: u16, body: &str) -> Self {
+            Self {
+                status,
+                headers: vec![],
+                body: body.as_bytes().to_vec(),
+                delay: Duration::ZERO,
+            }
+        }
+    }
+
+    struct MockServer {
+        port: u16,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    }
+
+    impl MockServer {
+        fn url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().expect("requests lock").clone()
+        }
+    }
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|window| window == needle)
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> Option<RecordedRequest> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut temp = [0u8; 2048];
+        let header_end;
+        loop {
+            let n = stream.read(&mut temp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&temp[..n]);
+            if let Some(pos) = find_bytes(&buf, b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+            if buf.len() > 64 * 1024 {
+                return None;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
+        let mut lines = head.split("\r\n");
+        let first = lines.next()?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((key, value)) = line.split_once(':') {
+                let name = key.trim().to_string();
+                let value = value.trim().to_string();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+        }
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut temp).ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&temp[..n]);
+        }
+        let end = (header_end + content_length).min(buf.len());
+        let body = String::from_utf8_lossy(&buf[header_end..end]).into_owned();
+        Some(RecordedRequest {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    fn spawn_http_mock(
+        handler: impl Fn(&RecordedRequest) -> MockReply + Send + Sync + 'static,
+    ) -> MockServer {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock");
+        let port = listener.local_addr().expect("mock addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let handler = Arc::new(handler);
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let handler = handler.clone();
+                        let recorded = recorded.clone();
+                        thread::spawn(move || {
+                            let Some(request) = read_http_request(&mut stream) else {
+                                return;
+                            };
+                            recorded.lock().expect("record").push(request.clone());
+                            let reply = handler(&request);
+                            if !reply.delay.is_zero() {
+                                thread::sleep(reply.delay);
+                            }
+                            let reason = match reply.status {
+                                200 => "OK",
+                                201 => "Created",
+                                204 => "No Content",
+                                302 => "Found",
+                                401 => "Unauthorized",
+                                404 => "Not Found",
+                                500 => "Internal Server Error",
+                                _ => "Status",
+                            };
+                            let mut head = format!(
+                                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                reply.status,
+                                reason,
+                                reply.body.len()
+                            );
+                            for (name, value) in &reply.headers {
+                                head.push_str(&format!("{name}: {value}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&reply.body);
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MockServer {
+            port,
+            stop,
+            handle: Some(handle),
+            requests,
+        }
+    }
+
+    fn save_http(
+        catalog: &CatalogState,
+        name: &str,
+        config: serde_json::Map<String, Value>,
+    ) -> Result<String, String> {
+        save_for_state(
+            catalog,
+            ConnectorDraft {
+                id: None,
+                kind: "HTTP".into(),
+                name: name.into(),
+                config,
+            },
+        )
+        .map(|(id, _)| id)
+    }
+
+    fn http_config(base_url: &str, auth_type: &str, tools: Value, extra: &[(&str, &str)]) -> serde_json::Map<String, Value> {
+        let mut config = serde_json::Map::new();
+        config.insert("baseUrl".into(), json!(base_url));
+        config.insert("authType".into(), json!(auth_type));
+        config.insert("tools".into(), json!(tools.to_string()));
+        for (key, value) in extra {
+            config.insert((*key).into(), json!(value));
+        }
+        config
+    }
+
+    fn notes_tools() -> Value {
+        json!([
+            {
+                "name": "list_notes",
+                "description": "列出便签",
+                "method": "GET",
+                "path": "/notes",
+                "query": { "limit": "{limit}" },
+                "headers": { "X-Title": "{title}" },
+                "responsePath": "data.items",
+                "readOnly": true
+            },
+            {
+                "name": "create_note",
+                "description": "新建便签",
+                "method": "POST",
+                "path": "/notes",
+                "body": { "name": "{name}", "meta": { "source": "{source}" } },
+                "readOnly": false
+            },
+            {
+                "name": "update_note",
+                "method": "PUT",
+                "path": "/notes/{id}",
+                "body": { "name": "{name}" },
+                "readOnly": false
+            },
+            {
+                "name": "patch_note",
+                "method": "PATCH",
+                "path": "/notes/{id}",
+                "body": { "tag": "{tag}" },
+                "readOnly": false
+            },
+            {
+                "name": "delete_note",
+                "method": "DELETE",
+                "path": "/notes/{id}",
+                "readOnly": false
+            },
+            {
+                "name": "head_notes",
+                "method": "HEAD",
+                "path": "/notes",
+                "readOnly": true
+            },
+            {
+                "name": "error_note",
+                "method": "GET",
+                "path": "/error",
+                "readOnly": true
+            },
+            {
+                "name": "missing_path",
+                "method": "GET",
+                "path": "/notes",
+                "responsePath": "data.nope",
+                "readOnly": true
+            }
+        ])
+    }
+
+    #[test]
+    fn http_connector_saves_probes_calls_and_redacts_secrets_end_to_end() {
+        let temp = HttpTempDir::new("crud");
+        let catalog = http_catalog(&temp);
+        let secret = "bearer-secret-12345";
+        let mock = spawn_http_mock(move |request| {
+            match (request.method.as_str(), request.target.split('?').next().unwrap_or("")) {
+                ("GET", "/probe") => MockReply::json(200, json!({ "ok": true })),
+                ("GET", "/notes") => MockReply::json(
+                    200,
+                    json!({ "data": { "items": [{ "id": "n1", "name": "Ada" }], "total": 1 } }),
+                ),
+                ("POST", "/notes") => MockReply::json(201, json!({ "data": { "id": "n2" } })),
+                ("PUT", "/notes/n1") | ("PATCH", "/notes/n1") => {
+                    MockReply::json(200, json!({ "data": { "updated": true } }))
+                }
+                ("DELETE", "/notes/n1") => MockReply::json(200, json!({ "data": { "deleted": true } })),
+                ("HEAD", "/notes") => MockReply::text(200, ""),
+                ("GET", "/error") => MockReply::json(
+                    401,
+                    json!({ "message": format!("bad token {secret}") }),
+                ),
+                _ => MockReply::text(404, "not found"),
+            }
+        });
+        let config = http_config(
+            &mock.url(),
+            "bearer",
+            notes_tools(),
+            &[("token", secret), ("probePath", "/probe")],
+        );
+        let id = save_http(&catalog, "notes-api", config).expect("save");
+
+        let overview = overview_for_state(&catalog, None).expect("overview");
+        let serialized = serde_json::to_string(&overview).expect("json");
+        assert!(!serialized.contains(secret), "overview leaked secret: {serialized}");
+        assert_eq!(overview.types.len(), 4, "HTTP joins the built-in types");
+        let http_type = overview.types.iter().find(|kind| kind.id == "HTTP").expect("HTTP type");
+        assert!(http_type.tools.iter().any(|tool| tool.name == "list_notes" && !tool.write));
+        assert!(http_type.tools.iter().any(|tool| tool.name == "create_note" && tool.write));
+        let row = overview.connectors.iter().find(|row| row.id == id).expect("row");
+        assert_eq!(row.kind, "HTTP");
+        assert_eq!(row.secrets_set, vec!["token".to_string()]);
+        assert_eq!(row.config.get("token").and_then(Value::as_str), Some(""));
+        assert_eq!(row.tools.len(), 8);
+        assert!(row.tools.iter().any(|tool| tool.name == "list_notes" && !tool.write));
+        assert!(row.tools.iter().any(|tool| tool.name == "delete_note" && tool.write));
+
+        let agent_view = list_for_agent_in(&catalog);
+        let agent_text = agent_view.to_string();
+        assert!(!agent_text.contains(secret), "agent list leaked secret");
+        let listed = agent_view["connectors"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == json!(id)))
+            .expect("agent connector");
+        assert!(
+            listed["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == json!("list_notes") && tool["write"] == json!(false))
+        );
+
+        let probe = probe_for_state(&catalog, &id).expect("probe");
+        assert!(probe.ok, "{probe:?}");
+        assert_eq!(probe.message, "连接正常");
+        assert!(probe.steps[0].contains("HTTP 200"), "{:?}", probe.steps);
+
+        let listed_call = call_tool_in(
+            &catalog,
+            &id,
+            "list_notes",
+            &json!({ "limit": 5, "title": "My Notes", "ignored": "x" }),
+        );
+        assert_eq!(listed_call["ok"], json!(true), "{listed_call}");
+        assert_eq!(listed_call["value"]["status"], json!(200));
+        assert_eq!(listed_call["value"]["data"][0]["id"], json!("n1"));
+        let requests = mock.requests();
+        let list_request = requests.last().expect("request");
+        assert_eq!(list_request.method, "GET");
+        assert_eq!(list_request.target, "/notes?limit=5");
+        assert_eq!(list_request.header("Authorization"), Some(format!("Bearer {secret}").as_str()));
+        assert_eq!(list_request.header("X-Title"), Some("My Notes"));
+
+        let created = call_tool_in(
+            &catalog,
+            &id,
+            "create_note",
+            &json!({ "name": "Grace", "source": "test" }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["value"]["status"], json!(201));
+        let requests = mock.requests();
+        let create_request = requests.last().expect("request");
+        assert_eq!(create_request.method, "POST");
+        assert_eq!(create_request.target, "/notes");
+        assert_eq!(create_request.header("Content-Type"), Some("application/json"));
+        let sent: Value = serde_json::from_str(&create_request.body).expect("json body");
+        assert_eq!(sent, json!({ "name": "Grace", "meta": { "source": "test" } }));
+
+        let updated = call_tool_in(
+            &catalog,
+            &id,
+            "update_note",
+            &json!({ "id": "n1", "name": "Ada L." }),
+        );
+        assert_eq!(updated["ok"], json!(true), "{updated}");
+        assert_eq!(mock.requests().last().expect("req").method, "PUT");
+        assert_eq!(mock.requests().last().expect("req").target, "/notes/n1");
+
+        let patched = call_tool_in(
+            &catalog,
+            &id,
+            "patch_note",
+            &json!({ "id": "n1", "tag": "vip" }),
+        );
+        assert_eq!(patched["ok"], json!(true), "{patched}");
+        assert_eq!(mock.requests().last().expect("req").method, "PATCH");
+
+        let deleted = call_tool_in(&catalog, &id, "delete_note", &json!({ "id": "n1" }));
+        assert_eq!(deleted["ok"], json!(true), "{deleted}");
+        assert_eq!(mock.requests().last().expect("req").method, "DELETE");
+        assert!(mock.requests().last().expect("req").header("Content-Type").is_none());
+
+        let head = call_tool_in(&catalog, &id, "head_notes", &json!({}));
+        assert_eq!(head["ok"], json!(true), "{head}");
+        assert_eq!(mock.requests().last().expect("req").method, "HEAD");
+
+        // Missing params name the parameter, never a secret value.
+        let missing = call_tool_in(&catalog, &id, "list_notes", &json!({}));
+        assert_eq!(missing["ok"], json!(false));
+        let error = missing["error"].as_str().unwrap_or_default();
+        assert!(error.contains("缺少参数：limit"), "{error}");
+        assert!(!error.contains(secret), "{error}");
+
+        let unknown = call_tool_in(&catalog, &id, "not_a_tool", &json!({}));
+        assert_eq!(unknown["ok"], json!(false));
+        assert!(unknown["error"].as_str().unwrap_or_default().contains("not_a_tool"));
+
+        let failed = call_tool_in(&catalog, &id, "error_note", &json!({}));
+        assert_eq!(failed["ok"], json!(false));
+        let error = failed["error"].as_str().unwrap_or_default();
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(!error.contains(secret), "error leaked secret: {error}");
+
+        let missing_path = call_tool_in(&catalog, &id, "missing_path", &json!({}));
+        assert_eq!(missing_path["ok"], json!(false));
+        assert!(missing_path["error"].as_str().unwrap_or_default().contains("响应中没有字段：data.nope"));
+
+        // Breakdown updates after calls; toggle blocks calls before network.
+        let after = overview_for_state(&catalog, None).expect("overview");
+        let row = after.connectors.iter().find(|row| row.id == id).expect("row");
+        assert!(row.calls > 0, "calls should be recorded: {}", row.calls);
+        assert!(row.failures >= 2);
+        let toggled = toggle_for_state(&catalog, &id, false).expect("toggle");
+        assert_eq!(toggled.connectors[0].enabled, false);
+        let blocked = call_tool_in(&catalog, &id, "list_notes", &json!({ "limit": 1, "title": "x" }));
+        assert_eq!(blocked["ok"], json!(false));
+        assert!(blocked["error"].as_str().unwrap_or_default().contains("停用"));
+        toggle_for_state(&catalog, &id, true).expect("toggle back");
+        delete_for_state(&catalog, &id).expect("delete");
+        assert!(overview_for_state(&catalog, None).expect("overview").connectors.is_empty());
+    }
+
+    #[test]
+    fn http_connector_auth_variants_validation_and_origin_redirect_policy() {
+        let temp = HttpTempDir::new("auth");
+        let catalog = http_catalog(&temp);
+        let header_secret = "header-secret-9876";
+        let mock = spawn_http_mock(move |request| match request.target.as_str() {
+            "/ping" => MockReply::json(200, json!({ "ok": true })),
+            "/redirect" => MockReply {
+                status: 302,
+                headers: vec![("Location".into(), "http://127.0.0.1:9/escaped".into())],
+                body: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            "/text" => MockReply::text(200, "plain text ok"),
+            _ => MockReply::text(404, "missing"),
+        });
+
+        // Header auth.
+        let tools = json!([
+            { "name": "ping", "method": "GET", "path": "/ping", "readOnly": true },
+            { "name": "read_text", "method": "GET", "path": "/text", "readOnly": true },
+            { "name": "follow", "method": "GET", "path": "/redirect", "readOnly": true },
+            { "name": "by_id", "method": "GET", "path": "/items/{id}", "readOnly": true }
+        ]);
+        let config = http_config(
+            &mock.url(),
+            "header",
+            tools,
+            &[
+                ("headerName", "X-API-Key"),
+                ("headerValue", header_secret),
+                ("probePath", "/ping"),
+            ],
+        );
+        let id = save_http(&catalog, "header-api", config).expect("save header");
+        let probe = probe_for_state(&catalog, &id).expect("probe");
+        assert!(probe.ok, "{probe:?}");
+        let called = call_tool_in(&catalog, &id, "ping", &json!({}));
+        assert_eq!(called["ok"], json!(true), "{called}");
+        assert_eq!(mock.requests().last().expect("req").header("X-API-Key"), Some(header_secret));
+
+        // Plain text response is returned as data/text.
+        let text = call_tool_in(&catalog, &id, "read_text", &json!({}));
+        assert_eq!(text["ok"], json!(true), "{text}");
+        assert_eq!(text["value"]["data"], json!("plain text ok"));
+        assert_eq!(text["value"]["text"], json!("plain text ok"));
+
+        // Redirects are never followed: 302 is an error and nothing else is hit.
+        let redirect = call_tool_in(&catalog, &id, "follow", &json!({}));
+        assert_eq!(redirect["ok"], json!(false));
+        assert!(redirect["error"].as_str().unwrap_or_default().contains("HTTP 302"), "{redirect}");
+
+        // Caller path parameters cannot escape the base path or origin.
+        let escaped = call_tool_in(&catalog, &id, "by_id", &json!({ "id": "../../evil" }));
+        assert_eq!(escaped["ok"], json!(false), "{escaped}");
+        // Encoded slashes stay inside one path segment, so the request is sent to `/items/..%2F..%2Fevil`.
+        let target = mock.requests().last().expect("req").target.clone();
+        assert!(target.starts_with("/items/"), "{target}");
+        assert!(!target.contains("../"));
+
+        // Basic auth.
+        let basic_config = http_config(
+            &mock.url(),
+            "basic",
+            json!([{ "name": "ping", "method": "GET", "path": "/ping", "readOnly": true }]),
+            &[("username", "alice"), ("token", "wonder")],
+        );
+        let basic_id = save_http(&catalog, "basic-api", basic_config).expect("save basic");
+        let called = call_tool_in(&catalog, &basic_id, "ping", &json!({}));
+        assert_eq!(called["ok"], json!(true), "{called}");
+        assert_eq!(
+            mock.requests().last().expect("req").header("Authorization"),
+            Some("Basic YWxpY2U6d29uZGVy")
+        );
+
+        // No auth sends no Authorization header.
+        let none_config = http_config(
+            &mock.url(),
+            "none",
+            json!([{ "name": "ping", "method": "GET", "path": "/ping", "readOnly": true }]),
+            &[],
+        );
+        let none_id = save_http(&catalog, "none-api", none_config).expect("save none");
+        let called = call_tool_in(&catalog, &none_id, "ping", &json!({}));
+        assert_eq!(called["ok"], json!(true), "{called}");
+        assert!(mock.requests().last().expect("req").header("Authorization").is_none());
+
+        // Validation rejects unsafe base URLs, paths and declarations.
+        let bad_cases: Vec<(&str, serde_json::Map<String, Value>)> = vec![
+            (
+                "file scheme",
+                http_config("file:///etc/passwd", "none", json!([{ "name": "x", "method": "GET", "path": "/x" }]), &[]),
+            ),
+            (
+                "userinfo",
+                http_config("https://user:pass@example.test", "none", json!([{ "name": "x", "method": "GET", "path": "/x" }]), &[]),
+            ),
+            (
+                "path traversal",
+                http_config(&mock.url(), "none", json!([{ "name": "x", "method": "GET", "path": "/a/../b" }]), &[]),
+            ),
+            (
+                "absolute tool url",
+                http_config(&mock.url(), "none", json!([{ "name": "x", "method": "GET", "path": "https://evil.test/x" }]), &[]),
+            ),
+            (
+                "double slash",
+                http_config(&mock.url(), "none", json!([{ "name": "x", "method": "GET", "path": "//evil.test/x" }]), &[]),
+            ),
+            (
+                "unknown key",
+                http_config(&mock.url(), "none", json!([{ "name": "x", "method": "GET", "path": "/x", "url": "http://evil" }]), &[]),
+            ),
+            (
+                "get body",
+                http_config(&mock.url(), "none", json!([{ "name": "x", "method": "GET", "path": "/x", "body": { "a": 1 } }]), &[]),
+            ),
+            (
+                "bad tool name",
+                http_config(&mock.url(), "none", json!([{ "name": "BadName", "method": "GET", "path": "/x" }]), &[]),
+            ),
+            (
+                "unknown auth",
+                http_config(&mock.url(), "oauth", json!([{ "name": "x", "method": "GET", "path": "/x" }]), &[]),
+            ),
+            (
+                "header auth without value",
+                http_config(&mock.url(), "header", json!([{ "name": "x", "method": "GET", "path": "/x" }]), &[("headerName", "X-Key")]),
+            ),
+        ];
+        for (label, config) in bad_cases {
+            assert!(save_http(&catalog, label, config).is_err(), "{label} should be rejected");
+        }
+        let mut too_many = Vec::new();
+        for index in 0..=20 {
+            too_many.push(json!({ "name": format!("tool_{index}"), "method": "GET", "path": "/x" }));
+        }
+        assert!(
+            save_http(&catalog, "too-many", http_config(&mock.url(), "none", Value::Array(too_many), &[])).is_err()
+        );
+        let mut huge = String::from("x").repeat(16 * 1024 + 10);
+        huge.push_str("");
+        let mut huge_config = http_config(&mock.url(), "none", json!([]), &[]);
+        huge_config.insert("tools".into(), json!(format!("[{{\"name\":\"big\",\"method\":\"GET\",\"path\":\"/x\",\"description\":\"{huge}\"}}]")));
+        assert!(save_http(&catalog, "huge", huge_config).is_err());
+    }
+
+    #[test]
+    fn notion_http_preset_copy_runs_search_read_and_create_against_local_mock() {
+        let temp = HttpTempDir::new("notion");
+        let catalog = http_catalog(&temp);
+        let secret = "notion-secret-12345";
+        let mock = spawn_http_mock(move |request| match (request.method.as_str(), request.target.as_str()) {
+            ("GET", "/v1/users/me") => MockReply::json(200, json!({ "type": "bot", "name": "Test" })),
+            ("POST", "/v1/search") => MockReply::json(
+                200,
+                json!({ "results": [{ "id": "page-1", "object": "page", "url": "https://notion.test/page-1" }] }),
+            ),
+            ("GET", "/v1/pages/page-1") => MockReply::json(
+                200,
+                json!({ "id": "page-1", "title": [{ "plain_text": "Roadmap" }] }),
+            ),
+            ("POST", "/v1/pages") => MockReply::json(
+                200,
+                json!({ "id": "page-2", "url": "https://notion.test/page-2" }),
+            ),
+            _ => MockReply::text(404, "not found"),
+        });
+
+        let preset = notion_http_preset();
+        assert_eq!(preset["id"], json!("notion-http"));
+        assert_eq!(preset["kind"], json!("HTTP"));
+        let mut config = preset["config"].as_object().cloned().expect("preset config");
+        config.insert("baseUrl".into(), json!(mock.url()));
+        config.insert("token".into(), json!(secret));
+        config.insert("probePath".into(), json!("/v1/users/me"));
+        let id = save_http(&catalog, "Notion HTTP copy", config).expect("save preset copy");
+
+        // The static NOTION connector is untouched.
+        let static_notion = connector::descriptor("NOTION").expect("NOTION");
+        let static_tools: Vec<&str> = static_notion.tools.iter().map(|(name, _)| *name).collect();
+        assert_eq!(static_tools, vec!["notion_search", "notion_read_page", "notion_create_page"]);
+
+        let overview = overview_for_state(&catalog, None).expect("overview");
+        let row = overview.connectors.iter().find(|row| row.id == id).expect("row");
+        let tools: Vec<(&str, bool)> = row.tools.iter().map(|tool| (tool.name.as_str(), tool.write)).collect();
+        assert_eq!(
+            tools,
+            vec![
+                ("notion_search", false),
+                ("notion_read_page", false),
+                ("notion_create_page", true),
+            ]
+        );
+        assert_eq!(row.secrets_set, vec!["token".to_string()]);
+
+        let probe = probe_for_state(&catalog, &id).expect("probe");
+        assert!(probe.ok, "{probe:?}");
+
+        let search = call_tool_in(&catalog, &id, "notion_search", &json!({ "query": "roadmap" }));
+        assert_eq!(search["ok"], json!(true), "{search}");
+        assert_eq!(search["value"]["data"]["results"][0]["id"], json!("page-1"));
+        let requests = mock.requests();
+        let search_request = requests.last().expect("search request");
+        assert_eq!(search_request.method, "POST");
+        assert_eq!(search_request.target, "/v1/search");
+        assert_eq!(search_request.header("Authorization"), Some(format!("Bearer {secret}").as_str()));
+        assert_eq!(search_request.header("Notion-Version"), Some("2026-03-11"));
+        let search_body: Value = serde_json::from_str(&search_request.body).expect("search body");
+        assert_eq!(search_body["query"], json!("roadmap"));
+        assert_eq!(search_body["page_size"], json!(10));
+
+        let read = call_tool_in(&catalog, &id, "notion_read_page", &json!({ "page_id": "page-1" }));
+        assert_eq!(read["ok"], json!(true), "{read}");
+        assert_eq!(read["value"]["data"]["id"], json!("page-1"));
+        let read_request = mock.requests().last().expect("read request").clone();
+        assert_eq!(read_request.method, "GET");
+        assert_eq!(read_request.target, "/v1/pages/page-1");
+
+        let created = call_tool_in(
+            &catalog,
+            &id,
+            "notion_create_page",
+            &json!({ "parent_id": "page-1", "title": "New page" }),
+        );
+        assert_eq!(created["ok"], json!(true), "{created}");
+        assert_eq!(created["value"]["data"]["id"], json!("page-2"));
+        let create_request = mock.requests().last().expect("create request").clone();
+        assert_eq!(create_request.method, "POST");
+        assert_eq!(create_request.target, "/v1/pages");
+        let create_body: Value = serde_json::from_str(&create_request.body).expect("create body");
+        assert_eq!(create_body["parent"]["page_id"], json!("page-1"));
+        assert_eq!(
+            create_body["properties"]["title"][0]["text"]["content"],
+            json!("New page")
+        );
+    }
+
+    #[test]
+    fn http_connector_bounds_oversize_responses_and_timeouts() {
+        let temp = HttpTempDir::new("limits");
+        let catalog = http_catalog(&temp);
+        let oversized = "x".repeat(256 * 1024 + 16);
+        let mock = spawn_http_mock(move |_request| MockReply::text(200, &oversized));
+        let config = http_config(
+            &mock.url(),
+            "none",
+            json!([{ "name": "big", "method": "GET", "path": "/big", "readOnly": true }]),
+            &[],
+        );
+        let id = save_http(&catalog, "big-api", config).expect("save");
+        let result = call_tool_in(&catalog, &id, "big", &json!({}));
+        assert_eq!(result["ok"], json!(false));
+        assert!(
+            result["error"].as_str().unwrap_or_default().contains("256 KiB"),
+            "{result}"
+        );
+
+        // A slow server times out through the same bounded transport.
+        let slow = spawn_http_mock(|_request| {
+            let mut reply = MockReply::text(200, "late");
+            reply.delay = Duration::from_millis(600);
+            reply
+        });
+        let outgoing = declarative::Outgoing {
+            method: "GET".into(),
+            url: format!("{}/slow", slow.url()),
+            headers: Vec::new(),
+            body: None,
+        };
+        let error = declarative::send_with_timeout(&outgoing, Duration::from_millis(150), &[])
+            .expect_err("must time out");
+        assert!(error.contains("超时"), "{error}");
     }
 }

@@ -23,6 +23,7 @@ pub enum FieldKind {
     Number,
     Select,
     Tags,
+    Textarea,
 }
 
 /// One option of a `select` field: the stored value and its label.
@@ -135,6 +136,25 @@ impl ConnectorField {
             options: &[],
         }
     }
+
+    const fn textarea(
+        key: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        placeholder: &'static str,
+        required: bool,
+    ) -> Self {
+        Self {
+            key,
+            label,
+            hint,
+            placeholder,
+            kind: FieldKind::Textarea,
+            secret: false,
+            required,
+            options: &[],
+        }
+    }
 }
 
 /// A connector type: what the page can add, and which fields it asks for.
@@ -209,6 +229,9 @@ impl ConnectorType {
                 )));
             }
         }
+        if self.id == "HTTP" {
+            crate::http_connector::validate_config(config, saved).map_err(Error::Rejected)?;
+        }
         Ok(())
     }
 
@@ -220,6 +243,9 @@ impl ConnectorType {
         config: &serde_json::Map<String, serde_json::Value>,
         saved: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> serde_json::Map<String, serde_json::Value> {
+        if self.id == "HTTP" {
+            return crate::http_connector::normalize_config(config, saved);
+        }
         let mut out = serde_json::Map::new();
         for field in self.fields {
             let value = config
@@ -411,6 +437,81 @@ const NOTION_FIELDS: &[ConnectorField] = &[
     ),
 ];
 
+const AUTH_TYPES: &[FieldOption] = &[
+    FieldOption {
+        value: "none",
+        label: "无认证",
+    },
+    FieldOption {
+        value: "bearer",
+        label: "Bearer 令牌",
+    },
+    FieldOption {
+        value: "header",
+        label: "自定义请求头",
+    },
+    FieldOption {
+        value: "basic",
+        label: "Basic 用户名与密码",
+    },
+];
+
+const HTTP_FIELDS: &[ConnectorField] = &[
+    ConnectorField::text(
+        "baseUrl",
+        "接口地址（baseUrl）",
+        "服务根地址，只支持 http:// 或 https://，不能包含用户名密码；所有工具路径都挂在它下面",
+        "https://api.example.com",
+        true,
+    ),
+    ConnectorField::select(
+        "authType",
+        "认证方式",
+        "留空等于 none；Bearer / Basic 用 token，自定义请求头用 headerName 与 headerValue",
+        AUTH_TYPES,
+    ),
+    ConnectorField::password(
+        "token",
+        "令牌 / 密码（token）",
+        "Bearer 令牌或 Basic 密码；修改时留空表示不改",
+        false,
+    ),
+    ConnectorField::text(
+        "username",
+        "Basic 用户名",
+        "仅 authType=basic 时需要",
+        "",
+        false,
+    ),
+    ConnectorField::text(
+        "headerName",
+        "自定义认证请求头名称",
+        "仅 authType=header 时需要，例如 X-API-Key",
+        "",
+        false,
+    ),
+    ConnectorField::password(
+        "headerValue",
+        "自定义认证请求头值",
+        "仅 authType=header 时需要；修改时留空表示不改",
+        false,
+    ),
+    ConnectorField::text(
+        "probePath",
+        "探测路径",
+        "校验连接时用 GET 请求这个相对路径，留空默认 /",
+        "/",
+        false,
+    ),
+    ConnectorField::textarea(
+        "tools",
+        "工具定义（JSON 数组）",
+        "最多 20 个工具，总长不超过 16 KiB；每个工具声明 name / method / path / query / headers / body / readOnly / responsePath，路径与参数里的 {name} 会由调用参数替换",
+        "[{\"name\":\"list_contacts\",\"description\":\"列出联系人\",\"method\":\"GET\",\"path\":\"/contacts\",\"readOnly\":true}]",
+        true,
+    ),
+];
+
 const DINGTALK_FIELDS: &[ConnectorField] = &[
     ConnectorField::password(
         "appKey",
@@ -475,6 +576,15 @@ pub fn types() -> Vec<ConnectorType> {
                 ("notion_read_page", "读取一个页面的标题与正文块"),
                 ("notion_create_page", "在指定父页面下新建一页（可选带正文）"),
             ],
+        },
+        ConnectorType {
+            id: "HTTP",
+            name: "HTTP 接口",
+            description: "用声明式 HTTP 工具接入任意 REST / OpenAPI 服务：只访问配置的 baseUrl 与已声明工具，写工具仍需确认",
+            capabilities: &["read", "write"],
+            fields: HTTP_FIELDS,
+            // Dynamic: each configured HTTP connector declares its own tools.
+            tools: &[],
         },
         ConnectorType {
             id: "DINGTALK_DOC",
@@ -590,12 +700,50 @@ mod tests {
     #[test]
     fn every_type_declares_tools_and_required_keys() {
         for kind in types() {
-            assert!(!kind.tools.is_empty(), "{} has no tools", kind.id);
+            if kind.id == "HTTP" {
+                // HTTP declares its tools per configured connector.
+                let keys: Vec<&str> = kind.fields.iter().map(|field| field.key).collect();
+                assert!(keys.contains(&"tools"), "HTTP needs a tools field");
+            } else {
+                assert!(!kind.tools.is_empty(), "{} has no tools", kind.id);
+            }
             assert!(descriptor(kind.id).is_some());
         }
         assert!(!descriptor("MAIL").unwrap().required_keys().is_empty());
         assert!(!descriptor("NOTION").unwrap().required_keys().is_empty());
         assert!(descriptor("nope").is_none());
+    }
+
+    #[test]
+    fn http_type_exposes_declarative_fields_and_validates_tools() {
+        let http = descriptor("HTTP").expect("http");
+        let keys: Vec<&str> = http.fields.iter().map(|field| field.key).collect();
+        for key in [
+            "baseUrl",
+            "authType",
+            "token",
+            "username",
+            "headerName",
+            "headerValue",
+            "probePath",
+            "tools",
+        ] {
+            assert!(keys.contains(&key), "missing HTTP field {key}");
+        }
+        let tools_field = http.fields.iter().find(|field| field.key == "tools").expect("tools");
+        assert_eq!(tools_field.kind, FieldKind::Textarea);
+        let draft = config(&[
+            ("baseUrl", "http://127.0.0.1:9"),
+            ("authType", "none"),
+            (
+                "tools",
+                r#"[{"name":"ping","method":"GET","path":"/ping","readOnly":true}]"#,
+            ),
+        ]);
+        assert!(http.validate(&draft, None).is_ok());
+        let (public, set) = http.public_config(&draft);
+        assert_eq!(public.get("baseUrl").and_then(|v| v.as_str()), Some("http://127.0.0.1:9"));
+        assert!(set.is_empty());
     }
 
     #[test]

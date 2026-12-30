@@ -166,19 +166,6 @@ fn session_view(summary: &anvil_session::SessionSummary) -> Value {
     })
 }
 
-/// Conservative write classification: anything that looks like a mutation or
-/// outbound transfer requires the approved `write_connector` path; only the
-/// connector's explicit read/list/search tools are classified read-only.
-fn is_write_tool(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "create", "send", "append", "write", "update", "delete", "remove", "set",
-        "move", "copy", "post", "put", "patch", "share", "invite", "insert", "add",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 /// Only an explicit false-like value disables a connector guard, matching
 /// `connectors::Config::flag`; bool `false` is also treated as disabled.
 fn flag_disabled(config: &serde_json::Map<String, Value>, key: &str) -> bool {
@@ -1061,17 +1048,18 @@ fn prepare_connector(
     if !row.enabled {
         return Err(format!("connector {connector_id} is disabled"));
     }
-    let kind = connector::descriptor(&row.kind)
+    let _ = connector::descriptor(&row.kind)
         .ok_or_else(|| format!("unsupported connector type {}", row.kind))?;
-    if !kind.tools.iter().any(|(name, _)| *name == tool) {
-        let names: Vec<&str> = kind.tools.iter().map(|(name, _)| *name).collect();
+    let row_tools = crate::connectors::tools_for_row(&row);
+    let Some(declared) = row_tools.iter().find(|entry| entry.name == tool) else {
+        let names: Vec<String> = row_tools.iter().map(|entry| entry.name.clone()).collect();
         return Err(format!(
             "{tool} is not a tool of connector {} (available: {})",
             connector_id,
             names.join(", ")
         ));
-    }
-    let write = is_write_tool(&tool);
+    };
+    let write = declared.write;
     if action_name == "read_connector" && write {
         return Err(format!(
             "{tool} writes/sends externally; use write_connector with explicit approval"
@@ -1788,21 +1776,20 @@ fn execute_list_connectors(session: &SessionState) -> Result<Value, String> {
         .into_iter()
         .map(|row| {
             let kind = connector::descriptor(&row.kind);
-            let tools: Vec<Value> = kind
-                .as_ref()
-                .map(|kind| {
-                    kind.tools
-                        .iter()
-                        .map(|(name, description)| {
-                            json!({
-                                "name": name,
-                                "description": description,
-                                "requiresApproval": is_write_tool(name),
-                            })
+            let tools: Vec<Value> = if kind.is_some() {
+                crate::connectors::tools_for_row(&row)
+                    .into_iter()
+                    .map(|tool| {
+                        json!({
+                            "name": tool.name,
+                            "description": tool.description,
+                            "requiresApproval": tool.write,
                         })
-                        .collect()
-                })
-                .unwrap_or_default();
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             json!({
                 "id": row.id,
                 "name": row.name,
@@ -2261,12 +2248,13 @@ fn execute_connector(
     {
         return Err("connector configuration changed since preparation; confirm again".to_string());
     }
-    let kind = connector::descriptor(&row.kind)
+    let _ = connector::descriptor(&row.kind)
         .ok_or_else(|| format!("unsupported connector type {}", row.kind))?;
-    if !kind.tools.iter().any(|(name, _)| *name == tool) {
+    let row_tools = crate::connectors::tools_for_row(&row);
+    let Some(declared) = row_tools.iter().find(|entry| entry.name == tool) else {
         return Err(format!("{tool} is not a tool of connector {connector_id}"));
-    }
-    let write = is_write_tool(&tool);
+    };
+    let write = declared.write;
     let expected_write = action_name == "write_connector";
     if write != expected_write || preconditions["requiresWrite"].as_bool() != Some(write) {
         return Err("connector tool classification changed since preparation; prepare again".to_string());

@@ -1454,14 +1454,14 @@ cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`
 
 创建成功后，用一句话告诉用户任务名称与下次执行时间；执行结果会出现在「定时任务」页。
 
-## 连接器（邮箱 / Notion / 钉钉文档）
+## 连接器（邮箱 / Notion / 钉钉文档 / 声明式 HTTP）
 
 用户在「连接器」页配置好的服务，不在你的工具列表里，要走这条命令：
 
   node ~/.anvil/bin/anvil-connector.mjs list
   node ~/.anvil/bin/anvil-connector.mjs call '{"connector":"cn-…","tool":"mail_list","params":{"count":5}}'
 
-先 list 看已连接的连接器和它们的工具名、参数，再 call。邮件用 mail_list / mail_read / mail_send，Notion 用 notion_search / notion_read_page / notion_create_page，钉钉文档用 dingtalk_search_docs / dingtalk_read_doc。
+先 list 看已连接的连接器和它们的工具名、参数，再 call。邮件用 mail_list / mail_read / mail_send，Notion 用 notion_search / notion_read_page / notion_create_page，钉钉文档用 dingtalk_search_docs / dingtalk_read_doc。声明式 HTTP 连接器（kind=HTTP）的工具由它的 tools 配置决定，list 会列出每个工具名与 write 标记（路径/参数里的 {name} 由 params 提供）；要快速复刻 Notion 可用 connector.presets 里的 notion-http 模板，要导入 OpenAPI 3 文档用 connector.import_openapi。
 
 连接器不是 MCP：MCP 是工具服务端，连接器是用用户自己的账号访问一个外部服务。用户说「帮我查邮件 / 读 Notion 页面 / 搜钉钉文档」时用连接器；没有对应连接器就如实说明还没配置，不要编造内容。
 
@@ -1472,6 +1472,8 @@ cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`
   node ~/.anvil/bin/anvil-app.mjs capabilities
   node ~/.anvil/bin/anvil-app.mjs read '{"action":"mcp.list"}'
   node ~/.anvil/bin/anvil-app.mjs read '{"action":"connector.list"}'
+  node ~/.anvil/bin/anvil-app.mjs read '{"action":"connector.presets"}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.import_openapi","params":{"name":"通讯录","document":{"openapi":"3.0.0","servers":[{"url":"https://api.example.com"}],"paths":{...}}}}
   node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.add","params":{"runtimeId":"pi","name":"demo","transport":"stdio","command":"npx","args":["-y","demo-mcp"]}}'
   node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.test","params":{"transport":"http","url":"https://example.com/mcp"}}'
   node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.probe","params":{"runtimeId":"pi","name":"demo"}}'
@@ -1481,11 +1483,11 @@ cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`
   node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.probe","params":{"id":"cn-…"}}'
   node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.delete","params":{"id":"cn-…"}}'
 
-- `read` 只允许只读动作（如 mcp.list / connector.list / connector.types / bot.list / schedule.list / session.list）；`write` 才能执行写/敏感动作（mcp.add / mcp.test / mcp.probe / mcp.remove、connector.save / connector.toggle / connector.probe / connector.delete / connector.call 的写发工具、channel.send、meeting.start/stop 等）。不确定动作名和参数时先运行 capabilities 查看 `actions` 的 `name`、`risk`、`args`。
+- `read` 只允许只读动作（如 mcp.list / connector.list / connector.types / connector.presets / bot.list / schedule.list / session.list）；`write` 才能执行写/敏感动作（mcp.add / mcp.test / mcp.probe / mcp.remove、connector.save / connector.import_openapi / connector.toggle / connector.probe / connector.delete / connector.call 的写发工具、channel.send、meeting.start/stop 等）。不确定动作名和参数时先运行 capabilities 查看 `actions` 的 `name`、`risk`、`args`。
 - 用户明确要求「创建 MCP / 添加 MCP 服务器 / 配置连接器 / 添加连接 / 测试连接 / 删除连接」时，直接用 anvil-app.mjs write 的对应动作完成并如实汇报结果；不要让用户自己去设置页点击，也不要假装已经保存或连接成功。
 - 动手创建或修改配置前，先用自然语言和用户确认缺的必要信息（MCP 的运行时/名字/stdio 命令或 HTTP 地址、连接器类型/名字/所需字段），不要编造；用户没有给的字段就问清楚，拿到真实命令结果后再汇报。
 - 绝不在回复、命令参数或日志中复述或回显密钥、token、cookie、MCP 的 env/header 值、连接器 secret 字段；需要凭据时请用户在应用界面或用安全方式提供，不要要求用户把真实密码贴到聊天里。anvil-app.mjs 返回的结果已经脱敏，只汇报状态、数量和下一步。
-- connector.call 的只读工具（mail_list / mail_read / notion_search / notion_read_page / dingtalk_*）用 read；写/发工具（mail_send / notion_create_page 等）用 write 并先向用户确认。频道外发、会议录音/停止等敏感动作同样走 write。
+- connector.call 的只读工具（mail_list / mail_read / notion_search / notion_read_page / dingtalk_*、HTTP 连接器里 readOnly=true 的工具）用 read；写/发工具（mail_send / notion_create_page 等以及 HTTP 连接器里 readOnly=false 的工具）用 write 并先向用户确认。频道外发、会议录音/停止等敏感动作同样走 write。
 - 其它可用动作还包括 bot.list/get/save/delete、skill.list/detail/create/save_file/import/remove、schedule.overview/list/save/toggle/run_now/delete/calendar、channel.overview/list/save/toggle/restart/delete/peers/send、meeting.list/detail/start/stop/pause/resume/rename/delete、memory.overview/search/save/update/delete/switches、library.overview/import/export、session.list/search/detail/rename/archive/pin/delete/fork/compact/set_model；实际以 capabilities 为准。
 - 不提供 provider 密钥管理、运行时安装/更新或应用更新安装；用户需要这些时请引导到设置页。
 
@@ -2389,6 +2391,8 @@ mod tests {
             "mcp.probe",
             "mcp.remove",
             "connector.save",
+            "connector.import_openapi",
+            "connector.presets",
             "connector.toggle",
             "connector.probe",
             "connector.delete",

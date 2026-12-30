@@ -1,0 +1,16 @@
+{
+  "id": "notion-http",
+  "name": "Notion（HTTP 副本）",
+  "kind": "HTTP",
+  "description": "用声明式 HTTP 工具复制现有 Notion 连接器的搜索、读页面、建页面三个工具；内置 NOTION 类型保持不变，这只是可保存的示例模板",
+  "config": {
+    "baseUrl": "https://api.notion.com",
+    "authType": "bearer",
+    "token": "",
+    "username": "",
+    "headerName": "",
+    "headerValue": "",
+    "probePath": "/v1/users/me",
+    "tools": "[{\"name\":\"notion_search\",\"description\":\"搜索可访问的页面与数据库\",\"method\":\"POST\",\"path\":\"/v1/search\",\"headers\":{\"Notion-Version\":\"2026-03-11\"},\"body\":{\"page_size\":10,\"query\":\"{query}\"},\"readOnly\":true},{\"name\":\"notion_read_page\",\"description\":\"读取一个页面的标题与正文块\",\"method\":\"GET\",\"path\":\"/v1/pages/{page_id}\",\"headers\":{\"Notion-Version\":\"2026-03-11\"},\"readOnly\":true},{\"name\":\"notion_create_page\",\"description\":\"在指定父页面下新建一页\",\"method\":\"POST\",\"path\":\"/v1/pages\",\"headers\":{\"Notion-Version\":\"2026-03-11\"},\"body\":{\"parent\":{\"page_id\":\"{parent_id}\"},\"properties\":{\"title\":[{\"type\":\"text\",\"text\":{\"content\":\"{title}\"}}]}},\"readOnly\":false}]"
+  }
+}

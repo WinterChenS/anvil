@@ -116,7 +116,9 @@ fn capabilities_and_whitelist_modes_are_enforced() {
         "mcp.remove",
         "connector.types",
         "connector.list",
+        "connector.presets",
         "connector.save",
+        "connector.import_openapi",
         "connector.toggle",
         "connector.probe",
         "connector.delete",
@@ -478,8 +480,9 @@ fn connector_crud_probe_and_call_share_the_host_store_and_redact_secrets() {
     );
     assert_eq!(types["ok"], json!(true));
     let type_list = types["types"].as_array().expect("types");
-    assert_eq!(type_list.len(), 3);
+    assert_eq!(type_list.len(), 4);
     assert!(type_list.iter().any(|item| item["id"] == json!("MAIL")));
+    assert!(type_list.iter().any(|item| item["id"] == json!("HTTP")));
 
     let saved = dispatch(
         Some(&catalog),
@@ -1104,4 +1107,252 @@ fn redaction_handles_secret_keys_and_secret_value_scrubbing() {
     assert_eq!(redacted["safe"], json!("[redacted]"));
     assert_eq!(redacted["emptySecret"], json!(""));
     assert_eq!(redacted["nested"]["password"], json!("[redacted]"));
+}
+
+#[test]
+fn connector_presets_and_import_openapi_persist_and_classify_dynamic_tools() {
+    let temp = TempDir::new("http-import");
+    let (catalog, _home) = temp_catalog(&temp);
+    let secret = "openapi-bearer-secret-77";
+
+    let presets = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.presets",
+        json!({}),
+        AppActionMode::Read,
+    );
+    assert_eq!(presets["ok"], json!(true), "{presets}");
+    let notion = presets["presets"]
+        .as_array()
+        .expect("presets")
+        .iter()
+        .find(|preset| preset["id"] == json!("notion-http"))
+        .expect("notion-http preset");
+    assert_eq!(notion["kind"], json!("HTTP"));
+    let preset_config = notion["config"].as_object().expect("preset config");
+    assert_eq!(preset_config["baseUrl"], json!("https://api.notion.com"));
+    assert_eq!(preset_config["authType"], json!("bearer"));
+    let preset_tools = anvil_catalog::http_connector::parse_tools(
+        preset_config["tools"].as_str().expect("preset tools"),
+    )
+    .expect("preset tools parse");
+    assert_eq!(preset_tools.len(), 3);
+
+    // Saving the preset template (with a caller token and local baseUrl) goes
+    // through the same connector.save path as every other connector.
+    let mut saved_preset_config = preset_config.clone();
+    saved_preset_config.insert("baseUrl".into(), json!("http://127.0.0.1:9"));
+    saved_preset_config.insert("token".into(), json!(secret));
+    let saved_preset = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.save",
+        json!({ "kind": "HTTP", "name": "Notion copy", "config": saved_preset_config }),
+        AppActionMode::Write,
+    );
+    assert_eq!(saved_preset["ok"], json!(true), "{saved_preset}");
+    assert_eq!(saved_preset["connector"]["tools"].as_array().map(Vec::len), Some(3));
+    assert_no_secret(&saved_preset, secret, "preset connector.save");
+
+    let spec = json!({
+        "openapi": "3.0.0",
+        "servers": [{ "url": "https://api.example.test" }],
+        "components": {
+            "securitySchemes": { "bearer": { "type": "http", "scheme": "bearer" } }
+        },
+        "paths": {
+            "/reports": {
+                "get": {
+                    "operationId": "create_report",
+                    "summary": "列出报表",
+                    "parameters": [
+                        { "name": "limit", "in": "query", "required": true, "schema": { "type": "integer" } }
+                    ]
+                }
+            },
+            "/sync": {
+                "post": {
+                    "operationId": "sync",
+                    "requestBody": {
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": { "since": { "type": "string" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let document = serde_json::to_string(&spec).expect("spec json");
+
+    // Import is a write action: app.read rejects it before dispatch.
+    let read_only_import = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.import_openapi",
+        json!({ "name": "blocked", "document": document }),
+        AppActionMode::Read,
+    );
+    assert_eq!(read_only_import["ok"], json!(false));
+    assert_eq!(read_only_import["code"], json!("write_action_requires_approval"));
+
+    let imported = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.import_openapi",
+        json!({
+            "name": "Reports API",
+            "document": document,
+            "baseUrl": "http://127.0.0.1:9",
+            "token": secret
+        }),
+        AppActionMode::Write,
+    );
+    assert_eq!(imported["ok"], json!(true), "{imported}");
+    let id = imported["id"].as_str().expect("imported id");
+    assert_eq!(imported["kind"], json!("HTTP"));
+    assert_eq!(imported["toolCount"], json!(2));
+    assert_eq!(imported["tools"][0]["name"], json!("create_report"));
+    assert_eq!(imported["tools"][0]["write"], json!(false));
+    assert_eq!(imported["tools"][1]["name"], json!("sync"));
+    assert_eq!(imported["tools"][1]["write"], json!(true));
+    assert_eq!(imported["connector"]["secretsSet"], json!(["token"]));
+    assert_eq!(imported["connector"]["config"]["token"], json!(""));
+    assert_no_secret(&imported, secret, "connector.import_openapi result");
+
+    // The row is persisted and listed redacted.
+    let listed = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.list",
+        json!({}),
+        AppActionMode::Read,
+    );
+    assert!(listed["connectors"].as_array().expect("connectors").iter().any(|row| row["id"] == json!(id)));
+    assert_no_secret(&listed, secret, "connector.list after import");
+
+    // Dynamic risk classification follows the declared readOnly flag, not the
+    // tool name: the heuristic would call `create_report` a write and `sync` a read.
+    let call_read = json!({ "connector": id, "tool": "create_report" });
+    let call_write = json!({ "connector": id, "tool": "sync" });
+    assert_eq!(
+        resolve_risk_for(Some(&catalog), "connector.call", &call_read),
+        Some(RiskClass::Read)
+    );
+    assert_eq!(
+        resolve_risk_for(Some(&catalog), "connector.call", &call_write),
+        Some(RiskClass::SensitiveWrite)
+    );
+    assert_eq!(resolve_risk("connector.call", &call_read), Some(RiskClass::SensitiveWrite));
+    assert_eq!(resolve_risk("connector.call", &call_write), Some(RiskClass::Read));
+
+    // A write tool cannot go through app.read; the read-only tool passes the
+    // mode gate and fails later on its missing required parameter (no network).
+    let denied_write = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.call",
+        json!({ "connector": id, "tool": "sync", "params": { "since": "x" } }),
+        AppActionMode::Read,
+    );
+    assert_eq!(denied_write["ok"], json!(false));
+    assert_eq!(denied_write["code"], json!("write_action_requires_approval"));
+    let missing_param = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.call",
+        json!({ "connector": id, "tool": "create_report", "params": {} }),
+        AppActionMode::Read,
+    );
+    assert_eq!(missing_param["ok"], json!(false));
+    assert!(
+        missing_param["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("缺少参数：limit"),
+        "{missing_param}"
+    );
+    assert_no_secret(&missing_param, secret, "connector.call failure");
+
+    // Custom-header auth secrets are accepted only as write-only fields and
+    // scrubbed from every returned view.
+    let header_secret = "hdr-secret-value-42";
+    let header_import = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.import_openapi",
+        json!({
+            "name": "Header API",
+            "document": document,
+            "baseUrl": "http://127.0.0.1:9",
+            "authType": "header",
+            "headerName": "X-API-Key",
+            "headerValue": header_secret
+        }),
+        AppActionMode::Write,
+    );
+    assert_eq!(header_import["ok"], json!(true), "{header_import}");
+    assert_eq!(header_import["connector"]["secretsSet"], json!(["headerValue"]));
+    assert_eq!(header_import["connector"]["config"]["headerValue"], json!(""));
+    assert_no_secret(&header_import, header_secret, "header import");
+
+    // OpenAPI import rejects malformed documents and oversized payloads.
+    for bad in [
+        json!({ "name": "bad", "document": "not json" }),
+        json!({ "name": "bad", "document": { "openapi": "3.0.0", "paths": {} } }),
+        json!({ "name": "bad", "document": { "openapi": "2.0", "paths": {} } }),
+        json!({ "name": "bad", "document": "x".repeat(512 * 1024 + 10) }),
+    ] {
+        let rejected = dispatch(
+            Some(&catalog),
+            None,
+            None,
+            "connector.import_openapi",
+            bad,
+            AppActionMode::Write,
+        );
+        assert_eq!(rejected["ok"], json!(false), "{rejected}");
+    }
+
+    // connector.save accepts a full 16 KiB-bounded tools declaration for HTTP.
+    let many_tools: Vec<Value> = (0..20)
+        .map(|index| {
+            json!({
+                "name": format!("tool_{index}"),
+                "description": "说明".repeat(90),
+                "method": "GET",
+                "path": format!("/items/{index}"),
+                "readOnly": true
+            })
+        })
+        .collect();
+    let large_tools = serde_json::to_string(&many_tools).expect("tools json");
+    assert!(large_tools.len() > 4_096 && large_tools.len() < 16 * 1024);
+    let mut large_config = Map::new();
+    large_config.insert("baseUrl".into(), json!("http://127.0.0.1:9"));
+    large_config.insert("authType".into(), json!("none"));
+    large_config.insert("tools".into(), json!(large_tools));
+    let saved_large = dispatch(
+        Some(&catalog),
+        None,
+        None,
+        "connector.save",
+        json!({ "kind": "HTTP", "name": "Large tools", "config": large_config }),
+        AppActionMode::Write,
+    );
+    assert_eq!(saved_large["ok"], json!(true), "{saved_large}");
+    assert_eq!(saved_large["connector"]["tools"].as_array().map(Vec::len), Some(20));
 }

@@ -7522,3 +7522,105 @@ fn app_tool_output_redacts_secrets_and_reports_action_failure() {
     harness.cleanup();
     failed.cleanup();
 }
+
+#[test]
+fn openapi_import_requires_app_write_approval_and_app_read_is_denied_before_dispatch() {
+    let harness = make("app-openapi-import");
+    let sentinel = "anvil-import-secret-42";
+    harness.backend.set_app_response(json!({
+        "ok": true,
+        "action": "connector.import_openapi",
+        "summary": "应用操作 connector.import_openapi 已返回结果",
+        "id": "cn-http-1",
+        "kind": "HTTP",
+        "toolCount": 1,
+        "tools": [{ "name": "list_contacts", "description": "列出联系人", "write": false, "calls": 0, "failures": 0 }],
+        "connector": {
+            "id": "cn-http-1",
+            "kind": "HTTP",
+            "config": { "baseUrl": "https://api.example.test", "token": "" },
+            "secretsSet": ["token"],
+            "tools": [{ "name": "list_contacts", "description": "列出联系人", "write": false, "calls": 0, "failures": 0 }]
+        }
+    }));
+    let params = json!({
+        "name": "Contacts",
+        "document": {
+            "openapi": "3.0.0",
+            "servers": [{ "url": "https://api.example.test" }],
+            "paths": { "/contacts": { "get": { "operationId": "list_contacts" } } }
+        },
+        "token": sentinel
+    });
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            {
+                "name": "app.read",
+                "arguments": { "action": "connector.import_openapi", "params": params },
+                "callId": "import-read"
+            },
+            {
+                "name": "app.write",
+                "arguments": { "action": "connector.import_openapi", "params": params },
+                "callId": "import-write"
+            }
+        ],
+        "operations": []
+    }));
+    harness.reasoner.push(json!({ "reply": "已按审批结果处理 OpenAPI 导入。", "operations": [] }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "导入这个 OpenAPI 文档" }), START)
+        .expect("send");
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许 Anvi 操作应用/连接器", None).is_some(),
+            3_000
+        ),
+        "connector.import_openapi approval card did not appear"
+    );
+    let card = approval_card_matching(&harness, "允许 Anvi 操作应用/连接器", None).expect("card");
+    let id = card["id"].as_str().expect("id").to_string();
+    let preview = card["preview"].as_str().expect("preview");
+    assert!(preview.contains("connector.import_openapi"), "{preview}");
+    assert!(!preview.contains(sentinel), "approval preview leaked secret: {preview}");
+    assert!(!harness.snapshot().to_string().contains(sentinel));
+
+    harness
+        .superbot
+        .command(json!({ "type": "decide", "id": id, "approve": true }), START + 1_000)
+        .expect("approve");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    let calls = harness.backend.app_calls();
+    assert_eq!(calls.len(), 1, "only the approved write reaches the dispatcher: {calls:?}");
+    assert_eq!(calls[0].0, "connector.import_openapi");
+    assert!(calls[0].2, "app.write must call the dispatcher in write mode");
+    assert_eq!(calls[0].1["name"], json!("Contacts"));
+
+    let audit = audits(&harness.data_dir);
+    assert!(
+        audit.iter().any(|entry| {
+            entry["tool"] == json!("app.read")
+                && entry["decision"] == json!("deny")
+                && entry["argsSummary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("connector.import_openapi")
+        }),
+        "app.read on connector.import_openapi must be denied before dispatch: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|entry| {
+            entry["tool"] == json!("app.write")
+                && entry["decision"] == json!("require_approval")
+                && entry["argsSummary"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("connector.import_openapi")
+        }),
+        "app.write on connector.import_openapi must require approval: {audit:?}"
+    );
+    harness.cleanup();
+}
