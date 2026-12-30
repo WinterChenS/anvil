@@ -2971,7 +2971,9 @@ export default function SuperbotPage() {
         </li>
       )
     }
-    if (message.role === 'assistant') {
+    // Proactive follow-ups keep their own role for timeline semantics, but read
+    // as an ordinary assistant reply: same bubble, no dedicated card or badge.
+    if (message.role === 'assistant' || message.role === 'followup') {
       const entries = entry.approvals
       const pendings = entry.pendings
       const attachApprovals = entries.length > 0 || pendings.length > 0
@@ -2980,11 +2982,11 @@ export default function SuperbotPage() {
           key={entry.key}
           data-timeline-key={entry.key}
           className={`sb-message sb-message-assistant${attachApprovals ? ' has-attachments' : ''}`}
-          data-role="assistant"
+          data-role={message.role}
           data-testid={`superbot-message-${message.id}`}
         >
           <div className="sb-bubble-wrap">
-            <span className="sb-sr-only sb-role">{t(ROLE_KEYS.assistant)}</span>
+            <span className="sb-sr-only sb-role">{t(ROLE_KEYS[message.role])}</span>
             {timestamp}
             <div
               className={`sb-bubble sb-bubble-assistant${attachApprovals ? ' has-attachments' : ''}`}
@@ -3005,30 +3007,6 @@ export default function SuperbotPage() {
                   language={language}
                 />
               ) : null}
-            </div>
-            {renderMessageReactions(message)}
-            {renderMessageMore(message)}
-          </div>
-        </li>
-      )
-    }
-    if (message.role === 'followup') {
-      return (
-        <li
-          key={entry.key}
-          data-timeline-key={entry.key}
-          className="sb-message sb-message-followup"
-          data-role="followup"
-          data-testid={`superbot-message-${message.id}`}
-        >
-          <div className="sb-bubble-wrap">
-            {timestamp}
-            <div className="sb-bubble sb-bubble-followup" {...messageContextMenuProps(message)}>
-              <span className="sb-followup-badge">
-                <Icon name="zap" size={12} />
-                <span className="sb-role">{t(ROLE_KEYS.followup)}</span>
-              </span>
-              <p className="sb-message-text selectable">{message.text}</p>
             </div>
             {renderMessageReactions(message)}
             {renderMessageMore(message)}

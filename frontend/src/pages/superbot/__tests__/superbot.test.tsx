@@ -435,11 +435,43 @@ describe('timeline and task interaction', () => {
     ])
     expect(rows[0]).toHaveTextContent('你')
     expect(rows[1]).toHaveTextContent('Anvi')
-    expect(rows[2]).toHaveTextContent('主动跟进')
+    expect(rows[2]).toHaveClass('sb-message-assistant')
+    expect(within(rows[2]).getByText('主动跟进')).toHaveClass('sb-sr-only')
     expect(rows[3]).toHaveTextContent('系统')
     expect(timeline).toHaveTextContent('待决策：是否含税')
     expect(timeline.textContent).not.toContain('SECRET_THINKING')
     expect(timeline.textContent).not.toContain('SECRET_INSTRUCTION')
+  })
+
+  it('renders a proactive follow-up with the ordinary assistant reply layout and no badge', async () => {
+    installHost({
+      snapshot: disabledSnapshot({
+        enabled: true,
+        messages: [
+          { id: 'm1', role: 'user', text: '查两个站点的报价', at: 1_000 },
+          { id: 'm2', role: 'assistant', text: '已拆分任务', at: 2_000 },
+          { id: 'm3', role: 'followup', text: '待决策：是否含税', at: 3_000 },
+        ],
+      }),
+    })
+    renderAt()
+
+    const assistantRow = await screen.findByTestId('superbot-message-m2')
+    const followupRow = screen.getByTestId('superbot-message-m3')
+    expect(followupRow).toHaveAttribute('data-role', 'followup')
+    expect(followupRow).toHaveClass('sb-message-assistant')
+    expect(followupRow).not.toHaveClass('sb-message-followup')
+    expect(followupRow.querySelector('.sb-role')).toHaveClass('sb-sr-only')
+    expect(followupRow.querySelector('time')).toHaveClass('sb-sr-only')
+    const followupBubble = followupRow.querySelector('.sb-bubble-assistant') as HTMLElement
+    expect(followupBubble).not.toBeNull()
+    expect(followupRow.querySelector('.sb-bubble-followup')).toBeNull()
+    expect(followupRow.querySelector('.sb-followup-badge')).toBeNull()
+    expect(followupBubble).toHaveTextContent('待决策：是否含税')
+    expect(within(followupBubble).queryByText('主动跟进')).toBeNull()
+    const assistantBubble = assistantRow.querySelector('.sb-bubble-assistant') as HTMLElement
+    expect(followupBubble.className).toBe(assistantBubble.className)
+    expect(followupRow.querySelector('.sb-message-more')).not.toBeNull()
   })
 
   it('keeps the composer available while busy, sends text and reports send failures without retry', async () => {
@@ -1028,7 +1060,10 @@ describe('localization', () => {
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('Step 1 / 1')
     expect(screen.getByTestId('superbot-task-t1')).toHaveTextContent('Browser')
     expect(screen.getByTestId('superbot-approve-ap-1')).toHaveTextContent('Approve')
-    expect(screen.getByTestId('superbot-message-m3')).toHaveTextContent('Proactive follow-up')
+    const followupRow = screen.getByTestId('superbot-message-m3')
+    expect(followupRow).toHaveClass('sb-message-assistant')
+    expect(within(followupRow).getByText('Proactive follow-up')).toHaveClass('sb-sr-only')
+    expect(followupRow.querySelector('.sb-followup-badge')).toBeNull()
     expect(page.textContent ?? '').not.toMatch(/[\u4e00-\u9fff]/)
     expect(page.textContent ?? '').not.toMatch(/superbot\.[a-z]/)
   })
@@ -1174,10 +1209,17 @@ describe('chat-first redesign', () => {
     expect(within(assistantBubble as HTMLElement).getByTestId('superbot-bubble-attachments')).toBeInTheDocument()
     expect(within(assistantBubble as HTMLElement).getByTestId('superbot-approval-ap-1')).toBeInTheDocument()
     const followupRow = screen.getByTestId('superbot-message-m3')
-    expect(followupRow).toHaveClass('sb-message-followup')
-    const followupBubble = followupRow.querySelector('.sb-bubble-followup')
+    expect(followupRow).toHaveClass('sb-message-assistant')
+    expect(followupRow).not.toHaveClass('sb-message-followup')
+    expect(followupRow).toHaveAttribute('data-role', 'followup')
+    expect(followupRow.querySelector('.sb-role')).toHaveClass('sb-sr-only')
+    expect(followupRow.querySelector('time')).toHaveClass('sb-sr-only')
+    expect(followupRow.querySelector('.sb-followup-badge')).toBeNull()
+    const followupBubble = followupRow.querySelector('.sb-bubble-assistant') as HTMLElement
     expect(followupBubble).not.toBeNull()
-    expect(within(followupBubble as HTMLElement).getByText('主动跟进')).toBeInTheDocument()
+    expect(followupRow.querySelector('.sb-bubble-followup')).toBeNull()
+    expect(followupBubble).toHaveTextContent('待决策：是否含税')
+    expect(within(followupBubble).queryByText('主动跟进')).toBeNull()
     const systemRow = screen.getByTestId('superbot-message-m4')
     expect(systemRow).toHaveClass('sb-message-system')
     expect(systemRow.querySelector('.sb-system-chip')).not.toBeNull()
@@ -1269,7 +1311,10 @@ describe('chat-first redesign', () => {
     expect(bubble.closest('.sb-message')).toBe(assistantRow)
     expect(screen.queryByTestId('superbot-inline-approvals')).toBeNull()
     expect(assistantRow.querySelector('.sb-avatar')).toBeNull()
-    expect(screen.getByTestId('superbot-message-m3').querySelector('.sb-bubble-followup')).not.toBeNull()
+    const followupRow = screen.getByTestId('superbot-message-m3')
+    expect(followupRow).toHaveClass('sb-message-assistant')
+    expect(followupRow.querySelector('.sb-bubble-assistant')).not.toBeNull()
+    expect(followupRow.querySelector('.sb-bubble-followup')).toBeNull()
     await user.click(within(card).getByTestId('superbot-approve-ap-bubble'))
     await waitFor(() =>
       expect(host.commandCalls()).toContainEqual({ type: 'decide', id: 'ap-bubble', approve: true }),
@@ -1465,6 +1510,9 @@ describe('chat-first redesign', () => {
       '.sb-context-bar',
       '.sb-switch',
       '.sb-kbd-hint',
+      '.sb-message-followup',
+      '.sb-bubble-followup',
+      '.sb-followup-badge',
     ]) {
       expect(css, removed).not.toContain(removed)
     }
@@ -1489,7 +1537,6 @@ describe('chat-first redesign', () => {
     for (const selector of [
       '.sb-bubble-user',
       '.sb-bubble-assistant',
-      '.sb-bubble-followup',
       '.sb-bubble-attachments',
       '.sb-system-chip',
       '.sb-inline-group',
@@ -1515,7 +1562,7 @@ describe('chat-first redesign', () => {
     expect(approvalBlock).not.toContain('--warn-soft')
     const taskBlock = css.slice(css.indexOf('.sb-task {'), css.indexOf('}', css.indexOf('.sb-task {')))
     expect(taskBlock).toMatch(/border:\s*0/)
-    for (const selector of ['.sb-bubble-user', '.sb-bubble-assistant', '.sb-bubble-followup']) {
+    for (const selector of ['.sb-bubble-user', '.sb-bubble-assistant']) {
       const index = css.indexOf(`${selector} {`)
       expect(index, selector).toBeGreaterThanOrEqual(0)
       expect(css.slice(index, css.indexOf('}', index))).toMatch(/border-radius/)

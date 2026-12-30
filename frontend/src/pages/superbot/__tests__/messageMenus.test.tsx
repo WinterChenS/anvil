@@ -254,10 +254,17 @@ describe('superbot message menu', () => {
     fireEvent(window, new Event('blur'))
     await waitFor(() => expect(screen.queryByTestId('superbot-message-menu')).toBeNull())
 
-    // The followup bubble uses the same menu; the user menu has no reaction row.
+    // The follow-up renders and menus like an assistant reply; the user menu has no reaction row.
+    const followupRow = screen.getByTestId('superbot-message-f1')
+    expect(followupRow).toHaveClass('sb-message-assistant')
+    expect(followupRow.querySelector('.sb-bubble-assistant')).not.toBeNull()
+    expect(followupRow.querySelector('.sb-followup-badge')).toBeNull()
     await user.click(screen.getByTestId('superbot-message-more-f1'))
     const followupMenu = await screen.findByTestId('superbot-message-menu')
     expect(within(followupMenu).getByTestId('superbot-menu-reply')).toBeInTheDocument()
+    expect(within(followupMenu).getAllByTestId(/^superbot-menu-reaction-\d$/)).toHaveLength(6)
+    await user.click(within(followupMenu).getByTestId('superbot-menu-reaction-0'))
+    expect(screen.getByTestId('superbot-message-reactions-f1')).toHaveTextContent('👍')
     await user.keyboard('{Escape}')
 
     await user.click(screen.getByTestId('superbot-message-more-u1'))
