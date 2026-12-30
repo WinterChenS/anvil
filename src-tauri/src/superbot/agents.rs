@@ -165,6 +165,19 @@ pub(crate) struct AgentRecord {
     pub error: Option<String>,
 }
 
+/// Outcome of one background observer poll (`Superbot::tick_agents`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AgentPollOutcome {
+    /// Active runs handed to the host agent service for one tick.
+    pub ticked: usize,
+    /// Agent ids whose record transitioned to a terminal state in this poll.
+    pub terminal: Vec<String>,
+    /// Agent ids for which this poll queued a host event wake.
+    pub woken: Vec<String>,
+    /// Tick errors (logged, never converted into a terminal state).
+    pub errors: usize,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct StoredAgents {
     #[serde(default)]
@@ -841,14 +854,15 @@ fn apply_terminal_tick(
     runtime: &mut super::agent_loop::AgentRuntime,
     agent_id: &str,
     tick: &AgentTickOutcome,
-) {
+    source: &str,
+) -> Option<AgentRecord> {
     let now = unix_ms();
     let snapshot = {
         let Some(record) = runtime.agents.record_mut(agent_id) else {
-            return;
+            return None;
         };
         if is_terminal_agent_state(&record.state) {
-            return;
+            return None;
         }
         let state = tick
             .state
@@ -897,7 +911,7 @@ fn apply_terminal_tick(
         let _ = runtime.agents.persist(workspace);
     }
     if let Some(workspace) = runtime.workspace.as_mut() {
-        append_task_status_event(workspace, &snapshot, "agent.wait");
+        append_task_status_event(workspace, &snapshot, source);
     }
     let body = terminal_bus_body(&snapshot);
     if let Some(msg) = runtime
@@ -915,6 +929,149 @@ fn apply_terminal_tick(
             &body,
         );
     }
+    Some(snapshot)
+}
+
+/// Whether one terminal transition must wake the main model. A user-requested
+/// stop is deliberate and never wakes; completed/failed/interrupted do.
+fn should_wake_on_terminal(state: &str) -> bool {
+    matches!(state, "completed" | "failed" | "interrupted")
+}
+
+/// One bounded host event that tells the main model a subagent reached a
+/// terminal state. The model generates the user-facing reply from this real
+/// state; the host never fabricates assistant text.
+fn agent_wake_event(record: &AgentRecord) -> Option<String> {
+    let role = bounded_redacted(&record.role, 32);
+    let native_role = bounded_redacted(&record.native_role, 32);
+    let role_label = format!("{role}，原生角色 {native_role}");
+    let goal = bounded_redacted(&record.goal_summary, 160);
+    let goal = if goal.is_empty() {
+        "（未记录目标摘要）".to_string()
+    } else {
+        goal
+    };
+    match record.state.as_str() {
+        "completed" => {
+            let result = record
+                .result_summary
+                .as_deref()
+                .map(|text| bounded_redacted(text, 900))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| "（子代理没有返回文本结果）".to_string());
+            Some(store::truncate_chars(
+                &format!(
+                    "【宿主事件】子代理（{role_label}）已完成任务：{goal}\n真实结果：{result}\n请根据真实结果用自然语言简短告诉用户；不要编造未返回内容，也不要重复派发。"
+                ),
+                super::MAX_HOST_EVENT_CHARS,
+            ))
+        }
+        "failed" | "interrupted" => {
+            let error = record
+                .error
+                .as_deref()
+                .map(|text| bounded_redacted(text, MAX_AGENT_ERROR_CHARS))
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| format!("子代理结束状态 {}", record.state));
+            Some(store::truncate_chars(
+                &format!(
+                    "【宿主事件】子代理（{role_label}）未能完成任务：{goal}\n失败原因：{error}\n请如实简短告诉用户失败原因和可行下一步；不要声称成功，也不要重复派发相同任务。"
+                ),
+                super::MAX_HOST_EVENT_CHARS,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// One background observer poll for Anvi workspace subagents
+/// (ANVI-AGENT-WAKE-01).
+///
+/// Active runs are ticked outside every coordinator/agent lock so UI commands
+/// are never blocked. A terminal tick is applied exactly once under the agent
+/// lock (the same transition `agent.wait` uses), and a completed/failed/
+/// interrupted transition queues exactly one bounded host event that wakes the
+/// main model. Tick errors are logged honestly and never become a terminal
+/// state. A disabled or shutting-down host never ticks or wakes.
+pub(crate) fn poll_active(superbot: &Superbot, now: i64) -> AgentPollOutcome {
+    let mut outcome = AgentPollOutcome::default();
+    {
+        let inner = superbot.lock();
+        if superbot.shutdown.load(std::sync::atomic::Ordering::SeqCst) || !inner.config.enabled {
+            return outcome;
+        }
+    }
+    let targets: Vec<(String, String)> = {
+        let guard = agent_lock(superbot);
+        let Some(runtime) = guard.as_ref() else {
+            return outcome;
+        };
+        runtime
+            .agents
+            .records
+            .iter()
+            .filter(|record| is_active_state(&record.state))
+            .filter_map(|record| {
+                record
+                    .run_id
+                    .clone()
+                    .map(|run_id| (record.agent_id.clone(), run_id))
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        return outcome;
+    }
+    let service = superbot.agent_service();
+    let mut progress_changed = false;
+    for (agent_id, run_id) in targets {
+        outcome.ticked += 1;
+        match service.tick(&agent_id, &run_id) {
+            Ok(tick) if tick.terminal => {
+                let transitioned = {
+                    let mut guard = agent_lock(superbot);
+                    guard.as_mut().and_then(|runtime| {
+                        apply_terminal_tick(runtime, &agent_id, &tick, "agent.observe")
+                    })
+                };
+                if let Some(record) = transitioned {
+                    outcome.terminal.push(agent_id.clone());
+                    progress_changed = true;
+                    if should_wake_on_terminal(&record.state)
+                        && !superbot.agent_is_awaited(&agent_id)
+                        && host_can_wake(superbot)
+                        && let Some(event) = agent_wake_event(&record)
+                    {
+                        superbot.queue_host_event(&event, now);
+                        outcome.woken.push(agent_id);
+                    }
+                }
+            }
+            Ok(_) => {
+                // The native tick may have advanced binding state/progress;
+                // refresh the sidebar without rewriting state.json.
+                progress_changed = true;
+            }
+            Err(error) => {
+                outcome.errors += 1;
+                let safe = bounded_redacted(&error, MAX_AGENT_ERROR_CHARS);
+                superbot
+                    .backend
+                    .log(&format!("superbot: agent observer tick failed for {agent_id}: {safe}"));
+            }
+        }
+    }
+    if progress_changed {
+        superbot.backend.emit_anvi_changed();
+    }
+    outcome
+}
+
+/// Re-check shutdown/disable right before queueing a wake so a stop that raced
+/// with the observer tick never produces a new model turn.
+fn host_can_wake(superbot: &Superbot) -> bool {
+    let inner = superbot.lock();
+    !superbot.shutdown.load(std::sync::atomic::Ordering::SeqCst) && inner.config.enabled
 }
 
 fn wait(
@@ -932,6 +1089,36 @@ fn wait(
         .unwrap_or(0)
         .min(MAX_AGENT_WAIT_TIMEOUT_MS);
     ensure_agent_runtime(superbot);
+    // Tell the background observer which active ids this wait is already
+    // observing, so a terminal transition it happens to make concurrently is
+    // reported through the wait result instead of a second host wake.
+    let awaited: Vec<String> = if timeout_ms == 0 {
+        Vec::new()
+    } else {
+        let guard = agent_lock(superbot);
+        guard
+            .as_ref()
+            .map(|runtime| {
+                runtime
+                    .agents
+                    .records
+                    .iter()
+                    .filter(|record| !is_terminal_agent_state(&record.state))
+                    .filter(|record| {
+                        agent_id
+                            .as_deref()
+                            .is_none_or(|id| record.agent_id == id)
+                    })
+                    .map(|record| record.agent_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    superbot.agent_wait_begin(&awaited);
+    let _wait_guard = AgentWaitGuard {
+        superbot: superbot.as_ref(),
+        ids: awaited,
+    };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut ticks = 0usize;
     let snapshot = loop {
@@ -988,7 +1175,7 @@ fn wait(
                     if tick.terminal {
                         let mut guard = agent_lock(superbot);
                         if let Some(runtime) = guard.as_mut() {
-                            apply_terminal_tick(runtime, &id, &tick);
+                            let _ = apply_terminal_tick(runtime, &id, &tick, "agent.wait");
                         }
                     }
                 }
@@ -1007,6 +1194,18 @@ fn wait(
         std::thread::sleep(Duration::from_millis(WAIT_POLL_MS).min(remaining));
     };
     Ok(wait_output(&agent_id, &snapshot, ticks))
+}
+
+/// Removes the awaited agent ids when the wait call exits (including errors).
+struct AgentWaitGuard<'a> {
+    superbot: &'a Superbot,
+    ids: Vec<String>,
+}
+
+impl Drop for AgentWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.superbot.agent_wait_end(&self.ids);
+    }
 }
 
 struct WaitSnapshot {

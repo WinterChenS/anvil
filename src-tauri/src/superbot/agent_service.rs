@@ -185,6 +185,7 @@ pub(crate) struct FakeAgentService {
     dispatch_results:
         std::sync::Mutex<std::collections::VecDeque<Result<AgentDispatchOutcome, String>>>,
     ticks: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<AgentTickOutcome>>>,
+    tick_errors: std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<String>>>,
     cancels: std::sync::Mutex<Vec<(String, Option<String>, String)>>,
     cancel_results: std::sync::Mutex<std::collections::VecDeque<Result<(), String>>>,
     tick_calls: std::sync::atomic::AtomicUsize,
@@ -207,6 +208,15 @@ impl FakeAgentService {
             .entry(run_id.to_string())
             .or_default()
             .push_back(outcome);
+    }
+
+    pub(crate) fn push_tick_error(&self, run_id: &str, error: &str) {
+        self.tick_errors
+            .lock()
+            .unwrap()
+            .entry(run_id.to_string())
+            .or_default()
+            .push_back(error.to_string());
     }
 
     pub(crate) fn push_cancel(&self, result: Result<(), String>) {
@@ -251,6 +261,15 @@ impl AgentService for FakeAgentService {
     fn tick(&self, _agent_id: &str, run_id: &str) -> Result<AgentTickOutcome, String> {
         self.tick_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(error) = self
+            .tick_errors
+            .lock()
+            .unwrap()
+            .get_mut(run_id)
+            .and_then(|queue| queue.pop_front())
+        {
+            return Err(error);
+        }
         Ok(self
             .ticks
             .lock()

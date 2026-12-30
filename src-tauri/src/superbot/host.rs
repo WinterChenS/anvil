@@ -40,6 +40,11 @@ pub const SUPERBOT_STREAM_EVENT: &str = "anvil://superbot-stream";
 /// idle. Never stored, logged or treated as a business result.
 pub const SUPERBOT_BUSY_EVENT: &str = "anvil://superbot-busy";
 
+/// Background Anvi subagent observer cadence (ANVI-AGENT-WAKE-01). Each poll is
+/// a cheap lock check when no active run exists; while a run is active it ticks
+/// the native binding and invalidates the Anvi snapshot.
+const AGENT_OBSERVER_INTERVAL: Duration = Duration::from_millis(750);
+
 /// Value-only payload for the transient busy event. Unknown names (which the
 /// typed coordinator never produces) degrade to `null` instead of being
 /// forwarded, so the event can only ever carry the fixed operation family.
@@ -251,6 +256,13 @@ impl Backend for HostBackend {
         let _ = self.app.emit(CHANGED_EVENT, json!({ "changed": true }));
     }
 
+    fn emit_anvi_changed(&self) {
+        let _ = self.app.emit(
+            crate::anvi::ANVI_CHANGED_EVENT,
+            json!({ "sessionId": "default", "kind": "agents" }),
+        );
+    }
+
     fn emit_stream(&self, payload: Value) {
         let _ = self.app.emit(SUPERBOT_STREAM_EVENT, payload);
     }
@@ -399,6 +411,8 @@ pub struct SuperbotState {
     cancel_reasoning: Arc<AtomicBool>,
     scheduler_stop: Arc<(Mutex<bool>, Condvar)>,
     scheduler: Mutex<Option<JoinHandle<()>>>,
+    agent_observer_stop: Arc<(Mutex<bool>, Condvar)>,
+    agent_observer: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SuperbotState {
@@ -426,6 +440,25 @@ impl SuperbotState {
             && !crate::main_thread::join_bounded(scheduler, Duration::from_millis(2_000))
         {
             eprintln!("anvil: superbot shutdown: scheduler thread did not stop within the bound");
+        }
+        {
+            let (lock, wake) = &*self.agent_observer_stop;
+            if let Ok(mut stop) = lock.lock() {
+                *stop = true;
+                wake.notify_all();
+            }
+        }
+        let agent_observer = self
+            .agent_observer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(agent_observer) = agent_observer
+            && !crate::main_thread::join_bounded(agent_observer, Duration::from_millis(2_000))
+        {
+            eprintln!(
+                "anvil: superbot shutdown: agent observer thread did not stop within the bound"
+            );
         }
         self.superbot.shutdown();
     }
@@ -538,11 +571,41 @@ pub fn start(app: AppHandle) -> SuperbotState {
             })
             .ok()
     };
+    // ANVI-AGENT-WAKE-01: background observer ticks active Anvi workspace
+    // subagents so a finished/failed run updates agents.json + events and wakes
+    // the main model with one bounded host event. It never creates the
+    // workspace and stops cleanly through its own stop flag.
+    let agent_observer_stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let agent_observer = {
+        let superbot = Arc::clone(&superbot);
+        let stop = Arc::clone(&agent_observer_stop);
+        thread::Builder::new()
+            .name("anvil-superbot-agent-observer".to_string())
+            .spawn(move || loop {
+                let (lock, wake) = &*stop;
+                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard {
+                    break;
+                }
+                let (guard, _) = wake
+                    .wait_timeout(guard, AGENT_OBSERVER_INTERVAL)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *guard {
+                    break;
+                }
+                drop(guard);
+                let now = anvil_session::clock::unix_millis();
+                let _ = superbot.tick_agents(now);
+            })
+            .ok()
+    };
     SuperbotState {
         superbot,
         cancel_reasoning,
         scheduler_stop: stop,
         scheduler: Mutex::new(scheduler),
+        agent_observer_stop,
+        agent_observer: Mutex::new(agent_observer),
     }
 }
 

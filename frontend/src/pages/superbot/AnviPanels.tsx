@@ -12,11 +12,15 @@ import { useCallback, useRef, useState } from 'react'
 import type { Language, MessageKey } from '../../i18n/catalogue'
 import Icon from '../../shell/Icon'
 import {
+  anviSubagentActive,
+  anviSubagentActiveCount,
+  anviSubagentStatus,
   anviUiError,
   emptyAnviUiPlan,
   emptyAnviUiPlanProgress,
   sendAnviUiCommand,
 } from './anviClient'
+export { anviSubagentActive, anviSubagentActiveCount, anviSubagentStatus } from './anviClient'
 import type {
   AnviUiEvent,
   AnviUiFile,
@@ -84,38 +88,6 @@ const AGENT_ACTIVITY_KEYS: Record<string, MessageKey> = {
   waiting: 'superbot.agents.activity.waiting',
   thinking: 'superbot.agents.activity.thinking',
   idle: 'superbot.agents.activity.idle',
-}
-
-/** States that end a subagent run; an active row is anything else. */
-const TERMINAL_AGENT_STATES = new Set([
-  'completed',
-  'failed',
-  'stopped',
-  'interrupted',
-  'cancelled',
-  'timed_out',
-])
-
-/**
- * Effective display status for one subagent row: a terminal persisted state
- * wins, otherwise a terminal native lifecycle state wins, otherwise the
- * persisted state (so a stale `running` record never hides a terminal run).
- */
-export function anviSubagentStatus(agent: AnviUiSubagent): string {
-  if (TERMINAL_AGENT_STATES.has(agent.state)) return agent.state
-  if (agent.nativeState && TERMINAL_AGENT_STATES.has(agent.nativeState)) {
-    return agent.nativeState
-  }
-  return agent.state
-}
-
-export function anviSubagentActive(agent: AnviUiSubagent): boolean {
-  const status = anviSubagentStatus(agent)
-  return status === 'starting' || status === 'running' || status === 'pending'
-}
-
-export function anviSubagentActiveCount(subagents: AnviUiSubagent[]): number {
-  return subagents.filter(anviSubagentActive).length
 }
 
 const PLAN_STEP_STATUS_KEYS: Record<string, MessageKey> = {

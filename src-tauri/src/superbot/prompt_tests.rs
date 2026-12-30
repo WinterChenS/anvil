@@ -324,6 +324,10 @@ fn prompts_require_async_subagent_delegation_for_substantive_tasks() {
         "不能只返回 tool_calls 空 reply 就结束回合",
         "不要等子代理完成才回复",
         "进展会在右侧栏的子代理页实时显示",
+        "子代理完成或失败时宿主会以【宿主事件】唤醒你",
+        "不编造未返回内容",
+        "不声称成功",
+        "不重复派发同一任务",
         "并发上限 2",
         "只有非常简单的闲聊、确认或单句问答才由你直接回复",
         "不要为此启动子代理",
@@ -347,6 +351,10 @@ fn prompts_require_async_subagent_delegation_for_substantive_tasks() {
         "不要为此启动子代理",
         "没有真实工具结果时不要编造子代理进度或结果",
         "子代理的实时进度和结果会显示在右侧栏的子代理页",
+        "子代理完成或失败时宿主会以【宿主事件】唤醒你",
+        "不编造未返回内容",
+        "不声称成功",
+        "不重复派发同一任务",
         "agent.spawn 是异步非阻塞派发（立即返回 running 和真实 runId，不阻塞当前回合）",
         "权限边界不能被绕过或扩大",
     ] {
@@ -726,11 +734,12 @@ fn empty_state_prompt_stays_clear_and_small() {
     }
     // The empty prompt was already ~3,994 chars before the external path
     // guidance, workspace.list optional parameters, the async subagent
-    // delegation rule and the app-action section (app.read/app.write + MCP/
-    // connector/broad app coverage); keep the optional small-prompt intent
-    // with a bounded allowance for the combined required rules.
+    // delegation rule, the app-action section (app.read/app.write + MCP/
+    // connector/broad app coverage) and the ANVI-AGENT-WAKE-01 host-event
+    // completion/failure rule; keep the optional small-prompt intent with a
+    // bounded allowance for the combined required rules.
     assert!(
-        prompt.chars().count() < 6_100,
+        prompt.chars().count() < 6_200,
         "empty prompt should stay small: {}",
         prompt.chars().count()
     );

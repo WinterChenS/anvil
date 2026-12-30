@@ -1231,6 +1231,64 @@ describe('subagent process view and auto-open', () => {
     expect(panel.textContent ?? '').not.toContain('agentId=')
   })
 
+  it('updates an active subagent row to failed with its error live on invalidation', async () => {
+    const host = installHost({ anvi: anviSnapshot({ subagents: [subagent()] }) })
+    renderAt()
+    const sidebar = await screen.findByTestId('superbot-sidebar')
+    expect(screen.getByTestId('superbot-side-tab-agents')).toHaveAttribute('aria-selected', 'true')
+    const panel = await within(sidebar).findByTestId('superbot-side-agents')
+    expect(within(panel).getByTestId('superbot-agent-status-anvi-agent-1')).toHaveTextContent('运行中')
+    expect(screen.getByTestId('superbot-side-tab-agents-count')).toHaveTextContent('1')
+
+    host.setAnvi(
+      anviSnapshot({
+        generatedAt: NOW + 5000,
+        subagents: [
+          subagent({
+            state: 'failed',
+            nativeState: 'failed',
+            updatedAt: NOW + 4500,
+            error: '原生子代理权限不足',
+            progress: null,
+          }),
+        ],
+      }),
+    )
+    const before = host.anviCalls().length
+    await act(async () => {
+      host.triggerEvent('anvil://anvi-changed', { sessionId: 'default', kind: 'agents' })
+    })
+    await waitFor(() => expect(host.anviCalls().length).toBeGreaterThan(before))
+    await waitFor(() =>
+      expect(within(panel).getByTestId('superbot-agent-status-anvi-agent-1')).toHaveTextContent('失败'),
+    )
+    expect(within(panel).getByTestId('superbot-agent-error-anvi-agent-1')).toHaveTextContent(
+      '原生子代理权限不足',
+    )
+    expect(screen.queryByTestId('superbot-side-tab-agents-count')).toBeNull()
+    // The same agent id never re-opens or changes the tab again after a manual move.
+    await userEvent.setup().click(screen.getByTestId('superbot-side-tab-goals'))
+    host.setAnvi(
+      anviSnapshot({
+        generatedAt: NOW + 6000,
+        subagents: [
+          subagent({
+            state: 'completed',
+            nativeState: 'completed',
+            updatedAt: NOW + 5500,
+            resultSummary: '三条结论已整理',
+            progress: null,
+          }),
+        ],
+      }),
+    )
+    await act(async () => {
+      host.triggerEvent('anvil://anvi-changed', { sessionId: 'default', kind: 'agents' })
+    })
+    await waitFor(() => expect(host.anviCalls().length).toBeGreaterThan(before + 1))
+    expect(screen.getByTestId('superbot-side-tab-goals')).toHaveAttribute('aria-selected', 'true')
+  })
+
   it('auto-opens the agents tab once per new active subagent and never on terminal-only rows', async () => {
     const host = installHost({ anviPending: true })
     renderAt()

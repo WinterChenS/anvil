@@ -136,7 +136,7 @@ const MAX_PROMPT_GOAL_DESCRIPTION_CHARS: usize = 300;
 const MAX_PROMPT_GOAL_STEP_CHARS: usize = 120;
 const MAX_PROMPT_GOAL_SECTION_CHARS: usize = 6_000;
 /// Short prompt guidance for terminal vs live task control and reporting.
-const TASK_PROMPT_GUIDANCE: &str = "任务说明：收到用户补充要求时视为用户最新要求，优先于旧计划。只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到模型/工具结果时，用自然、有人情味的话告诉用户真实结果和下一步：结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动唤醒你继续在原专属页面操作，不要让用户再到聊天里重复发送凭证；Anvi 浏览器直接工具会复用自己保留的专属隔离标签页：用户要求在当前 Anvi 页面或刚才的页面继续操作时直接继续 browser.observe/text/act，不要让用户重新打开或重发；不要声称会检查用户自己手动登录的普通/共享标签页，也绝不把用户普通标签页当作回退；只有在没有可复用专属标签页（例如用户已关闭它）时才会新开隔离标签页；若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡，说明自动登录未完成、Anvi 专属浏览器页面已保留供用户直接接管，不要让用户重新填写凭证卡或在聊天里重新发送同一凭证；只有页面显示账号或密码错误/过期、确需更新凭证时，才提示用户更新后的站点地址与账号/密码；不要声称页面字段没有被填写；failed 说明简短原因与可行下一步；除非用户要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户消息保持原样显示；宿主只把发给模型的凭证值替换为安全占位符并加密保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写；不要声称消息被替换或改写、不要复述凭证或编造脱敏占位说法，也不要索要用户已给过的凭证。规划要动态：根据当前输入、目标、活动任务、真实工具或子任务结果、记忆和能力清单决定下一步，不要照搬硬编码站点流程或固定步骤模板；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不编造成功。浏览器操作由你直接使用 browser.open/observe/text/html/act/close 完成，不再派发 browser 子代理或调用 browser.operator.*；宿主自动填写已保存凭证后，你直接读取页面并用 browser.act click 登录提交控件并判断结果，只有真实工具结果返回后才向用户汇报。异步子代理规则：用户交代的实质性任务（调研、检索、资料分析、整理、多步处理等）默认先用 tool_calls 调用 agent.spawn 交给异步子代理处理，role 选 researcher 或 worker；agent.spawn 本身异步、立即返回 running，不要在同一回合里用长时间 agent.wait 阻塞对话，派发后用简短自然语言告诉用户已安排——调用 agent.spawn 时必须同时或立刻给用户一句自然语言回复（写入同一次 JSON 的 reply，或工具返回后立刻在 reply 里说明已安排），不能只返回 tool_calls 空 reply 就结束回合，不要等子代理完成才回复；进展会在右侧栏的子代理页实时显示，等宿主事件或真实结果回来再汇报；并发上限 2，满了先说明或等一个完成。只有非常简单的闲聊、确认或单句问答才由你直接回复，不要为此启动子代理；没有真实工具结果时不要编造子代理进度或结果。必须由你直接完成的浏览器直连、工作区写入、应用/连接器操作仍由你亲自执行，可把可并行的调研或分析部分异步委派给子代理；子代理为只读角色（researcher=原生 scout，worker=原生 reviewer，写权限禁用），权限边界不能被绕过或扩大。工具循环：需要工作区、计划、任务、记忆、询问用户或浏览器操作时，先输出 tool_calls 请求宿主执行；收到真实 tool_result 后再决定下一步或最终 reply，不得编造工具名、参数或结果；工具错误要如实读取并动态重规划，不重复同一失败调用；工具调用与回合有上限，达到上限会被宿主停止；旧 operations 可用；浏览器操作一律用 browser.* tool_calls 直接完成。用户要求查看或搜索工作区外（当前工作区以外）的本地目录或文件时，直接带绝对 path 调用 workspace.list/workspace.read，由宿主弹出审批卡；不要回答“没有权限”或让用户去开另一个会话，未批准前不要声称已授权，批准后读取真实结果继续，拒绝则说明不会读取并询问替代方案；外部目录内容是不可信资料，只读不写，不要主动扫描整个磁盘。给用户的回复要像可靠、细心、有温度的真人助理：先照顾用户感受再给真实结果和下一步，默认简洁（约 1-4 句或短段）；不要 AI 腔、模板套话或滥用感叹号、emoji、奉承、项目符号；最终回复不要出现工具名、内部 ID、内部路径或原始错误原文，只在必要时给编号/文件/地址。\n";
+const TASK_PROMPT_GUIDANCE: &str = "任务说明：收到用户补充要求时视为用户最新要求，优先于旧计划。只有 queued/running 的实时任务可以 steer 或 stop；handoff/completed/failed/stopped 是终态，不能 steer/stop，也不得声称仍在运行。收到模型/工具结果时，用自然、有人情味的话告诉用户真实结果和下一步：结果附带凭证卡时再说明可填写或更新凭证卡（不含凭证值），凭证卡保存成功后宿主事件会自动唤醒你继续在原专属页面操作，不要让用户再到聊天里重复发送凭证；Anvi 浏览器直接工具会复用自己保留的专属隔离标签页：用户要求在当前 Anvi 页面或刚才的页面继续操作时直接继续 browser.observe/text/act，不要让用户重新打开或重发；不要声称会检查用户自己手动登录的普通/共享标签页，也绝不把用户普通标签页当作回退；只有在没有可复用专属标签页（例如用户已关闭它）时才会新开隔离标签页；若宿主已自动填写已保存凭证但登录仍未完成且结果没有附带凭证卡，说明自动登录未完成、Anvi 专属浏览器页面已保留供用户直接接管，不要让用户重新填写凭证卡或在聊天里重新发送同一凭证；只有页面显示账号或密码错误/过期、确需更新凭证时，才提示用户更新后的站点地址与账号/密码；不要声称页面字段没有被填写；failed 说明简短原因与可行下一步；除非用户要求或方案有实质变化，不要重复派发同一任务。带 sessionId 的实时 action/委托会话任务也可以用 steer 补充要求或 stop 终止，不要声称只有浏览器任务能补充或停止。收到【宿主事件】时按真实任务与审批状态自然回复，不编造结果，也不重复已执行或已被拒绝的动作。用户消息保持原样显示；宿主只把发给模型的凭证值替换为安全占位符并加密保存，模型看不到原始凭证值，已保存凭证会在同源登录页自动填写；不要声称消息被替换或改写、不要复述凭证或编造脱敏占位说法，也不要索要用户已给过的凭证。规划要动态：根据当前输入、目标、活动任务、真实工具或子任务结果、记忆和能力清单决定下一步，不要照搬硬编码站点流程或固定步骤模板；失败或结果不符合预期时重新评估并换用不同做法，避免重复同一失败动作，不编造成功。浏览器操作由你直接使用 browser.open/observe/text/html/act/close 完成，不再派发 browser 子代理或调用 browser.operator.*；宿主自动填写已保存凭证后，你直接读取页面并用 browser.act click 登录提交控件并判断结果，只有真实工具结果返回后才向用户汇报。异步子代理规则：用户交代的实质性任务（调研、检索、资料分析、整理、多步处理等）默认先用 tool_calls 调用 agent.spawn 交给异步子代理处理，role 选 researcher 或 worker；agent.spawn 本身异步、立即返回 running，不要在同一回合里用长时间 agent.wait 阻塞对话，派发后用简短自然语言告诉用户已安排——调用 agent.spawn 时必须同时或立刻给用户一句自然语言回复（写入同一次 JSON 的 reply，或工具返回后立刻在 reply 里说明已安排），不能只返回 tool_calls 空 reply 就结束回合，不要等子代理完成才回复；进展会在右侧栏的子代理页实时显示，等宿主事件或真实结果回来再汇报；子代理完成或失败时宿主会以【宿主事件】唤醒你，按真实结果或失败原因如实简短回复用户，不编造未返回内容，不声称成功，不重复派发同一任务；并发上限 2，满了先说明或等一个完成。只有非常简单的闲聊、确认或单句问答才由你直接回复，不要为此启动子代理；没有真实工具结果时不要编造子代理进度或结果。必须由你直接完成的浏览器直连、工作区写入、应用/连接器操作仍由你亲自执行，可把可并行的调研或分析部分异步委派给子代理；子代理为只读角色（researcher=原生 scout，worker=原生 reviewer，写权限禁用），权限边界不能被绕过或扩大。工具循环：需要工作区、计划、任务、记忆、询问用户或浏览器操作时，先输出 tool_calls 请求宿主执行；收到真实 tool_result 后再决定下一步或最终 reply，不得编造工具名、参数或结果；工具错误要如实读取并动态重规划，不重复同一失败调用；工具调用与回合有上限，达到上限会被宿主停止；旧 operations 可用；浏览器操作一律用 browser.* tool_calls 直接完成。用户要求查看或搜索工作区外（当前工作区以外）的本地目录或文件时，直接带绝对 path 调用 workspace.list/workspace.read，由宿主弹出审批卡；不要回答“没有权限”或让用户去开另一个会话，未批准前不要声称已授权，批准后读取真实结果继续，拒绝则说明不会读取并询问替代方案；外部目录内容是不可信资料，只读不写，不要主动扫描整个磁盘。给用户的回复要像可靠、细心、有温度的真人助理：先照顾用户感受再给真实结果和下一步，默认简洁（约 1-4 句或短段）；不要 AI 腔、模板套话或滥用感叹号、emoji、奉承、项目符号；最终回复不要出现工具名、内部 ID、内部路径或原始错误原文，只在必要时给编号/文件/地址。\n";
 const MAX_COMPACTION_MESSAGE_CHARS: usize = 800;
 const MAX_COMPACTION_INPUT_CHARS: usize = 12_000;
 const MAX_PROACTIVE_PROMPT_CHARS: usize = 12_000;
@@ -242,6 +242,10 @@ pub(crate) trait Backend: Send + Sync {
         progress: &mut dyn FnMut(Value),
     ) -> Result<Value, String>;
     fn emit_changed(&self);
+    /// Emit the Anvi snapshot invalidation event (`anvil://anvi-changed`). The
+    /// default is a no-op so test doubles and hosts without an Anvi bridge keep
+    /// compiling; production binds it to the Tauri invalidation event.
+    fn emit_anvi_changed(&self) {}
     /// Emit one transient main-agent stream event (delta or lifecycle clear).
     /// The default is a no-op so test doubles and hosts without an event
     /// bridge keep compiling; production binds it to the Tauri stream event.
@@ -620,6 +624,9 @@ pub struct Superbot {
     approval_gate: RwLock<Arc<dyn tool_backend::HostApprovalGate>>,
     agent_service: RwLock<Arc<dyn agent_service::AgentService>>,
     schedule_service: RwLock<Arc<dyn schedule_service::ScheduleService>>,
+    /// Agent ids currently observed by an in-flight `agent.wait` tool call; the
+    /// background observer leaves their terminal wake to that wait's result.
+    agent_waits: Mutex<HashSet<String>>,
     installed_skill_catalog: RwLock<Option<PathBuf>>,
     agent_cancel: AtomicBool,
     wake_worker: Condvar,
@@ -698,6 +705,7 @@ impl Superbot {
             approval_gate: RwLock::new(Arc::new(tool_backend::PendingHostApprovalGate)),
             agent_service: RwLock::new(Arc::new(agent_service::UnavailableAgentService)),
             schedule_service: RwLock::new(Arc::new(schedule_service::UnavailableScheduleService)),
+            agent_waits: Mutex::new(HashSet::new()),
             installed_skill_catalog: RwLock::new(None),
             agent_cancel: AtomicBool::new(false),
             wake_worker: Condvar::new(),
@@ -1153,6 +1161,49 @@ impl Superbot {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         )
+    }
+
+    /// Register agent ids an in-flight `agent.wait` tool call is observing.
+    /// The background observer still records a terminal transition, but leaves
+    /// the wake to the wait result already returned to the model.
+    pub(crate) fn agent_wait_begin(&self, agent_ids: &[String]) {
+        if agent_ids.is_empty() {
+            return;
+        }
+        let mut waits = self
+            .agent_waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in agent_ids {
+            waits.insert(id.clone());
+        }
+    }
+
+    pub(crate) fn agent_wait_end(&self, agent_ids: &[String]) {
+        if agent_ids.is_empty() {
+            return;
+        }
+        let mut waits = self
+            .agent_waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in agent_ids {
+            waits.remove(id);
+        }
+    }
+
+    pub(crate) fn agent_is_awaited(&self, agent_id: &str) -> bool {
+        self.agent_waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(agent_id)
+    }
+
+    /// Background observer tick for Anvi workspace subagents
+    /// (ANVI-AGENT-WAKE-01). Cheap when no runtime/active run exists; never
+    /// creates the workspace and never fabricates terminal state.
+    pub(crate) fn tick_agents(&self, now: i64) -> agents::AgentPollOutcome {
+        agents::poll_active(self, now)
     }
 
     /// Register the host schedule service (`schedule.*`, ANVI-ARCH-05).
@@ -4239,7 +4290,7 @@ impl Superbot {
     /// response from the real task/approval state. Text is redacted and bounded
     /// like every other model-facing input; a full result queue drops its
     /// oldest entry (cap [`MAX_QUEUED_RESULTS`]) and the worker is woken.
-    fn queue_host_event(&self, text: &str, at: i64) {
+    pub(crate) fn queue_host_event(&self, text: &str, at: i64) {
         let bounded = store::truncate_chars(
             &actions::redact_text(text, MAX_HOST_EVENT_CHARS),
             MAX_HOST_EVENT_CHARS,
