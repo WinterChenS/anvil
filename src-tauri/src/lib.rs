@@ -25,6 +25,7 @@
 //! The crate is Windows-first like the rest of this migration phase, but all
 //! modules here are platform-neutral except `system_theme` (registry read).
 
+pub mod app_actions;
 pub mod assets;
 pub mod anvi;
 pub mod catalog;

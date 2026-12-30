@@ -33,14 +33,34 @@ pub const CHANGED_EVENT: &str = "anvil://schedules-changed";
 /// within one glance of 09:00 without a timer per row.
 const TICK: Duration = Duration::from_secs(15);
 
-#[tauri::command]
-pub async fn schedule_overview(
-    state: State<'_, SessionState>,
+pub(crate) fn overview_for_state(
+    state: &SessionState,
     utc_offset_minutes: Option<i64>,
 ) -> Result<ScheduleView, String> {
     let offset = utc_offset_minutes.unwrap_or(0).clamp(-840, 840);
     state.with_reader(|store| {
         schedule::view(store.raw(), offset).map_err(|error| error.to_wire().to_string())
+    })
+}
+
+#[tauri::command]
+pub async fn schedule_overview(
+    state: State<'_, SessionState>,
+    utc_offset_minutes: Option<i64>,
+) -> Result<ScheduleView, String> {
+    overview_for_state(&state, utc_offset_minutes)
+}
+
+pub(crate) fn calendar_for_state(
+    state: &SessionState,
+    month: &str,
+    day: Option<&str>,
+    utc_offset_minutes: Option<i64>,
+) -> Result<ScheduleCalendar, String> {
+    let offset = utc_offset_minutes.unwrap_or(0).clamp(-840, 840);
+    state.with_reader(|store| {
+        schedule::calendar(store.raw(), month, day, offset)
+            .map_err(|error| error.to_wire().to_string())
     })
 }
 
@@ -51,10 +71,19 @@ pub async fn schedule_calendar(
     day: Option<String>,
     utc_offset_minutes: Option<i64>,
 ) -> Result<ScheduleCalendar, String> {
-    let offset = utc_offset_minutes.unwrap_or(0).clamp(-840, 840);
+    calendar_for_state(&state, &month, day.as_deref(), utc_offset_minutes)
+}
+
+pub(crate) fn save_for_state(
+    state: &SessionState,
+    catalog: &CatalogState,
+    mut draft: ScheduleDraft,
+) -> Result<anvil_session::schedule::ScheduleRecord, String> {
+    let existing = load_existing(state, draft.id.as_deref())?;
+    validate_draft_targets(catalog, &mut draft, existing.as_ref())?;
+    let target = resolve_target(state, &draft.agent_id)?;
     state.with_reader(|store| {
-        schedule::calendar(store.raw(), &month, day.as_deref(), offset)
-            .map_err(|error| error.to_wire().to_string())
+        schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
     })
 }
 
@@ -62,17 +91,12 @@ pub async fn schedule_calendar(
 pub async fn schedule_save(
     app: AppHandle,
     state: State<'_, SessionState>,
-    mut draft: ScheduleDraft,
+    draft: ScheduleDraft,
 ) -> Result<anvil_session::schedule::ScheduleRecord, String> {
     let catalog = app
         .try_state::<CatalogState>()
         .ok_or_else(|| "catalog is not ready".to_string())?;
-    let existing = load_existing(&state, draft.id.as_deref())?;
-    validate_draft_targets(&catalog, &mut draft, existing.as_ref())?;
-    let target = resolve_target(&state, &draft.agent_id)?;
-    state.with_reader(|store| {
-        schedule::save(store.raw(), &draft, &target).map_err(|error| error.to_wire().to_string())
-    })
+    save_for_state(&state, &catalog, draft)
 }
 
 #[tauri::command]
@@ -109,41 +133,43 @@ pub struct RunNowReport {
 /// This is the button a user presses to check a prompt before trusting it at
 /// 09:00; it records an occurrence like any other fire, so the detail panel and
 /// the success rate stay truthful.
+pub(crate) fn run_now_for_app(app: &AppHandle, id: &str) -> Result<RunNowReport, String> {
+    let state = app.state::<SessionState>();
+    let record = state
+        .with_reader(|store| {
+            schedule::list(store.raw())
+                .map_err(|error| error.to_wire().to_string())
+                .map(|rows| rows.into_iter().find(|row| row.id == id))
+        })?
+        .ok_or_else(|| format!("schedule {id} does not exist"))?;
+    let scheduled_at = anvil_session::clock::now_rfc3339();
+    let claimed = state.with_reader(|store| {
+        schedule::claim(store.raw(), &record, &scheduled_at)
+            .map_err(|error| error.to_wire().to_string())
+    })?;
+    if !claimed {
+        return Err("this schedule is already running".to_string());
+    }
+    let outcome = run_one(app, &state, &record);
+    let report = RunNowReport {
+        session_id: outcome.session_id.clone(),
+        run_id: outcome.run_id.clone(),
+        status: outcome.state.clone(),
+        error: (!outcome.reason.is_empty()).then(|| outcome.reason.clone()),
+    };
+    let _ = state.with_reader(|store| {
+        schedule::finish(store.raw(), &record.id, &scheduled_at, &outcome)
+            .map_err(|error| error.to_wire().to_string())
+    });
+    let _ = app.emit(CHANGED_EVENT, json!({ "scheduleId": record.id }));
+    Ok(report)
+}
+
 #[tauri::command]
 pub async fn schedule_run_now(app: AppHandle, id: String) -> Result<RunNowReport, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<SessionState>();
-        let record = state
-            .with_reader(|store| {
-                schedule::list(store.raw())
-                    .map_err(|error| error.to_wire().to_string())
-                    .map(|rows| rows.into_iter().find(|row| row.id == id))
-            })?
-            .ok_or_else(|| format!("schedule {id} does not exist"))?;
-        let scheduled_at = anvil_session::clock::now_rfc3339();
-        let claimed = state.with_reader(|store| {
-            schedule::claim(store.raw(), &record, &scheduled_at)
-                .map_err(|error| error.to_wire().to_string())
-        })?;
-        if !claimed {
-            return Err("this schedule is already running".to_string());
-        }
-        let outcome = run_one(&app, &state, &record);
-        let report = RunNowReport {
-            session_id: outcome.session_id.clone(),
-            run_id: outcome.run_id.clone(),
-            status: outcome.state.clone(),
-            error: (!outcome.reason.is_empty()).then(|| outcome.reason.clone()),
-        };
-        let _ = state.with_reader(|store| {
-            schedule::finish(store.raw(), &record.id, &scheduled_at, &outcome)
-                .map_err(|error| error.to_wire().to_string())
-        });
-        let _ = app.emit(CHANGED_EVENT, json!({ "scheduleId": record.id }));
-        Ok(report)
-    })
-    .await
-    .map_err(|error| format!("schedule: the run task ended unexpectedly: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || run_now_for_app(&app, &id))
+        .await
+        .map_err(|error| format!("schedule: the run task ended unexpectedly: {error}"))?
 }
 
 /// Start the tick. Called once from the app's setup on a dedicated thread, so a

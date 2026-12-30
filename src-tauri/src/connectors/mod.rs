@@ -200,7 +200,7 @@ fn next_id(store: &anvil_catalog::Store) -> String {
 }
 
 /// A write only counts as one when the tool name says so.
-fn is_write_tool(name: &str) -> bool {
+pub(crate) fn is_write_tool(name: &str) -> bool {
     name.contains("create") || name.contains("send") || name.contains("append")
 }
 
@@ -451,9 +451,10 @@ fn build_overview(
     }
 }
 
-#[tauri::command]
-pub async fn connectors_overview(
-    state: State<'_, CatalogState>,
+/// One redacted overview from the live catalog state. Shared by the Tauri
+/// command and the app-action dispatcher so both apply the same masking.
+pub(crate) fn overview_for_state(
+    state: &CatalogState,
     utc_offset_minutes: Option<i64>,
 ) -> Result<ConnectorOverview, String> {
     let since = since_days(utc_offset_minutes.unwrap_or(480), 7);
@@ -496,6 +497,14 @@ pub async fn connectors_overview(
     Ok(overview)
 }
 
+#[tauri::command]
+pub async fn connectors_overview(
+    state: State<'_, CatalogState>,
+    utc_offset_minutes: Option<i64>,
+) -> Result<ConnectorOverview, String> {
+    overview_for_state(&state, utc_offset_minutes)
+}
+
 /// What the add / edit dialog sends.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -507,11 +516,12 @@ pub struct ConnectorDraft {
     pub config: serde_json::Map<String, Value>,
 }
 
-#[tauri::command]
-pub async fn connector_save(
-    state: State<'_, CatalogState>,
+/// Save one connector draft from the page or an app action. Returns the saved
+/// id plus the redacted overview.
+pub(crate) fn save_for_state(
+    state: &CatalogState,
     draft: ConnectorDraft,
-) -> Result<ConnectorOverview, String> {
+) -> Result<(String, ConnectorOverview), String> {
     let kind = connector::descriptor(&draft.kind)
         .ok_or_else(|| format!("不支持的连接器类型：{}", draft.kind))?;
     let name = draft.name.trim().to_string();
@@ -519,7 +529,7 @@ pub async fn connector_save(
         return Err("请给这个连接起个名字".to_string());
     }
     let now = anvil_catalog::clock::now_rfc3339();
-    state.with_service(|service| {
+    let id = state.with_service(|service| {
         let store = service.store();
         let existing = match &draft.id {
             Some(id) => store.connector(id).map_err(|error| error.to_wire())?,
@@ -541,7 +551,7 @@ pub async fn connector_save(
             .as_ref()
             .map_or_else(|| "declared".to_string(), |row| row.state.clone());
         let row = ConnectorRow {
-            id,
+            id: id.clone(),
             kind: kind.id.to_string(),
             name,
             config,
@@ -570,9 +580,32 @@ pub async fn connector_save(
                 .set_connector_state(&row.id, "declared", None, None)
                 .map_err(|error| error.to_wire())?;
         }
-        Ok(())
+        Ok(id)
     })?;
-    connectors_overview(state, None).await
+    let overview = overview_for_state(state, None)?;
+    Ok((id, overview))
+}
+
+#[tauri::command]
+pub async fn connector_save(
+    state: State<'_, CatalogState>,
+    draft: ConnectorDraft,
+) -> Result<ConnectorOverview, String> {
+    let (_, overview) = save_for_state(&state, draft)?;
+    Ok(overview)
+}
+
+pub(crate) fn delete_for_state(
+    state: &CatalogState,
+    id: &str,
+) -> Result<ConnectorOverview, String> {
+    state.with_service(|service| {
+        service
+            .store()
+            .delete_connector(id)
+            .map_err(|error| error.to_wire())
+    })?;
+    overview_for_state(state, None)
 }
 
 #[tauri::command]
@@ -580,13 +613,22 @@ pub async fn connector_delete(
     state: State<'_, CatalogState>,
     id: String,
 ) -> Result<ConnectorOverview, String> {
+    delete_for_state(&state, &id)
+}
+
+pub(crate) fn toggle_for_state(
+    state: &CatalogState,
+    id: &str,
+    enabled: bool,
+) -> Result<ConnectorOverview, String> {
+    let now = anvil_catalog::clock::now_rfc3339();
     state.with_service(|service| {
         service
             .store()
-            .delete_connector(&id)
+            .set_connector_enabled(id, enabled, &now)
             .map_err(|error| error.to_wire())
     })?;
-    connectors_overview(state, None).await
+    overview_for_state(state, None)
 }
 
 #[tauri::command]
@@ -595,27 +637,19 @@ pub async fn connector_toggle(
     id: String,
     enabled: bool,
 ) -> Result<ConnectorOverview, String> {
-    let now = anvil_catalog::clock::now_rfc3339();
-    state.with_service(|service| {
-        service
-            .store()
-            .set_connector_enabled(&id, enabled, &now)
-            .map_err(|error| error.to_wire())
-    })?;
-    connectors_overview(state, None).await
+    toggle_for_state(&state, &id, enabled)
 }
 
 /// Probe one connector for real: credentials are used, not just checked for
-/// being non-empty.
-#[tauri::command]
-pub async fn connector_probe(
-    state: State<'_, CatalogState>,
-    id: String,
+/// being non-empty. Sync (network) so callers off the UI thread can share it.
+pub(crate) fn probe_for_state(
+    state: &CatalogState,
+    id: &str,
 ) -> Result<ProbeOutcome, String> {
     let row = state.with_service(|service| {
         service
             .store()
-            .connector(&id)
+            .connector(id)
             .map_err(|error| error.to_wire())
     })?;
     let Some(row) = row else {
@@ -625,25 +659,19 @@ pub async fn connector_probe(
         .ok_or_else(|| format!("不支持的连接器类型：{}", row.kind))?;
     let effective = state
         .with_service(|service| resolve_dingtalk_config(service.store(), &row.kind, &row.config))?;
-    // curl blocks for as long as the server takes; keep it off the UI thread.
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let config = Config::new(&effective);
-        match kind.id {
-            "MAIL" => mail::probe(&config),
-            "NOTION" => notion::probe(&config),
-            "DINGTALK_DOC" => dingtalk::probe(&config),
-            other => ProbeOutcome::failed(format!("这个版本还不能测试 {other}")),
-        }
-    })
-    .await
-    .map_err(|error| format!("测试任务失败：{error}"))?;
-
+    let config = Config::new(&effective);
+    let outcome = match kind.id {
+        "MAIL" => mail::probe(&config),
+        "NOTION" => notion::probe(&config),
+        "DINGTALK_DOC" => dingtalk::probe(&config),
+        other => ProbeOutcome::failed(format!("这个版本还不能测试 {other}")),
+    };
     let now = anvil_catalog::clock::now_rfc3339();
     state.with_service(|service| {
         service
             .store()
             .set_connector_state(
-                &id,
+                id,
                 if outcome.ok { "connected" } else { "failed" },
                 Some(&now),
                 if outcome.ok {
@@ -657,11 +685,37 @@ pub async fn connector_probe(
     Ok(outcome)
 }
 
+#[tauri::command]
+pub async fn connector_probe(
+    app: AppHandle,
+    state: State<'_, CatalogState>,
+    id: String,
+) -> Result<ProbeOutcome, String> {
+    let _ = &state;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<CatalogState>();
+        probe_for_state(&state, &id)
+    })
+    .await
+    .map_err(|error| format!("测试任务失败：{error}"))?
+}
+
 /// Run one connector tool. Called from the bridge, on a request thread.
 pub fn call_tool(app: &AppHandle, connector_id: &str, tool: &str, params: &Value) -> Value {
     let Some(state) = app.try_state::<CatalogState>() else {
         return json!({ "ok": false, "error": "catalog is not ready" });
     };
+    call_tool_in(&state, connector_id, tool, params)
+}
+
+/// Same call against an explicit catalog state (shared by tests and the app
+/// action dispatcher). Credentials stay in this process.
+pub(crate) fn call_tool_in(
+    state: &CatalogState,
+    connector_id: &str,
+    tool: &str,
+    params: &Value,
+) -> Value {
     let row = match state.with_service(|service| {
         service
             .store()

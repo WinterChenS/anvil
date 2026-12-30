@@ -83,7 +83,7 @@ fn register_root() {
 }
 
 /// Rescan just the skill inventory so the page reflects the disk now.
-pub(crate) fn rescan(state: &State<'_, CatalogState>) -> Result<(), String> {
+pub(crate) fn rescan(state: &CatalogState) -> Result<(), String> {
     register_root();
     state.with_service(|service| {
         service
@@ -251,9 +251,8 @@ fn read_skill_manifest(dir: &Path) -> Result<(String, String, String, Option<Str
 }
 
 /// Open one installed skill for inspection/editing.
-#[tauri::command]
-pub async fn skill_detail(path: String) -> Result<SkillDetail, String> {
-    let (root, dir) = skill_dir_for(&path)?;
+pub(crate) fn detail_for_path(path: &str) -> Result<SkillDetail, String> {
+    let (root, dir) = skill_dir_for(path)?;
     let (name, description, state, reason) = read_skill_manifest(&dir)?;
     let text = std::fs::read_to_string(dir.join("SKILL.md"))
         .map_err(|error| format!("skill: {error}"))?;
@@ -267,6 +266,11 @@ pub async fn skill_detail(path: String) -> Result<SkillDetail, String> {
         text,
         files: list_skill_files(&dir),
     })
+}
+
+#[tauri::command]
+pub async fn skill_detail(path: String) -> Result<SkillDetail, String> {
+    detail_for_path(&path)
 }
 
 /// Read one text file from inside an installed skill folder.
@@ -296,6 +300,26 @@ pub async fn skill_read_file(path: String, file: String) -> Result<SkillFileCont
 
 /// Save one text file inside an installed skill folder, then rescan so the
 /// catalogue immediately reflects the new manifest.
+pub(crate) fn save_file_for_state(
+    state: &CatalogState,
+    path: &str,
+    file: &str,
+    content: &str,
+) -> Result<(), String> {
+    if content.len() as u64 > MAX_SKILL_FILE_BYTES {
+        return Err(format!(
+            "skill: refusing to write more than {MAX_SKILL_FILE_BYTES} bytes"
+        ));
+    }
+    let (_, dir) = skill_dir_for(path)?;
+    let target = resolve_skill_file(&dir, file)?;
+    std::fs::write(&target, content.as_bytes()).map_err(|error| format!("skill: {error}"))?;
+    if file == "SKILL.md" {
+        rescan(state)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn skill_save_file(
     state: State<'_, CatalogState>,
@@ -303,27 +327,15 @@ pub async fn skill_save_file(
     file: String,
     content: String,
 ) -> Result<(), String> {
-    if content.len() as u64 > MAX_SKILL_FILE_BYTES {
-        return Err(format!(
-            "skill: refusing to write more than {MAX_SKILL_FILE_BYTES} bytes"
-        ));
-    }
-    let (_, dir) = skill_dir_for(&path)?;
-    let target = resolve_skill_file(&dir, &file)?;
-    std::fs::write(&target, content.as_bytes()).map_err(|error| format!("skill: {error}"))?;
-    if file == "SKILL.md" {
-        rescan(&state)?;
-    }
-    Ok(())
+    save_file_for_state(&state, &path, &file, &content)
 }
 
 /// Create a skill from the builder: name, one-line description, and the body.
-#[tauri::command]
-pub async fn skill_create(
-    state: State<'_, CatalogState>,
-    name: String,
-    description: String,
-    body: String,
+pub(crate) fn create_for_state(
+    state: &CatalogState,
+    name: &str,
+    description: &str,
+    body: &str,
 ) -> Result<String, String> {
     let name = name.trim().to_string();
     if name.is_empty() {
@@ -350,14 +362,23 @@ pub async fn skill_create(
     }
     let path = directory.join("SKILL.md");
     std::fs::write(&path, manifest).map_err(|error| format!("skill: {error}"))?;
-    rescan(&state)?;
+    rescan(state)?;
     Ok(crate::workspace::display_path(&directory))
 }
 
-/// Copy a skill folder the user picked into the runtime's skill root.
 #[tauri::command]
-pub async fn skill_import(state: State<'_, CatalogState>, path: String) -> Result<String, String> {
-    let source = PathBuf::from(&path);
+pub async fn skill_create(
+    state: State<'_, CatalogState>,
+    name: String,
+    description: String,
+    body: String,
+) -> Result<String, String> {
+    create_for_state(&state, &name, &description, &body)
+}
+
+/// Copy a skill folder the user picked into the runtime's skill root.
+pub(crate) fn import_for_state(state: &CatalogState, path: &str) -> Result<String, String> {
+    let source = PathBuf::from(path);
     if !source.is_dir() {
         return Err("skill: pick a folder that contains SKILL.md".to_string());
     }
@@ -372,21 +393,30 @@ pub async fn skill_import(state: State<'_, CatalogState>, path: String) -> Resul
         .unwrap_or_else(|| "skill".to_string());
     let target = unique_dir(&root, &slug(&base));
     copy_tree(&source, &target, 0)?;
-    rescan(&state)?;
+    rescan(state)?;
     Ok(crate::workspace::display_path(&target))
 }
 
-/// Remove one installed skill, but only from inside the runtime's own root.
 #[tauri::command]
-pub async fn skill_remove(state: State<'_, CatalogState>, path: String) -> Result<(), String> {
+pub async fn skill_import(state: State<'_, CatalogState>, path: String) -> Result<String, String> {
+    import_for_state(&state, &path)
+}
+
+/// Remove one installed skill, but only from inside the runtime's own root.
+pub(crate) fn remove_for_state(state: &CatalogState, path: &str) -> Result<(), String> {
     let root = std::fs::canonicalize(skills_root()).map_err(|error| format!("skill: {error}"))?;
-    let target = std::fs::canonicalize(&path).map_err(|error| format!("skill: {error}"))?;
+    let target = std::fs::canonicalize(path).map_err(|error| format!("skill: {error}"))?;
     if !target.starts_with(&root) || target == root {
         return Err("skill: that path is outside the skill root".to_string());
     }
     std::fs::remove_dir_all(&target).map_err(|error| format!("skill: {error}"))?;
-    rescan(&state)?;
+    rescan(state)?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn skill_remove(state: State<'_, CatalogState>, path: String) -> Result<(), String> {
+    remove_for_state(&state, &path)
 }
 
 /// Recursive copy without following links; depth-capped so a self-referencing

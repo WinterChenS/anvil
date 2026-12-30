@@ -38,7 +38,10 @@ pub struct MemoryCounts {
     pub enabled: usize,
 }
 
-fn overview(state: &State<'_, SessionState>, query: Option<&str>) -> Result<MemoryOverview, String> {
+pub(crate) fn overview_state(
+    state: &SessionState,
+    query: Option<&str>,
+) -> Result<MemoryOverview, String> {
     state.with_reader(|store| {
         let user = store
             .memories(Some("user"), query)
@@ -70,7 +73,7 @@ pub async fn memory_overview(
     state: State<'_, SessionState>,
     query: Option<String>,
 ) -> Result<MemoryOverview, String> {
-    overview(&state, query.as_deref())
+    overview_state(&state, query.as_deref())
 }
 
 /// Add one memory. Empty text is rejected by the store, not silently dropped.
@@ -88,7 +91,7 @@ pub async fn memory_save(
             .map_err(|error| error.to_wire().to_string())?;
         Ok(())
     })?;
-    overview(&state, query.as_deref())
+    overview_state(&state, query.as_deref())
 }
 
 /// Edit text, kind, pin or the enabled switch. A text edit also marks the row as
@@ -108,7 +111,7 @@ pub async fn memory_update(
             .map_err(|error| error.to_wire().to_string())?;
         Ok(())
     })?;
-    overview(&state, query.as_deref())
+    overview_state(&state, query.as_deref())
 }
 
 #[tauri::command]
@@ -124,7 +127,7 @@ pub async fn memory_delete(
             .map_err(|error| error.to_wire().to_string())?;
         Ok(())
     })?;
-    overview(&state, query.as_deref())
+    overview_state(&state, query.as_deref())
 }
 
 /// Delete every row, or every row in one scope.
@@ -142,7 +145,7 @@ pub async fn memory_clear(
             .map_err(|error| error.to_wire().to_string())?;
         Ok(())
     })?;
-    overview(&state, query.as_deref())
+    overview_state(&state, query.as_deref())
 }
 
 /// Flip 注入 / 记录会话结论. Omitted fields keep their stored value.
@@ -159,7 +162,7 @@ pub async fn memory_set_switches(
             .map_err(|error| error.to_wire().to_string())?;
         Ok(())
     })?;
-    overview(&state, None)
+    overview_state(&state, None)
 }
 
 // ---------------------------------------------------------------------------

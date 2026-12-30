@@ -47,6 +47,8 @@ struct LoopBackend {
     busy_events: Mutex<Vec<Value>>,
     streams: Mutex<Vec<Value>>,
     stream_operations: Mutex<Vec<Option<String>>>,
+    app_calls: Mutex<Vec<(String, Value, bool)>>,
+    app_response: Mutex<Option<Value>>,
 }
 
 impl LoopBackend {
@@ -68,6 +70,8 @@ impl LoopBackend {
             busy_events: Mutex::new(Vec::new()),
             streams: Mutex::new(Vec::new()),
             stream_operations: Mutex::new(Vec::new()),
+            app_calls: Mutex::new(Vec::new()),
+            app_response: Mutex::new(None),
         });
         (Arc::clone(&inner) as Arc<dyn Backend>, inner)
     }
@@ -96,6 +100,22 @@ impl Backend for LoopBackend {
 
     fn execute(&self, _prepared: &Value, _approved: bool) -> Result<Value, String> {
         Err("unexpected execute".to_string())
+    }
+
+    fn app_action(&self, action: &str, params: &Value, write: bool) -> Result<Value, String> {
+        self.app_calls
+            .lock()
+            .unwrap()
+            .push((action.to_string(), params.clone(), write));
+        if let Some(scripted) = self.app_response.lock().unwrap().clone() {
+            return Ok(scripted);
+        }
+        Ok(json!({
+            "ok": true,
+            "action": action,
+            "summary": format!("应用操作 {action} 已完成"),
+            "result": { "count": 0 }
+        }))
     }
 
     fn browser_run(
@@ -192,6 +212,14 @@ impl Backend for LoopBackend {
 }
 
 impl LoopBackend {
+    fn set_app_response(&self, value: Value) {
+        *self.app_response.lock().unwrap() = Some(value);
+    }
+
+    fn app_calls(&self) -> Vec<(String, Value, bool)> {
+        self.app_calls.lock().unwrap().clone()
+    }
+
     fn block_next_assistant_notification(
         &self,
         entered: mpsc::Sender<()>,
@@ -7287,4 +7315,210 @@ fn stream_clears_on_stop_and_disable_without_persisting_draft() {
         .expect("state text");
     assert!(!state_text.contains("禁用中"), "draft persisted: {state_text}");
     disabled.cleanup();
+}
+
+#[test]
+fn app_read_and_app_write_route_through_dispatcher_with_one_shot_approval() {
+    let harness = make("app-actions-approval");
+    let sentinel = "anvil-app-secret-42";
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "app.read", "arguments": { "action": "mcp.list" }, "callId": "app-read" },
+            {
+                "name": "app.write",
+                "arguments": {
+                    "action": "mcp.add",
+                    "params": {
+                        "runtimeId": "pi",
+                        "name": "demo",
+                        "transport": "stdio",
+                        "command": "npx",
+                        "env": { "DEMO_TOKEN": sentinel }
+                    }
+                },
+                "callId": "app-write"
+            },
+            { "name": "app.read", "arguments": { "action": "mcp.add" }, "callId": "app-read-write" },
+            { "name": "app.read", "arguments": { "action": "does.not.exist" }, "callId": "app-unknown" }
+        ],
+        "operations": []
+    }));
+    harness.reasoner.push(json!({
+        "reply": "已按审批结果处理应用操作。",
+        "operations": []
+    }));
+    harness
+        .superbot
+        .command(json!({ "type": "send", "text": "帮我添加一个 MCP 服务器" }), START)
+        .expect("send");
+    assert!(
+        wait_until(
+            || approval_card_matching(&harness, "允许 Anvi 操作应用/连接器", None).is_some(),
+            3_000
+        ),
+        "app.write approval card did not appear"
+    );
+    let card = approval_card_matching(&harness, "允许 Anvi 操作应用/连接器", None)
+        .expect("approval card");
+    let id = card["id"].as_str().expect("id").to_string();
+    let preview = card["preview"].as_str().expect("preview");
+    assert!(preview.contains("mcp.add"), "{preview}");
+    assert!(!preview.contains(sentinel), "approval preview leaked secret: {preview}");
+    let pending_snapshot = harness.snapshot();
+    assert!(!pending_snapshot.to_string().contains(sentinel));
+
+    harness
+        .superbot
+        .command(
+            json!({ "type": "decide", "id": id, "approve": true }),
+            START + 1_000,
+        )
+        .expect("approve");
+    wait_idle(&harness.superbot, START + 1_000);
+
+    let calls = harness.backend.app_calls();
+    assert_eq!(calls.len(), 2, "only the valid read and the approved write run: {calls:?}");
+    assert_eq!(calls[0].0, "mcp.list");
+    assert!(!calls[0].2, "app.read must call the dispatcher in read mode");
+    assert_eq!(calls[1].0, "mcp.add");
+    assert!(calls[1].2, "app.write must call the dispatcher in write mode");
+    assert_eq!(calls[1].1["runtimeId"], json!("pi"));
+    assert_eq!(calls[1].1["env"]["DEMO_TOKEN"], json!(sentinel));
+
+    let audit = audits(&harness.data_dir);
+    assert!(
+        audit.iter().any(|entry| {
+            entry["tool"] == json!("app.read")
+                && entry["decision"] == json!("allow")
+                && entry["risk"] == json!("read")
+                && entry["argsSummary"].as_str().unwrap_or_default().contains("mcp.list")
+        }),
+        "app.read audit entry missing: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|entry| {
+            entry["tool"] == json!("app.write")
+                && entry["decision"] == json!("require_approval")
+                && entry["risk"] == json!("sensitive_write")
+                && entry["scopeKey"] == json!("app:workspace-default")
+        }),
+        "app.write approval audit entry missing: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|entry| {
+            entry["tool"] == json!("app.write")
+                && entry["decision"] == json!("allow")
+                && entry.get("grantId").and_then(Value::as_str).is_some()
+        }),
+        "app.write allow audit entry missing: {audit:?}"
+    );
+    let denied: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["decision"] == json!("deny"))
+        .collect();
+    assert!(
+        denied.iter().any(|entry| entry["argsSummary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("mcp.add")),
+        "app.read on a write action must be denied before policy: {denied:?}"
+    );
+    assert!(
+        denied.iter().any(|entry| entry["argsSummary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does.not.exist")),
+        "unknown action must be denied before policy: {denied:?}"
+    );
+
+    let snapshot = harness.snapshot();
+    assert_eq!(
+        role_texts(&snapshot, "assistant").last().map(String::as_str),
+        Some("已按审批结果处理应用操作。")
+    );
+    let prompt_text = harness
+        .requests()
+        .iter()
+        .map(|request| request.prompt.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let events_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("events.jsonl"))
+        .unwrap_or_default();
+    let audit_text = std::fs::read_to_string(workspace_root(&harness.data_dir).join("audit.jsonl"))
+        .unwrap_or_default();
+    for (label, text) in [
+        ("snapshot", snapshot.to_string()),
+        ("events", events_text),
+        ("audit", audit_text),
+        ("prompt", prompt_text),
+    ] {
+        assert!(!text.contains(sentinel), "{label} leaked the MCP env secret");
+    }
+    harness.cleanup();
+}
+
+#[test]
+fn app_tool_output_redacts_secrets_and_reports_action_failure() {
+    let harness = make("app-actions-redact");
+    let secret = "sk-app-redaction-sentinel-99";
+    harness.backend.set_app_response(json!({
+        "ok": true,
+        "action": "mcp.list",
+        "summary": "应用操作 mcp.list 已返回结果",
+        "servers": [{ "name": "demo", "apiKey": secret, "env": { "DEMO_TOKEN": secret } }],
+        "count": 1
+    }));
+    harness.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            { "name": "app.read", "arguments": { "action": "mcp.list" }, "callId": "app-redact" }
+        ],
+        "operations": []
+    }));
+    harness.reasoner.push(json!({ "reply": "已列出 MCP。", "operations": [] }));
+    harness.send("列出 MCP 服务器");
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 2);
+    let prompt = &requests[1].prompt;
+    assert!(!prompt.contains(secret), "tool prompt leaked secret: {prompt}");
+    assert!(prompt.contains("redacted"), "secret field must be marked redacted: {prompt}");
+
+    // A structured dispatcher failure becomes a real failed tool result the
+    // model can read and replan from.
+    let failed = make("app-actions-failure");
+    failed.backend.set_app_response(json!({
+        "ok": false,
+        "action": "connector.call",
+        "error": "这个连接器已停用",
+        "code": "unavailable"
+    }));
+    failed.reasoner.push(json!({
+        "reply": "",
+        "tool_calls": [
+            {
+                "name": "app.read",
+                "arguments": { "action": "connector.call", "params": { "connector": "cn-1", "tool": "mail_list" } },
+                "callId": "app-fail"
+            }
+        ],
+        "operations": []
+    }));
+    failed.reasoner.push(json!({ "reply": "连接器不可用，已说明原因。", "operations": [] }));
+    failed.send("查一下邮件");
+    let failed_prompt = &failed.requests()[1].prompt;
+    assert!(failed_prompt.contains("应用操作 connector.call 失败"), "{failed_prompt}");
+    assert!(failed_prompt.contains("这个连接器已停用"), "{failed_prompt}");
+    let failed_audit = audits(&failed.data_dir);
+    assert!(
+        failed_audit.iter().any(|entry| {
+            entry["tool"] == json!("app.read")
+                && entry["decision"] == json!("allow")
+                && entry["risk"] == json!("read")
+        }),
+        "{failed_audit:?}"
+    );
+    harness.cleanup();
+    failed.cleanup();
 }

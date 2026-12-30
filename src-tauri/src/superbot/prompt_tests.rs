@@ -659,8 +659,21 @@ fn empty_state_prompt_stays_clear_and_small() {
     assert!(prompt.contains("【工作区与计划】"), "{prompt}");
     assert!(prompt.contains("尚未初始化"), "{prompt}");
     assert!(prompt.contains("【Anvi 工具】"), "{prompt}");
-    for tool in ["workspace.read", "workspace.write", "plan.update", "browser.observe", "browser.act", "memory.search", "ask_user"] {
+    for tool in ["workspace.read", "workspace.write", "plan.update", "browser.observe", "browser.act", "memory.search", "ask_user", "app.read", "app.write"] {
         assert!(prompt.contains(tool), "missing tool catalog entry {tool}: {prompt}");
+    }
+    assert!(prompt.contains("【应用操作】"), "{prompt}");
+    for needle in [
+        "mcp.add",
+        "mcp.test",
+        "mcp.remove",
+        "connector.save",
+        "connector.probe",
+        "connector.delete",
+        "不要让用户自己去设置页点击",
+        "不要在聊天里索要或复述",
+    ] {
+        assert!(prompt.contains(needle), "app action guide missing {needle}: {prompt}");
     }
     assert!(prompt.contains("browser.act"), "{prompt}");
     assert!(
@@ -678,11 +691,12 @@ fn empty_state_prompt_stays_clear_and_small() {
         assert!(prompt.contains(needle), "plan guide missing {needle}: {prompt}");
     }
     // The empty prompt was already ~3,994 chars before the external path
-    // guidance and workspace.list optional parameters; the async subagent
-    // delegation rule added ~420 chars. Keep the bounded small-prompt intent
-    // with the modest allowance raised for that required rule.
+    // guidance, workspace.list optional parameters, the async subagent
+    // delegation rule and the app-action section (app.read/app.write + MCP/
+    // connector/broad app coverage); keep the optional small-prompt intent
+    // with a bounded allowance for the required new rules.
     assert!(
-        prompt.chars().count() < 4_750,
+        prompt.chars().count() < 5_600,
         "empty prompt should stay small: {}",
         prompt.chars().count()
     );

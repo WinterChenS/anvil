@@ -901,8 +901,27 @@ impl CatalogService {
         url: Option<&str>,
         env: &[(String, String)],
     ) -> Result<()> {
-        mcp::write_config(
-            runtime_id, &self.home, name, transport, command, args, url, env,
+        self.add_mcp_server_with_headers(
+            runtime_id, name, transport, command, args, url, env, &[],
+        )
+    }
+
+    /// Add a declaration including remote `headers`; header values stay in
+    /// the runtime's own config file and never enter the catalog.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_mcp_server_with_headers(
+        &mut self,
+        runtime_id: &str,
+        name: &str,
+        transport: &str,
+        command: Option<&str>,
+        args: &[String],
+        url: Option<&str>,
+        env: &[(String, String)],
+        headers: &[(String, String)],
+    ) -> Result<()> {
+        mcp::write_config_with_headers(
+            runtime_id, &self.home, name, transport, command, args, url, env, headers,
         )?;
         self.sync_kinds(runtime_id, &[InventoryKind::Mcp], SeedMode::Local)?;
         Ok(())

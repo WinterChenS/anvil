@@ -59,6 +59,9 @@ const MAX_AUDIT_ARGS_CHARS: usize = 1_024;
 /// Hard bound on session-approved external read roots (runtime only).
 const MAX_EXTERNAL_READ_ROOTS: usize = 64;
 
+/// Concise `【应用操作】` prompt section appended after the tool catalog.
+pub(crate) const APP_ACTION_PROMPT_GUIDE: &str = "应用级功能用 app.read / app.write（arguments: {action, params}）；app.read 只读，app.write 写/敏感并需宿主一次性审批卡、不能自批；动作名、风险与参数以 app.capabilities 返回为准。\n只读：app.capabilities、mcp.list、connector.types/list、connector.call 的只读工具、bot.list/get、skill.list/detail、schedule.overview/list/calendar、channel.overview/list/peers、meeting.list/detail、memory.overview/search、library.overview、session.list/search/detail。\n写/敏感：mcp.add / mcp.test / mcp.probe / mcp.remove、connector.save / connector.toggle / connector.probe / connector.delete、connector.call 写/发工具、bot.save/delete、skill.create/save_file/import/remove、schedule.save/toggle/run_now/delete、channel.save/toggle/restart/delete/send、meeting.start/stop/pause/resume/rename/delete、memory.save/update/delete/switches、library.import/export、session.rename/archive/pin/delete/fork/compact/set_model。\n用户要创建/连接/测试/删除 MCP 或连接器时直接用 mcp.* / connector.* 动作完成，不要让用户自己去设置页点击；缺少必填信息先自然询问，不编造；不要在聊天里索要或复述密钥、token、cookie、MCP env/header 值、连接器 secret；结果已脱敏，只汇报真实状态与下一步；失败如实读取错误，不假装成功。provider 密钥管理、运行时安装/更新与应用更新不在范围内，引导用户到设置页。";
+
 /// Test-only synthetic SensitiveWrite tool registered by approval hardening
 /// tests. It is never part of the production builtin catalog.
 #[cfg(test)]
@@ -1019,6 +1022,22 @@ fn execute_tool_call(
             }
         };
         let args_summary = args_summary_redacted(&call.arguments);
+        if let Err(message) = app_tool_mode_check(&call.name, &call.arguments) {
+            append_tool_call_event(
+                runtime,
+                call,
+                Some(&spec),
+                Some(&args_summary),
+                untrusted_seen,
+            );
+            record_manual_audit(&policy.engine, call, Some(&spec), AuditDecision::Deny, &message);
+            let result = ToolResult::failure(&call_id, &message);
+            append_tool_result_event(runtime, call, &result, false);
+            return ToolOutcome {
+                result,
+                untrusted: false,
+            };
+        }
         let workspace_root = runtime
             .workspace
             .as_ref()
@@ -1456,6 +1475,41 @@ fn run_handler(
         name @ ("schedule.create" | "schedule.list" | "schedule.cancel") => {
             super::schedule_service::handle_schedule_tool(superbot, name, arguments, at)
         }
+        name @ ("app.read" | "app.write") => {
+            let action = arguments
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "app action 缺少字符串参数 action".to_string())?;
+            if action.len() > 64 || action.chars().any(char::is_control) {
+                return Err("app action 名称无效".to_string());
+            }
+            let params = match arguments.get("params") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(map)) => Value::Object(map.clone()),
+                Some(_) => return Err("app action 的 params 必须是对象".to_string()),
+            };
+            let write = name == "app.write";
+            let value = superbot.backend.app_action(action, &params, write)?;
+            let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            if ok {
+                let summary =
+                    work_tools::summarize_value(&value, &format!("应用操作 {action} 已返回结果"));
+                let output = work_tools::bounded_json(&value, 8_000);
+                Ok(HandlerOutput::trusted(summary, Some(output)))
+            } else {
+                let error = value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("应用操作失败");
+                Err(super::store::truncate_chars(
+                    &format!("应用操作 {action} 失败：{}", super::store::clean_text(error, 240)),
+                    300,
+                ))
+            }
+        }
         #[cfg(test)]
         name if name == TEST_SENSITIVE_TOOL => run_test_sensitive_tool(superbot, arguments),
         other => Err(format!("工具 {other} 没有宿主处理器")),
@@ -1615,6 +1669,36 @@ pub(crate) fn busy_operation_for_tool(name: &str, arguments: &Value) -> BusyOper
     BusyOperation::Tool
 }
 
+/// Fail closed when an app tool's action is unknown or its read/write mode does
+/// not match the action table. Keeps the policy engine from "allowing" a read
+/// call to a write action before the dispatcher rejects it.
+fn app_tool_mode_check(tool: &str, arguments: &Value) -> Result<(), String> {
+    if !matches!(tool, "app.read" | "app.write") {
+        return Ok(());
+    }
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "app action 缺少字符串参数 action".to_string())?;
+    let params = match arguments.get("params") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        _ => json!({}),
+    };
+    let Some(risk) = crate::app_actions::resolve_risk(action, &params) else {
+        return Err(format!("未知应用动作：{action}"));
+    };
+    let want_write = tool == "app.write";
+    if want_write && risk == RiskClass::Read {
+        return Err(format!("{action} 是只读动作，请用 app.read"));
+    }
+    if !want_write && risk != RiskClass::Read {
+        return Err(format!("{action} 是写/敏感动作，需要 app.write 与一次性审批"));
+    }
+    Ok(())
+}
+
 fn scope_key_for_tool(tool: &str, workspace_id: &str) -> String {
     let scope = if tool.starts_with("workspace.")
         || tool.starts_with("plan.")
@@ -1629,6 +1713,8 @@ fn scope_key_for_tool(tool: &str, workspace_id: &str) -> String {
         "agent"
     } else if tool.starts_with("schedule.") {
         "schedule"
+    } else if tool.starts_with("app.") {
+        "app"
     } else if tool == "ask_user" {
         "user"
     } else if tool == "approval.request" {

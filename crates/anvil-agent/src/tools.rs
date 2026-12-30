@@ -69,6 +69,8 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "schedule.list",
     "schedule.cancel",
     "memory.search",
+    "app.read",
+    "app.write",
 ];
 
 /// Metadata for one registered tool.
@@ -1307,6 +1309,50 @@ pub fn builtin_specs() -> Vec<ToolSpec> {
             ToolRisk::Read,
             "memory",
         ),
+        spec(
+            "app.read",
+            "Run one read-only Anvil app action (mcp.list/connector.list/bot.list/schedule.list/session.list/app.capabilities...).",
+            object_schema(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Whitelisted application action name from app.capabilities"
+                    },
+                    "params": {
+                        "type": ["object", "null"],
+                        "additionalProperties": true,
+                        "description": "Action arguments object"
+                    }
+                }),
+                &["action"],
+            ),
+            ToolRisk::Read,
+            "app",
+        ),
+        spec(
+            "app.write",
+            "Run one write/sensitive Anvil app action (mcp.add/test/probe/remove, connector.save/toggle/probe/delete/call, schedule.save, channel.send, ...); requires one-shot host approval.",
+            object_schema(
+                json!({
+                    "action": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Whitelisted application action name from app.capabilities"
+                    },
+                    "params": {
+                        "type": ["object", "null"],
+                        "additionalProperties": true,
+                        "description": "Action arguments object"
+                    }
+                }),
+                &["action"],
+            ),
+            ToolRisk::SensitiveWrite,
+            "app",
+        ),
     ]
 }
 
@@ -1340,10 +1386,10 @@ mod tests {
             .map(|spec| spec.name)
             .collect();
         // Ordinary browser interaction is a write action allowed under the
-        // host-issued browser workspace session grant; none of the currently
-        // registered builtin tools carries a SensitiveWrite class (sensitive
-        // actions are declared through the operator/machine approval path).
-        assert!(sensitive.is_empty(), "{sensitive:?}");
+        // host-issued browser workspace session grant. `app.write` is the one
+        // built-in SensitiveWrite tool: every app mutation requires an explicit
+        // one-shot host approval, and it can never run under a standing grant.
+        assert_eq!(sensitive, vec!["app.write".to_string()]);
         let read = registry.get("workspace.read").expect("read");
         assert!(!read.requires_approval);
         let write = registry.get("workspace.write").expect("write");
@@ -1997,4 +2043,42 @@ mod tests {
         assert_eq!(wire["handler"], "host");
         assert_eq!(wire["scope"], "browser");
     }
+    #[test]
+    fn app_action_tools_accept_action_with_object_or_null_params() {
+        let registry = ToolRegistry::with_builtin_catalog().expect("catalog");
+        let read = registry.get("app.read").expect("app.read");
+        assert_eq!(read.risk, ToolRisk::Read);
+        assert!(!read.requires_approval);
+        let write = registry.get("app.write").expect("app.write");
+        assert_eq!(write.risk, ToolRisk::SensitiveWrite);
+        assert!(write.requires_approval);
+        for (name, arguments) in [
+            ("app.read", json!({ "action": "mcp.list" })),
+            ("app.read", json!({ "action": "mcp.list", "params": {} })),
+            ("app.read", json!({ "action": "mcp.list", "params": null })),
+            (
+                "app.write",
+                json!({ "action": "mcp.add", "params": { "runtimeId": "pi", "name": "demo" } }),
+            ),
+        ] {
+            registry
+                .validate_call(&ToolCall::new("call-app", name, arguments))
+                .unwrap_or_else(|error| panic!("{name} rejected: {error:?}"));
+        }
+        for (name, arguments) in [
+            ("app.read", json!({})),
+            ("app.read", json!({ "action": "" })),
+            ("app.read", json!({ "action": 7 })),
+            ("app.read", json!({ "action": "mcp.list", "params": [] })),
+            ("app.write", json!({ "action": "mcp.list", "approved": true })),
+        ] {
+            assert!(
+                registry
+                    .validate_call(&ToolCall::new("call-app-bad", name, arguments))
+                    .is_err(),
+                "{name} should reject invalid arguments"
+            );
+        }
+    }
+
 }

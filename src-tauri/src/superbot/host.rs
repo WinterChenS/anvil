@@ -131,6 +131,20 @@ impl Backend for HostBackend {
         actions::execute(&self.app, prepared, approved)
     }
 
+    fn app_action(
+        &self,
+        action: &str,
+        params: &Value,
+        write: bool,
+    ) -> Result<Value, String> {
+        let mode = if write {
+            crate::app_actions::AppActionMode::Write
+        } else {
+            crate::app_actions::AppActionMode::Read
+        };
+        Ok(crate::app_actions::dispatch(&self.app, action, params, mode))
+    }
+
     fn perform(&self, task_id: &str, prepared: &Value, approved: bool) -> Result<Value, String> {
         actions::execute_task(&self.app, Some(task_id), prepared, approved)
     }

@@ -100,6 +100,15 @@ fn handle(mut stream: TcpStream, app: &AppHandle, browser: &Arc<Browser>) -> std
         ("POST", "/channel/send") => {
             crate::channels::push::send_from_bridge(app, &request.body).to_string()
         }
+        // Application actions: one whitelisted dispatcher shared with the
+        // Superbot tool loop. Read and write are separate routes so a caller's
+        // intent is explicit; secrets never leave the host.
+        ("POST", "/app/read") => {
+            app_action_bridge(app, &request.body, crate::app_actions::AppActionMode::Read).to_string()
+        }
+        ("POST", "/app/write") => {
+            app_action_bridge(app, &request.body, crate::app_actions::AppActionMode::Write).to_string()
+        }
         _ => {
             return respond(
                 &mut stream,
@@ -133,6 +142,45 @@ fn connector_call(app: &AppHandle, body: &str) -> Value {
     }
     let params = value.get("params").cloned().unwrap_or(json!({}));
     crate::connectors::call_tool(app, &connector, &tool, &params)
+}
+
+/// Parse and bound one `POST /app/read` or `/app/write` body.
+fn parse_app_action_request(body: &str) -> Result<(String, Value), (String, &'static str)> {
+    if body.len() > crate::app_actions::MAX_PARAMS_BYTES + 1024 {
+        return Err(("request body is too large".into(), "payload_too_large"));
+    }
+    let value: Value = serde_json::from_str(body)
+        .map_err(|error| (format!("bad json: {error}"), "bad_json"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| ("body must be a JSON object".to_string(), "bad_json"))?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ("action is required and must be a string".to_string(), "invalid_request"))?;
+    if action.len() > 64 || action.chars().any(char::is_control) {
+        return Err(("action is invalid".into(), "invalid_request"));
+    }
+    let params = match object.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => return Err(("params must be a JSON object".into(), "invalid_request")),
+    };
+    Ok((action.to_string(), params))
+}
+
+/// `POST /app/read` and `POST /app/write`.
+fn app_action_bridge(
+    app: &AppHandle,
+    body: &str,
+    mode: crate::app_actions::AppActionMode,
+) -> Value {
+    match parse_app_action_request(body) {
+        Ok((action, params)) => crate::app_actions::dispatch(app, &action, &params, mode),
+        Err((error, code)) => json!({ "ok": false, "error": error, "code": code }),
+    }
 }
 
 /// `POST /schedule/toggle` and `/schedule/remove`.
@@ -986,6 +1034,8 @@ fn write_render(port: &u16) -> Result<(), String> {
         .map_err(|error| format!("memory bridge: {error}"))?;
     std::fs::write(bin.join("anvil-channel.mjs"), CHANNEL_CLI)
         .map_err(|error| format!("channel bridge: {error}"))?;
+    std::fs::write(bin.join("anvil-app.mjs"), APP_CLI)
+        .map_err(|error| format!("app bridge: {error}"))?;
     Ok(())
 }
 
@@ -1225,6 +1275,14 @@ const CONNECTOR_CLI: &str = r##"#!/usr/bin/env node
 //
 // The connector id comes from `list`. Tool names and their parameters are
 // printed by `list` as well.
+//
+// Create, toggle, probe and delete connectors through the app action CLI:
+//   node anvil-app.mjs read '{"action":"connector.list"}'
+//   node anvil-app.mjs write '{"action":"connector.save","params":{"kind":"NOTION","name":"notes","config":{"token":"..."}}}'
+//   node anvil-app.mjs write '{"action":"connector.toggle","params":{"id":"cn-...","enabled":true}}'
+//   node anvil-app.mjs write '{"action":"connector.probe","params":{"id":"cn-..."}}'
+//   node anvil-app.mjs write '{"action":"connector.delete","params":{"id":"cn-..."}}'
+
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -1247,6 +1305,7 @@ if (!port) {
 const [action, ...rest] = process.argv.slice(2)
 if (!action || !['list', 'call'].includes(action)) {
   console.error('usage: anvil-connector <list|call> [json]')
+  console.error('create/toggle/probe/delete connectors: node anvil-app.mjs write \'{"action":"connector.save","params":{...}}\'')
   process.exit(2)
 }
 let params = {}
@@ -1414,9 +1473,155 @@ try {
 }
 "##;
 
+/// The command an agent runs to read or change app features through the shared
+/// whitelisted dispatcher.
+const APP_CLI: &str = r##"#!/usr/bin/env node
+// Drive Anvil application actions (MCP, connectors, bots, skills, schedules,
+// channels, meetings, memory, library, sessions).
+//
+//   node anvil-app.mjs capabilities
+//   node anvil-app.mjs read '{"action":"mcp.list"}'
+//   node anvil-app.mjs read '{"action":"connector.list"}'
+//   node anvil-app.mjs read '{"action":"app.capabilities"}'
+//   node anvil-app.mjs write '{"action":"mcp.add","params":{"runtimeId":"pi","name":"demo","transport":"stdio","command":"npx","args":["-y","demo-mcp"]}}'
+//   node anvil-app.mjs write '{"action":"mcp.test","params":{"transport":"http","url":"https://example.com/mcp"}}'
+//   node anvil-app.mjs write '{"action":"connector.save","params":{"kind":"NOTION","name":"notes","config":{"token":"..."}}}'
+//   node anvil-app.mjs write '{"action":"connector.toggle","params":{"id":"cn-...","enabled":true}}'
+//   node anvil-app.mjs write '{"action":"schedule.save","params":{"name":"每日站会","cron":"0 9 * * 1-5","agentId":"default","prompt":"汇总今天的会议记录"}}'
+//
+// `read` only accepts read-class actions; `write` only accepts write/sensitive
+// actions. The host returns `{ok, action, ...}` JSON with secrets redacted;
+// never echo secret values into your final reply.
+// Exit codes: 0 success, 1 bridge/action failure, 2 bad arguments.
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+const usage = `usage: anvil-app <capabilities|read|write> [json]
+  capabilities                       list actions, risk classes and argument hints
+  read  '{"action":"mcp.list"}'      read-class action via POST /app/read
+  write '{"action":"mcp.add","params":{...}}'
+                                     write/sensitive action via POST /app/write
+exit codes: 0 success, 1 bridge/action failure, 2 bad arguments`
+
+function readPort() {
+  for (const name of ['bridge.json', 'browser.json']) {
+    try {
+      return JSON.parse(readFileSync(join(homedir(), '.anvil', name), 'utf8')).port
+    } catch {}
+  }
+  return null
+}
+
+const [verb, ...rest] = process.argv.slice(2)
+if (!verb || verb === '--help' || verb === '-h' || verb === 'help') {
+  console.error(usage)
+  process.exit(verb ? 0 : 2)
+}
+if (!['capabilities', 'read', 'write'].includes(verb)) {
+  console.error('unknown command: ' + verb + '\n' + usage)
+  process.exit(2)
+}
+let payload
+if (verb === 'capabilities') {
+  if (rest.length > 0) {
+    console.error('capabilities takes no arguments')
+    process.exit(2)
+  }
+  payload = { action: 'app.capabilities', params: {} }
+} else {
+  if (rest.length === 0) {
+    console.error('missing JSON request\n' + usage)
+    process.exit(2)
+  }
+  try {
+    payload = JSON.parse(rest.join(' '))
+  } catch (error) {
+    console.error('request must be JSON: ' + error.message)
+    process.exit(2)
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.action !== 'string' || !payload.action.trim()) {
+    console.error('request must be an object with a string action')
+    process.exit(2)
+  }
+}
+const port = readPort()
+if (!port) {
+  console.error('the Anvil bridge is not running (no ~/.anvil/bridge.json)')
+  process.exit(1)
+}
+const route = verb === 'write' ? '/app/write' : '/app/read'
+try {
+  const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await response.json()
+  console.log(JSON.stringify(data, null, 2))
+  process.exit(data.ok ? 0 : 1)
+} catch (error) {
+  console.error('the Anvil bridge did not answer: ' + error.message)
+  process.exit(1)
+}
+"##;
+
 #[cfg(test)]
 mod bridge_tests {
     use super::*;
+
+    #[test]
+    fn app_action_bridge_parses_and_bounds_requests() {
+        let (action, params) = parse_app_action_request(
+            r#"{"action":"mcp.add","params":{"runtimeId":"pi","name":"demo"}}"#,
+        )
+        .expect("valid request");
+        assert_eq!(action, "mcp.add");
+        assert_eq!(params["runtimeId"], json!("pi"));
+        let (action, params) = parse_app_action_request(r#"{"action":"mcp.list"}"#).expect("no params");
+        assert_eq!(action, "mcp.list");
+        assert_eq!(params, json!({}));
+        for (body, code) in [
+            ("not json", "bad_json"),
+            ("[]", "bad_json"),
+            (r#"{"params":{}}"#, "invalid_request"),
+            (r#"{"action":"  "}"#, "invalid_request"),
+            (r#"{"action":"mcp.list","params":[]}"#, "invalid_request"),
+        ] {
+            let (_, actual) = parse_app_action_request(body).expect_err(body);
+            assert_eq!(actual, code, "{body}");
+        }
+        let huge = format!(
+            r#"{{"action":"mcp.list","params":{{"pad":"{}"}}}}"#,
+            "x".repeat(crate::app_actions::MAX_PARAMS_BYTES + 2048)
+        );
+        assert_eq!(
+            parse_app_action_request(&huge).expect_err("too large").1,
+            "payload_too_large"
+        );
+    }
+
+    #[test]
+    fn app_cli_documents_capabilities_read_write_and_exit_codes() {
+        for needle in [
+            "anvil-app",
+            "capabilities",
+            "read",
+            "write",
+            "/app/read",
+            "/app/write",
+            "mcp.list",
+            "mcp.add",
+            "connector.save",
+            "process.exit(2)",
+            "process.exit(data.ok ? 0 : 1)",
+            "bridge.json",
+        ] {
+            assert!(APP_CLI.contains(needle), "APP_CLI is missing {needle}");
+        }
+        assert!(CONNECTOR_CLI.contains("anvil-app.mjs"));
+        assert!(CONNECTOR_CLI.contains("connector.save"));
+    }
 
     #[test]
     fn rpc_responses_keep_value_and_add_post_state() {

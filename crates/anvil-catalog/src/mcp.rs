@@ -304,6 +304,25 @@ pub fn write_config(
     url: Option<&str>,
     env: &[(String, String)],
 ) -> Result<()> {
+    write_config_with_headers(
+        runtime_id, home, name, transport, command, args, url, env, &[],
+    )
+}
+
+/// Same declaration plus `headers` for remote servers. Header values stay in
+/// the runtime's own config file and are never persisted in the catalog.
+#[allow(clippy::too_many_arguments)]
+pub fn write_config_with_headers(
+    runtime_id: &str,
+    home: &Path,
+    name: &str,
+    transport: &str,
+    command: Option<&str>,
+    args: &[String],
+    url: Option<&str>,
+    env: &[(String, String)],
+    headers: &[(String, String)],
+) -> Result<()> {
     if name.trim().is_empty()
         || !name
             .chars()
@@ -340,6 +359,13 @@ pub fn write_config(
             let mut entry = toml::map::Map::new();
             if remote {
                 entry.insert("url".into(), toml::Value::String(url.unwrap().to_string()));
+                if !headers.is_empty() {
+                    let header_table: toml::map::Map<_, _> = headers
+                        .iter()
+                        .map(|(key, value)| (key.clone(), toml::Value::String(value.clone())))
+                        .collect();
+                    entry.insert("http_headers".into(), toml::Value::Table(header_table));
+                }
             } else {
                 entry.insert(
                     "command".into(),
@@ -383,6 +409,13 @@ pub fn write_config(
             if remote {
                 entry.insert("type".into(), serde_json::json!("remote"));
                 entry.insert("url".into(), serde_json::json!(url.unwrap()));
+                if !headers.is_empty() {
+                    let values: serde_json::Map<_, _> = headers
+                        .iter()
+                        .map(|(key, value)| (key.clone(), serde_json::json!(value)))
+                        .collect();
+                    entry.insert("headers".into(), serde_json::Value::Object(values));
+                }
             } else {
                 entry.insert("type".into(), serde_json::json!("local"));
                 let mut command_line: Vec<String> = vec![command.unwrap().to_string()];
@@ -421,6 +454,13 @@ pub fn write_config(
             let mut entry = serde_json::Map::new();
             if remote {
                 entry.insert("url".into(), serde_json::json!(url.unwrap()));
+                if !headers.is_empty() {
+                    let values: serde_json::Map<_, _> = headers
+                        .iter()
+                        .map(|(key, value)| (key.clone(), serde_json::json!(value)))
+                        .collect();
+                    entry.insert("headers".into(), serde_json::Value::Object(values));
+                }
             } else {
                 entry.insert("command".into(), serde_json::json!(command.unwrap()));
                 if !args.is_empty() {

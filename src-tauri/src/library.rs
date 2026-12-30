@@ -76,9 +76,8 @@ pub struct ImportReport {
     pub root: String,
 }
 
-#[tauri::command]
-pub async fn library_overview(state: State<'_, SessionState>) -> Result<LibraryView, String> {
-    let root = library_root(&state);
+pub(crate) fn overview_for_state(state: &SessionState) -> Result<LibraryView, String> {
+    let root = library_root(state);
     state.with_reader(|store| {
         let connection = store.raw();
         let mut found: BTreeMap<String, LibraryAsset> = BTreeMap::new();
@@ -124,17 +123,21 @@ pub async fn library_overview(state: State<'_, SessionState>) -> Result<LibraryV
     })
 }
 
+#[tauri::command]
+pub async fn library_overview(state: State<'_, SessionState>) -> Result<LibraryView, String> {
+    overview_for_state(&state)
+}
+
 /// Copy picked files into the library directory.
 ///
 /// The page runs the native multi-select itself (the composer already has that
 /// command), so this takes paths: one code path for "import from the dialog" and
 /// "import this path" from a test.
-#[tauri::command]
-pub async fn library_import(
-    state: State<'_, SessionState>,
+pub(crate) fn import_for_state(
+    state: &SessionState,
     paths: Vec<String>,
 ) -> Result<ImportReport, String> {
-    let root = library_root(&state);
+    let root = library_root(state);
     std::fs::create_dir_all(&root).map_err(|error| format!("library: {error}"))?;
     let mut imported = Vec::new();
     let mut skipped = Vec::new();
@@ -164,16 +167,23 @@ pub async fn library_import(
     })
 }
 
-/// Copy the selection into a dated folder under `exports`, returning that folder.
 #[tauri::command]
-pub async fn library_export(
+pub async fn library_import(
     state: State<'_, SessionState>,
+    paths: Vec<String>,
+) -> Result<ImportReport, String> {
+    import_for_state(&state, paths)
+}
+
+/// Copy the selection into a dated folder under `exports`, returning that folder.
+pub(crate) fn export_for_state(
+    state: &SessionState,
     paths: Vec<String>,
 ) -> Result<String, String> {
     let stamp = anvil_session::clock::now_rfc3339()
         .replace([':', '-'], "")
         .replace('T', "-");
-    let directory = library_root(&state)
+    let directory = library_root(state)
         .parent()
         .map(|dir| dir.join("exports"))
         .unwrap_or_else(|| PathBuf::from("exports"))
@@ -198,6 +208,14 @@ pub async fn library_export(
         return Err("library: nothing to export".to_string());
     }
     Ok(crate::workspace::display_path(&directory))
+}
+
+#[tauri::command]
+pub async fn library_export(
+    state: State<'_, SessionState>,
+    paths: Vec<String>,
+) -> Result<String, String> {
+    export_for_state(&state, paths)
 }
 
 /// First slice of a text file, for the detail dialog.

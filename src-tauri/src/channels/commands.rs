@@ -184,7 +184,7 @@ fn next_id(store: &anvil_catalog::Store) -> Result<String, String> {
     }
 }
 
-fn load_overview(state: &CatalogState) -> Result<ChannelOverview, String> {
+pub(crate) fn load_overview(state: &CatalogState) -> Result<ChannelOverview, String> {
     state.with_service(|service| {
         let store = service.store();
         let rows = store.channels().map_err(|error| error.to_wire())?;
@@ -207,12 +207,10 @@ pub async fn channels_overview(state: State<'_, CatalogState>) -> Result<Channel
     load_overview(&state)
 }
 
-#[tauri::command]
-pub async fn channel_save(
-    app: AppHandle,
-    state: State<'_, CatalogState>,
+pub(crate) fn save_for_state(
+    state: &CatalogState,
     draft: ChannelDraft,
-) -> Result<ChannelOverview, String> {
+) -> Result<(String, bool, ChannelOverview), String> {
     let kind = channel::descriptor(&draft.kind)
         .ok_or_else(|| format!("不支持的渠道类型：{}", draft.kind))?;
     if kind.id != KIND_DINGTALK_BOT {
@@ -284,12 +282,33 @@ pub async fn channel_save(
         peers::sync_allowlisted_peers(store, &row)?;
         Ok((id, draft.enabled))
     })?;
+    let overview = load_overview(state)?;
+    Ok((id, enabled, overview))
+}
+
+#[tauri::command]
+pub async fn channel_save(
+    app: AppHandle,
+    state: State<'_, CatalogState>,
+    draft: ChannelDraft,
+) -> Result<ChannelOverview, String> {
+    let (id, enabled, overview) = save_for_state(&state, draft)?;
     if enabled {
         runtime::reload(&app, &id);
     } else {
         runtime::stop_channel(&app, &id);
     }
-    channels_overview(state).await
+    Ok(overview)
+}
+
+pub(crate) fn delete_for_state(state: &CatalogState, id: &str) -> Result<ChannelOverview, String> {
+    state.with_service(|service| {
+        service
+            .store()
+            .delete_channel(id)
+            .map_err(|error| error.to_wire())
+    })?;
+    load_overview(state)
 }
 
 #[tauri::command]
@@ -299,13 +318,22 @@ pub async fn channel_delete(
     id: String,
 ) -> Result<ChannelOverview, String> {
     runtime::stop_channel(&app, &id);
+    delete_for_state(&state, &id)
+}
+
+pub(crate) fn toggle_for_state(
+    state: &CatalogState,
+    id: &str,
+    enabled: bool,
+) -> Result<ChannelOverview, String> {
+    let now = anvil_catalog::clock::now_rfc3339();
     state.with_service(|service| {
         service
             .store()
-            .delete_channel(&id)
+            .set_channel_enabled(id, enabled, &now)
             .map_err(|error| error.to_wire())
     })?;
-    channels_overview(state).await
+    load_overview(state)
 }
 
 #[tauri::command]
@@ -315,19 +343,13 @@ pub async fn channel_toggle(
     id: String,
     enabled: bool,
 ) -> Result<ChannelOverview, String> {
-    let now = anvil_catalog::clock::now_rfc3339();
-    state.with_service(|service| {
-        service
-            .store()
-            .set_channel_enabled(&id, enabled, &now)
-            .map_err(|error| error.to_wire())
-    })?;
+    let overview = toggle_for_state(&state, &id, enabled)?;
     if enabled {
         runtime::reload(&app, &id);
     } else {
         runtime::stop_channel(&app, &id);
     }
-    channels_overview(state).await
+    Ok(overview)
 }
 
 #[tauri::command]
@@ -340,21 +362,28 @@ pub async fn channel_restart(
     channels_overview(state).await
 }
 
+pub(crate) fn peers_for_state(
+    state: &CatalogState,
+    id: &str,
+) -> Result<Vec<ChannelPeerView>, String> {
+    state.with_service(|service| {
+        let store = service.store();
+        let channel = store
+            .channel(id)
+            .map_err(|error| error.to_wire())?
+            .ok_or_else(|| format!("没有这个渠道：{id}"))?;
+        peers::sync_allowlisted_peers(store, &channel)?;
+        let rows = store.channel_peers(id).map_err(|error| error.to_wire())?;
+        Ok(peer_views(rows))
+    })
+}
+
 #[tauri::command]
 pub async fn channel_peers(
     state: State<'_, CatalogState>,
     id: String,
 ) -> Result<Vec<ChannelPeerView>, String> {
-    state.with_service(|service| {
-        let store = service.store();
-        let channel = store
-            .channel(&id)
-            .map_err(|error| error.to_wire())?
-            .ok_or_else(|| format!("没有这个渠道：{id}"))?;
-        peers::sync_allowlisted_peers(store, &channel)?;
-        let rows = store.channel_peers(&id).map_err(|error| error.to_wire())?;
-        Ok(peer_views(rows))
-    })
+    peers_for_state(&state, &id)
 }
 
 #[tauri::command]

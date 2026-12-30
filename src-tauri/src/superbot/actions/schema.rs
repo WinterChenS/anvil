@@ -403,7 +403,7 @@ pub(super) fn capabilities_value() -> Value {
         {
             "id": "connectors", "title": "连接器", "access": "confirm",
             "actions": ["list_connectors", "read_connector", "write_connector"],
-            "note": "只读工具可直接调用；写入/外发工具逐次确认；凭据始终留在宿主。"
+            "note": "旧动作只读工具可直接调用、写入/外发工具逐次确认；主工具循环的 app.read/app.write 可创建/启停/探测/删除连接器与调用工具（写操作需一次性审批）；凭据始终留在宿主、永不回显。"
         },
         {
             "id": "schedules", "title": "定时", "access": "confirm",
@@ -413,22 +413,22 @@ pub(super) fn capabilities_value() -> Value {
         {
             "id": "channels", "title": "渠道", "access": "confirm",
             "actions": ["list_channels", "send_channel"],
-            "note": "渠道与凭据由现有渠道页管理；外发消息需逐次确认；不修改渠道配置。"
+            "note": "外发消息需逐次确认；主工具循环的 app.read/app.write 还可读取/创建/启停/重启/删除渠道与查看 peers（写操作需一次性审批），凭据不回显。"
         },
         {
             "id": "meetings", "title": "会议", "access": "guide",
             "actions": [],
-            "note": "会议录制、转写与摘要需要用户在本机会议页面发起；本模块未接入会议写入。"
+            "note": "主工具循环的 app.read/app.write 可列出/查看/重命名/删除会议，并可请求开始/暂停/恢复/停止录音（敏感动作需一次性审批；权限或设备不可用时如实报错）。"
         },
         {
             "id": "skills", "title": "Skill", "access": "guide",
             "actions": [],
-            "note": "技能安装/编辑由技能页与宿主文件校验完成；本模块不写任意文件。"
+            "note": "主工具循环的 app.read/app.write 可列出/查看/新建/导入/删除技能并保存技能目录内文件（写操作需一次性审批；仅限应用技能根目录）。"
         },
         {
             "id": "mcp", "title": "MCP", "access": "guide",
             "actions": [],
-            "note": "MCP 配置与探测保留在目录/设置服务；本模块不新增 MCP 调用入口。"
+            "note": "主工具循环的 app.read/app.write 提供 mcp.list/add/test/probe/remove（写/探测需一次性审批）；旧 action 目录不新增 MCP 入口。"
         },
         {
             "id": "models", "title": "模型", "access": "read",

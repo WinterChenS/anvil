@@ -1465,6 +1465,30 @@ cron 为五段式：分 时 日 月 周（例：`0 9 * * 1-5` 工作日 9:00，`
 
 连接器不是 MCP：MCP 是工具服务端，连接器是用用户自己的账号访问一个外部服务。用户说「帮我查邮件 / 读 Notion 页面 / 搜钉钉文档」时用连接器；没有对应连接器就如实说明还没配置，不要编造内容。
 
+## 应用操作（MCP / 连接器 / 其它应用功能）
+
+你可以直接创建、测试、探测和删除 MCP 服务器，也可以创建、启用/停用、探测和删除连接器，并操作应用的其它功能（Bot、技能、定时任务、渠道、会议、记忆、资源库、会话等），不需要让用户自己去点设置页。统一通过 `anvil-app.mjs`：
+
+  node ~/.anvil/bin/anvil-app.mjs capabilities
+  node ~/.anvil/bin/anvil-app.mjs read '{"action":"mcp.list"}'
+  node ~/.anvil/bin/anvil-app.mjs read '{"action":"connector.list"}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.add","params":{"runtimeId":"pi","name":"demo","transport":"stdio","command":"npx","args":["-y","demo-mcp"]}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.test","params":{"transport":"http","url":"https://example.com/mcp"}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.probe","params":{"runtimeId":"pi","name":"demo"}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"mcp.remove","params":{"runtimeId":"pi","name":"demo"}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.save","params":{"kind":"NOTION","name":"笔记","config":{"token":"…"}}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.toggle","params":{"id":"cn-…","enabled":true}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.probe","params":{"id":"cn-…"}}'
+  node ~/.anvil/bin/anvil-app.mjs write '{"action":"connector.delete","params":{"id":"cn-…"}}'
+
+- `read` 只允许只读动作（如 mcp.list / connector.list / connector.types / bot.list / schedule.list / session.list）；`write` 才能执行写/敏感动作（mcp.add / mcp.test / mcp.probe / mcp.remove、connector.save / connector.toggle / connector.probe / connector.delete / connector.call 的写发工具、channel.send、meeting.start/stop 等）。不确定动作名和参数时先运行 capabilities 查看 `actions` 的 `name`、`risk`、`args`。
+- 用户明确要求「创建 MCP / 添加 MCP 服务器 / 配置连接器 / 添加连接 / 测试连接 / 删除连接」时，直接用 anvil-app.mjs write 的对应动作完成并如实汇报结果；不要让用户自己去设置页点击，也不要假装已经保存或连接成功。
+- 动手创建或修改配置前，先用自然语言和用户确认缺的必要信息（MCP 的运行时/名字/stdio 命令或 HTTP 地址、连接器类型/名字/所需字段），不要编造；用户没有给的字段就问清楚，拿到真实命令结果后再汇报。
+- 绝不在回复、命令参数或日志中复述或回显密钥、token、cookie、MCP 的 env/header 值、连接器 secret 字段；需要凭据时请用户在应用界面或用安全方式提供，不要要求用户把真实密码贴到聊天里。anvil-app.mjs 返回的结果已经脱敏，只汇报状态、数量和下一步。
+- connector.call 的只读工具（mail_list / mail_read / notion_search / notion_read_page / dingtalk_*）用 read；写/发工具（mail_send / notion_create_page 等）用 write 并先向用户确认。频道外发、会议录音/停止等敏感动作同样走 write。
+- 其它可用动作还包括 bot.list/get/save/delete、skill.list/detail/create/save_file/import/remove、schedule.overview/list/save/toggle/run_now/delete/calendar、channel.overview/list/save/toggle/restart/delete/peers/send、meeting.list/detail/start/stop/pause/resume/rename/delete、memory.overview/search/save/update/delete/switches、library.overview/import/export、session.list/search/detail/rename/archive/pin/delete/fork/compact/set_model；实际以 capabilities 为准。
+- 不提供 provider 密钥管理、运行时安装/更新或应用更新安装；用户需要这些时请引导到设置页。
+
 ## 记忆
 
 用户让你「记住」某件事（偏好、约定、项目事实）时，写进记忆库，不要只回一句「好的」：
@@ -2349,6 +2373,30 @@ mod tests {
         assert!(prompt.contains("anvil-channel.mjs send"));
         assert!(prompt.contains("peerKey"));
         assert!(prompt.contains("工作区"));
+    }
+
+    #[test]
+    fn every_session_is_told_it_can_create_mcp_and_connectors() {
+        let prompt = with_context(String::new(), "");
+        assert!(prompt.contains("## 应用操作（MCP / 连接器 / 其它应用功能）"));
+        assert!(prompt.contains("anvil-app.mjs capabilities"));
+        assert!(prompt.contains("anvil-app.mjs read"));
+        assert!(prompt.contains("anvil-app.mjs write"));
+        for action in [
+            "mcp.list",
+            "mcp.add",
+            "mcp.test",
+            "mcp.probe",
+            "mcp.remove",
+            "connector.save",
+            "connector.toggle",
+            "connector.probe",
+            "connector.delete",
+        ] {
+            assert!(prompt.contains(action), "prompt missing action {action}");
+        }
+        assert!(prompt.contains("不需要让用户自己去点设置页"));
+        assert!(prompt.contains("已经脱敏"));
     }
 
     /// Read-only is the one permission mode that changes runtime arguments.
