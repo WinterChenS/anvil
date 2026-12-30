@@ -462,6 +462,7 @@ mod native {
         };
 
         use super::log_error;
+        use crate::tray::main_window;
 
         static SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
