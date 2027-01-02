@@ -1121,6 +1121,60 @@ fn ensure_model_input(item: &mut Map<String, Value>) -> bool {
     true
 }
 
+/// Pi's `models.json` schema falls back to 16384 output tokens when a custom
+/// model omits `maxTokens`. That is far too small for a reasoning model on a
+/// long turn: reasoning can consume the whole budget and the provider returns
+/// an empty reply before any answer is emitted. Fill a safe output budget for
+/// custom models that did not declare one, without overwriting explicit limits
+/// or `modelOverrides`.
+pub const DEFAULT_CUSTOM_MODEL_MAX_TOKENS: i64 = 65_536;
+const CUSTOM_MODEL_CONTEXT_HEADROOM: i64 = 4_096;
+
+/// A safe output budget for a custom model whose declaration did not carry one.
+/// Cap it below the context window when the window is known so the request is
+/// never impossible.
+#[must_use]
+pub fn default_custom_model_max_tokens(context_window: Option<i64>) -> i64 {
+    match context_window.filter(|window| *window > 0) {
+        Some(window) => DEFAULT_CUSTOM_MODEL_MAX_TOKENS
+            .min((window - CUSTOM_MODEL_CONTEXT_HEADROOM).max(1)),
+        None => DEFAULT_CUSTOM_MODEL_MAX_TOKENS,
+    }
+}
+
+fn positive_i64(value: Option<&Value>) -> Option<i64> {
+    value.and_then(Value::as_i64).filter(|value| *value > 0)
+}
+
+fn effective_context_window(
+    item: &Map<String, Value>,
+    correction: Option<&Value>,
+) -> Option<i64> {
+    correction
+        .and_then(|value| positive_i64(value.get("contextWindow")))
+        .or_else(|| positive_i64(item.get("contextWindow")))
+}
+
+fn has_effective_max_tokens(item: &Map<String, Value>, correction: Option<&Value>) -> bool {
+    positive_i64(correction.and_then(|value| value.get("maxTokens"))).is_some()
+        || positive_i64(item.get("maxTokens")).is_some()
+}
+
+fn ensure_custom_model_max_tokens(
+    item: &mut Map<String, Value>,
+    correction: Option<&Value>,
+) -> bool {
+    if has_effective_max_tokens(item, correction) {
+        return false;
+    }
+    let window = effective_context_window(item, correction);
+    item.insert(
+        "maxTokens".to_string(),
+        json!(default_custom_model_max_tokens(window)),
+    );
+    true
+}
+
 /// A model as the custom-provider form states it.
 ///
 /// Usually just the id the reader typed. When a sync found the row, the numbers
@@ -1883,6 +1937,77 @@ pub fn add_custom_provider_models(
         write_object(&path, &root)?;
     }
     Ok(added)
+}
+
+/// Backfill a safe output budget on custom models that omit `maxTokens`.
+///
+/// Pi's schema silently uses 16384 when the field is missing; a reasoning model
+/// can spend that whole ceiling thinking and return an empty reply. Existing
+/// explicit declarations and `modelOverrides.maxTokens` are kept untouched.
+/// Bare-string legacy entries are upgraded to objects so they can carry the
+/// budget (and the multimodal input default).
+pub fn ensure_custom_models_runtime_limits(home: &Path) -> Result<usize> {
+    let path = models_file(home);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut root = read_object(&path, 8 << 20)?;
+    let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) else {
+        return Ok(0);
+    };
+    let mut updated = 0usize;
+    for (provider_id, provider) in providers.iter_mut() {
+        if spec(provider_id).is_some() {
+            continue;
+        }
+        let Some(provider_object) = provider.as_object_mut() else {
+            continue;
+        };
+        let corrections = provider_object
+            .get("modelOverrides")
+            .and_then(Value::as_object)
+            .cloned();
+        let Some(models) = provider_object.get_mut("models").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in models.iter_mut() {
+            match item {
+                Value::String(raw) => {
+                    let id = raw.trim();
+                    if id.is_empty() {
+                        continue;
+                    }
+                    let correction = corrections.as_ref().and_then(|map| map.get(id));
+                    let mut object = Map::new();
+                    object.insert("id".to_string(), Value::String(id.to_string()));
+                    object.insert(
+                        "input".to_string(),
+                        serde_json::to_value(default_model_input()).unwrap_or(Value::Null),
+                    );
+                    ensure_custom_model_max_tokens(&mut object, correction);
+                    *item = Value::Object(object);
+                    updated += 1;
+                }
+                Value::Object(object) => {
+                    let id = object
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty());
+                    let correction =
+                        id.and_then(|id| corrections.as_ref().and_then(|map| map.get(id)));
+                    if ensure_custom_model_max_tokens(object, correction) {
+                        updated += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if updated > 0 {
+        write_object(&path, &root)?;
+    }
+    Ok(updated)
 }
 
 /// Backfill `input: ["text", "image"]` on custom model entries that omit it.
@@ -2899,6 +3024,62 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(auth_file(&home)).expect("read")).expect("json");
         assert_eq!(raw["anthropic"]["type"], "oauth");
         assert_eq!(raw["anthropic"]["access"], "a");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn custom_models_without_max_tokens_get_a_safe_output_budget() {
+        let home = scratch("model-max-tokens-backfill");
+        fs::write(
+            models_file(&home),
+            json!({
+                "providers": {
+                    "magpie": {
+                        "api": "openai-completions",
+                        "models": [
+                            { "id": "auto/deepseek", "contextWindow": 1_000_000, "reasoning": true },
+                            { "id": "auto/explicit", "maxTokens": 16_384 },
+                            { "id": "auto/small-window", "contextWindow": 32_000 },
+                            "legacy-bare",
+                            { "id": "auto/override", "contextWindow": 200_000 }
+                        ],
+                        "modelOverrides": {
+                            "auto/override": { "maxTokens": 32_000 }
+                        }
+                    },
+                    "anthropic": { "baseUrl": "https://proxy.example.com/v1" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("seed models");
+
+        assert_eq!(
+            ensure_custom_models_runtime_limits(&home).expect("migrate"),
+            3,
+            "deepseek, small-window and bare legacy entries need a budget; explicit and override do not"
+        );
+        let raw: Value = serde_json::from_str(
+            &fs::read_to_string(models_file(&home)).expect("read"),
+        )
+        .expect("json");
+        let models = raw["providers"]["magpie"]["models"]
+            .as_array()
+            .expect("models");
+        assert_eq!(models[0]["maxTokens"], 65_536);
+        assert_eq!(models[1]["maxTokens"], 16_384, "explicit budget is kept");
+        assert_eq!(models[2]["maxTokens"], 27_904);
+        assert_eq!(models[3]["id"], "legacy-bare");
+        assert_eq!(models[3]["input"], json!(["text", "image"]));
+        assert_eq!(models[3]["maxTokens"], 65_536);
+        assert!(
+            models[4].get("maxTokens").is_none(),
+            "an explicit override is already the effective budget"
+        );
+        assert_eq!(
+            ensure_custom_models_runtime_limits(&home).expect("idempotent"),
+            0
+        );
         let _ = fs::remove_dir_all(&home);
     }
 

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::sync::Condvar;
 
-use crate::adapter::{AdapterEvent, Cancel, ContextUsage, Registry, SessionAdapter, Turn};
+use crate::adapter::{AdapterEvent, Cancel, ContextUsage, Registry, RunOutcome, SessionAdapter, Turn};
 use crate::clock::{now_rfc3339, unix_millis};
 use crate::context::{self, Prepared, Step};
 use crate::error::{Error, Result};
@@ -996,7 +996,11 @@ impl SessionService {
         );
 
         let mut event_count = 0usize;
-        let mut deltas = String::new();
+        // Retries reset the transient streamed text and the mutating-tool
+        // guard, so both live behind interior mutability that the sink can
+        // still borrow while the retry loop reads/resets them between attempts.
+        let deltas = std::cell::RefCell::new(String::new());
+        let retry_tool_blocked = std::cell::Cell::new(false);
         // Set once the adapter returned. Anything the runtime managed to emit
         // after that is late: writing it would append rows behind the terminal
         // `turn_completed` and make the transcript look like it kept talking
@@ -1015,6 +1019,11 @@ impl SessionService {
                 return;
             }
             event_count += 1;
+            if event.kind == EventKind::ToolResult
+                && tool_result_blocks_retry(&event.payload)
+            {
+                retry_tool_blocked.set(true);
+            }
             // A steer is part of the record, not a transient instruction: the
             // reader reopening this conversation must see what was said while
             // the turn was still running. It is written before the event so the
@@ -1059,7 +1068,7 @@ impl SessionService {
             if event.kind == crate::model::EventKind::TextDelta
                 && let Some(delta) = event.payload.get("delta").and_then(|value| value.as_str())
             {
-                deltas.push_str(delta);
+                deltas.borrow_mut().push_str(delta);
             }
             // A question the runtime is blocked on. The runtime does not know
             // which conversation it belongs to, so the session is stamped in
@@ -1083,35 +1092,103 @@ impl SessionService {
             images: &images,
             owner_session: session_id,
         };
-        let outcome = adapter.send_turn(&self.context, &opened, &turn, &cancel, &mut sink);
-        closed.store(true, Ordering::SeqCst);
+        let mut attempt_opened = opened.clone();
+        let mut retries = 0usize;
+        let mut retry_started = false;
+        let outcome: RunOutcome = loop {
+            closed.store(false, Ordering::SeqCst);
+            let attempt = match adapter.send_turn(
+                &self.context,
+                &attempt_opened,
+                &turn,
+                &cancel,
+                &mut sink,
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => RunOutcome {
+                    status: RunStatus::Failed,
+                    text: String::new(),
+                    error: Some(error.to_string()),
+                    usage: None,
+                    native_id: None,
+                },
+            };
+            closed.store(true, Ordering::SeqCst);
+            let error_text = attempt.error.clone().unwrap_or_default();
+            let reasoning_exhausted = attempt.status == RunStatus::Failed
+                && !error_text.is_empty()
+                && is_reasoning_budget_exhausted_error(&error_text);
+            let retryable = reasoning_exhausted
+                && !cancel.is_cancelled()
+                && attempt.status != RunStatus::Aborted
+                && !retry_tool_blocked.get()
+                && retries < REASONING_RETRY_MAX;
+            if retryable {
+                if let Some(next_thinking) = lowered_thinking_level(&attempt_opened.thinking) {
+                    retries += 1;
+                    deltas.borrow_mut().clear();
+                    retry_tool_blocked.set(false);
+                    closed.store(false, Ordering::SeqCst);
+                    sink(AdapterEvent::new(
+                        EventKind::Unknown,
+                        serde_json::json!({
+                            "type": "auto_retry",
+                            "phase": "start",
+                            "attempt": retries,
+                            "maxAttempts": REASONING_RETRY_MAX,
+                            "message": error_text,
+                        }),
+                    ));
+                    closed.store(true, Ordering::SeqCst);
+                    attempt_opened.thinking = next_thinking.to_string();
+                    retry_started = true;
+                    continue;
+                }
+            }
+            if retry_started {
+                let success = attempt.status == RunStatus::Completed;
+                closed.store(false, Ordering::SeqCst);
+                sink(AdapterEvent::new(
+                    EventKind::Unknown,
+                    serde_json::json!({
+                        "type": "auto_retry",
+                        "phase": "end",
+                        "success": success,
+                        "attempt": retries,
+                        "finalError": if success {
+                            serde_json::Value::Null
+                        } else {
+                            attempt
+                                .error
+                                .clone()
+                                .map(serde_json::Value::String)
+                                .unwrap_or(serde_json::Value::Null)
+                        },
+                    }),
+                ));
+                closed.store(true, Ordering::SeqCst);
+            }
+            break attempt;
+        };
         // Nothing can be steered after the turn ended; the next send registers
         // again. Keeping the entry would let a stray steer write into a pipe
         // nobody is reading.
         self.steers.forget(session_id);
         let ended_at = now_rfc3339();
 
-        let (status, text, error, minted) = match outcome {
-            Ok(outcome) => (
-                outcome.status,
-                outcome.text,
-                outcome.error,
-                outcome.native_id,
-            ),
-            Err(error) => (
-                RunStatus::Failed,
-                String::new(),
-                Some(error.to_string()),
-                None,
-            ),
-        };
+        let (status, text, error, minted) =
+            (outcome.status, outcome.text, outcome.error, outcome.native_id);
         if let Some(native_id) = minted
             && summary.native_id.trim().is_empty()
         {
             self.store
                 .set_native_id(session_id, &native_id, &ended_at)?;
         }
-        let final_text = if text.is_empty() { deltas } else { text };
+        let final_text = if text.is_empty() {
+            deltas.borrow().clone()
+        } else {
+            text
+        };
 
         let message = if final_text.trim().is_empty() {
             None
@@ -1653,6 +1730,60 @@ impl SessionService {
     }
 }
 
+/// Maximum fallback retries for a reasoning-budget-exhausted empty reply.
+const REASONING_RETRY_MAX: usize = 2;
+
+/// Tool results that cannot have changed the workspace/app state, so a retry
+/// may safely re-run the whole turn after only these succeeded.
+const READ_ONLY_TOOL_RESULTS: [&str; 11] = [
+    "anvil_app_capabilities",
+    "anvil_app_read",
+    "anvil_browser_html",
+    "anvil_browser_observe",
+    "anvil_browser_text",
+    "anvil_plan_get",
+    "anvil_task_list",
+    "find",
+    "grep",
+    "ls",
+    "read",
+];
+
+/// Only the provider failure class where all output budget was spent on
+/// reasoning and no answer remained is retryable with a lower thinking level.
+fn is_reasoning_budget_exhausted_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("whole output spent on reasoning") {
+        return true;
+    }
+    lower.contains("empty reply")
+        && (lower.contains("reasoning") || lower.contains("max_tokens") || lower.contains("reason"))
+}
+
+/// Lower one step on the bounded thinking ladder. `off`/empty (and unknown)
+/// levels do not retry.
+fn lowered_thinking_level(current: &str) -> Option<&'static str> {
+    match crate::model::thinking_level(Some(current))? {
+        "max" | "xhigh" | "high" => Some("medium"),
+        "medium" | "low" | "minimal" => Some("off"),
+        _ => None,
+    }
+}
+
+/// Whether one tool result forbids retrying the failed attempt. Failed tool
+/// calls (`ok == false`) did not mutate anything; successful read-only tools
+/// are also safe. Anything else (bash, write, edit, browser.act, ...) blocks.
+fn tool_result_blocks_retry(payload: &serde_json::Value) -> bool {
+    if payload.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        return false;
+    }
+    let tool = payload
+        .get("tool")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    !READ_ONLY_TOOL_RESULTS.contains(&tool)
+}
+
 fn new_session_id(runtime_id: &str) -> String {
     let counter = SESSION_COUNTER.fetch_add(1, Ordering::SeqCst);
     format!("{runtime_id}-{}-{counter}", unix_millis())
@@ -1980,6 +2111,393 @@ mod tests {
             *seen.lock().expect("probe"),
             vec!["high".to_string(), "low".into(), "low".into()]
         );
+    }
+
+    type ScriptedTurn = Box<
+        dyn FnMut(&OpenedSession, &Cancel, &mut dyn FnMut(AdapterEvent)) -> Result<RunOutcome>
+            + Send,
+    >;
+
+    struct ScriptedReasoning {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        turns: std::sync::Mutex<std::collections::VecDeque<ScriptedTurn>>,
+    }
+
+    impl SessionAdapter for ScriptedReasoning {
+        fn id(&self) -> &str {
+            "pi"
+        }
+
+        fn capabilities(&self) -> SessionCapabilities {
+            SessionCapabilities::full()
+        }
+
+        fn open(&self, _context: &SessionContext, spec: &SessionSpec) -> Result<OpenedSession> {
+            Ok(OpenedSession {
+                runtime_id: spec.runtime_id.clone(),
+                native_id: "native-scripted".into(),
+                model: spec.model.clone(),
+                cwd: spec.cwd.clone(),
+                allow_tools: spec.allow_tools,
+                tools: spec.tools.clone(),
+                thinking: spec.thinking.clone(),
+                ..Default::default()
+            })
+        }
+
+        fn send(
+            &self,
+            _context: &SessionContext,
+            opened: &OpenedSession,
+            prompt: &str,
+            cancel: &Cancel,
+            sink: &mut dyn FnMut(AdapterEvent),
+        ) -> Result<RunOutcome> {
+            self.seen
+                .lock()
+                .expect("seen")
+                .push(opened.thinking.clone());
+            self.prompts
+                .lock()
+                .expect("prompts")
+                .push(prompt.to_string());
+            let mut turn = self
+                .turns
+                .lock()
+                .expect("turns")
+                .pop_front()
+                .expect("scripted turn");
+            turn(opened, cancel, sink)
+        }
+    }
+
+    fn reasoning_service(
+        script: Vec<ScriptedTurn>,
+    ) -> (SessionService, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter = ScriptedReasoning {
+            seen: seen.clone(),
+            prompts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            turns: std::sync::Mutex::new(script.into_iter().collect()),
+        };
+        (service_with(std::sync::Arc::new(adapter)), seen)
+    }
+
+    fn reasoning_spec(thinking: &str) -> SessionSpec {
+        SessionSpec {
+            thinking: thinking.to_string(),
+            ..spec()
+        }
+    }
+
+    fn reasoning_empty_error() -> &'static str {
+        "Command Code: an empty reply (the model answered nothing; try again) - cut at its length; the whole output spent on reasoning (the request's limit was 16384 tokens)"
+    }
+
+    fn auto_retries(events: &[RunEvent]) -> Vec<&RunEvent> {
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == EventKind::Unknown && event.payload["type"] == "auto_retry"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reasoning_empty_reply_detector_and_ladder_are_bounded() {
+        assert!(is_reasoning_budget_exhausted_error(
+            "cut at its length; the whole output spent on reasoning"
+        ));
+        assert!(is_reasoning_budget_exhausted_error(
+            "WHOLE OUTPUT SPENT ON REASONING (limit 16384)"
+        ));
+        assert!(is_reasoning_budget_exhausted_error(
+            "empty reply: max_tokens reached on reasoning"
+        ));
+        assert!(is_reasoning_budget_exhausted_error(
+            "empty reply because the provider hit its reason budget"
+        ));
+        assert!(!is_reasoning_budget_exhausted_error("429 Too Many Requests"));
+        assert!(!is_reasoning_budget_exhausted_error("empty reply"));
+        assert!(!is_reasoning_budget_exhausted_error(
+            "internal server error while reasoning"
+        ));
+
+        assert_eq!(lowered_thinking_level("max"), Some("medium"));
+        assert_eq!(lowered_thinking_level("xhigh"), Some("medium"));
+        assert_eq!(lowered_thinking_level("high"), Some("medium"));
+        assert_eq!(lowered_thinking_level("medium"), Some("off"));
+        assert_eq!(lowered_thinking_level("low"), Some("off"));
+        assert_eq!(lowered_thinking_level("minimal"), Some("off"));
+        assert_eq!(lowered_thinking_level("off"), None);
+        assert_eq!(lowered_thinking_level(""), None);
+
+        assert!(tool_result_blocks_retry(
+            &serde_json::json!({ "tool": "bash", "ok": true })
+        ));
+        assert!(tool_result_blocks_retry(
+            &serde_json::json!({ "tool": "write", "ok": true })
+        ));
+        assert!(tool_result_blocks_retry(
+            &serde_json::json!({ "tool": "browser.act", "ok": true })
+        ));
+        assert!(!tool_result_blocks_retry(
+            &serde_json::json!({ "tool": "bash", "ok": false })
+        ));
+        for tool in READ_ONLY_TOOL_RESULTS {
+            assert!(!tool_result_blocks_retry(
+                &serde_json::json!({ "tool": tool, "ok": true })
+            ));
+        }
+    }
+
+    #[test]
+    fn reasoning_budget_failure_retries_once_with_lower_thinking_and_emits_auto_retry() {
+        let (mut service, seen) = reasoning_service(vec![
+            Box::new(|_opened, _cancel, sink| {
+                sink(AdapterEvent::text_delta("abandoned"));
+                sink(AdapterEvent::new(
+                    EventKind::Thinking,
+                    serde_json::json!({ "delta": "long reasoning" }),
+                ));
+                Ok(RunOutcome::failed(reasoning_empty_error()))
+            }),
+            Box::new(|_opened, _cancel, sink| {
+                sink(AdapterEvent::text_delta("recovered"));
+                Ok(RunOutcome::completed("", None))
+            }),
+        ]);
+        let session = service.open(&reasoning_spec("max")).expect("open");
+        let outcome = service.send(&session.id, "hello").expect("send");
+
+        assert_eq!(outcome.run.status, RunStatus::Completed);
+        assert!(outcome.run.error.is_none(), "{:?}", outcome.run.error);
+        assert_eq!(
+            outcome.message.as_ref().map(|message| message.text.as_str()),
+            Some("recovered")
+        );
+        assert_eq!(*seen.lock().expect("seen"), vec!["max", "medium"]);
+        assert_eq!(service.store.runs(&session.id).expect("runs").len(), 1);
+        let messages = service.store.messages(&session.id).expect("messages");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count(),
+            1,
+            "the retry must not duplicate the ledger user message"
+        );
+        let assistant: Vec<&Message> = messages
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0].text, "recovered");
+
+        let events = service.events(&session.id).expect("events");
+        let retries = auto_retries(&events);
+        assert_eq!(retries.len(), 2, "{events:?}");
+        assert_eq!(retries[0].payload["phase"], "start");
+        assert_eq!(retries[0].payload["attempt"], 1);
+        assert_eq!(retries[0].payload["maxAttempts"], 2);
+        assert!(
+            retries[0].payload["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("whole output spent on reasoning")
+        );
+        assert_eq!(retries[1].payload["phase"], "end");
+        assert_eq!(retries[1].payload["success"], true);
+        assert_eq!(retries[1].payload["attempt"], 1);
+
+        let abandoned = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::TextDelta && event.payload["delta"] == "abandoned"
+            })
+            .expect("abandoned delta");
+        let recovered = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::TextDelta && event.payload["delta"] == "recovered"
+            })
+            .expect("retry delta");
+        assert!(abandoned.seq < retries[0].seq);
+        assert!(retries[0].seq < recovered.seq);
+        assert!(recovered.seq < retries[1].seq);
+    }
+
+    #[test]
+    fn reasoning_budget_failure_stops_after_two_lower_thinking_retries() {
+        let (mut service, seen) = reasoning_service(vec![
+            Box::new(|_opened, _cancel, _sink| {
+                Ok(RunOutcome::failed(reasoning_empty_error()))
+            }),
+            Box::new(|_opened, _cancel, _sink| {
+                Ok(RunOutcome::failed(reasoning_empty_error()))
+            }),
+            Box::new(|_opened, _cancel, _sink| {
+                Ok(RunOutcome::failed(reasoning_empty_error()))
+            }),
+        ]);
+        let session = service.open(&reasoning_spec("max")).expect("open");
+        let outcome = service.send(&session.id, "hello").expect("send");
+
+        assert_eq!(outcome.run.status, RunStatus::Failed);
+        assert_eq!(outcome.run.error.as_deref(), Some(reasoning_empty_error()));
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec!["max", "medium", "off"]
+        );
+        assert_eq!(service.store.runs(&session.id).expect("runs").len(), 1);
+        let events = service.events(&session.id).expect("events");
+        let retries = auto_retries(&events);
+        assert_eq!(retries.len(), 3, "{events:?}");
+        assert_eq!(retries[0].payload["phase"], "start");
+        assert_eq!(retries[0].payload["attempt"], 1);
+        assert_eq!(retries[1].payload["phase"], "start");
+        assert_eq!(retries[1].payload["attempt"], 2);
+        assert_eq!(retries[2].payload["phase"], "end");
+        assert_eq!(retries[2].payload["success"], false);
+        assert_eq!(retries[2].payload["attempt"], 2);
+        assert_eq!(retries[2].payload["finalError"], reasoning_empty_error());
+    }
+
+    #[test]
+    fn non_reasoning_provider_errors_are_not_retried() {
+        let (mut service, seen) = reasoning_service(vec![
+            Box::new(|_opened, _cancel, _sink| {
+                Ok(RunOutcome::failed("429 Too Many Requests: retry later"))
+            }),
+            Box::new(|_opened, _cancel, sink| {
+                sink(AdapterEvent::text_delta("must not run"));
+                Ok(RunOutcome::completed("must not run", None))
+            }),
+        ]);
+        let session = service.open(&reasoning_spec("max")).expect("open");
+        let outcome = service.send(&session.id, "hello").expect("send");
+
+        assert_eq!(outcome.run.status, RunStatus::Failed);
+        assert_eq!(
+            outcome.run.error.as_deref(),
+            Some("429 Too Many Requests: retry later")
+        );
+        assert_eq!(*seen.lock().expect("seen"), vec!["max"]);
+        let events = service.events(&session.id).expect("events");
+        assert!(auto_retries(&events).is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn successful_mutating_tool_result_blocks_reasoning_retry() {
+        for tool in ["bash", "write", "edit", "browser.act"] {
+            let (mut service, seen) = reasoning_service(vec![
+                Box::new(move |_opened, _cancel, sink| {
+                    sink(AdapterEvent::new(
+                        EventKind::ToolResult,
+                        serde_json::json!({ "tool": tool, "ok": true }),
+                    ));
+                    Ok(RunOutcome::failed(reasoning_empty_error()))
+                }),
+                Box::new(|_opened, _cancel, sink| {
+                    sink(AdapterEvent::text_delta("must not run"));
+                    Ok(RunOutcome::completed("must not run", None))
+                }),
+            ]);
+            let session = service.open(&reasoning_spec("max")).expect("open");
+            let outcome = service.send(&session.id, "hello").expect("send");
+
+            assert_eq!(outcome.run.status, RunStatus::Failed, "{tool}");
+            assert_eq!(outcome.run.error.as_deref(), Some(reasoning_empty_error()));
+            assert_eq!(*seen.lock().expect("seen"), vec!["max"], "{tool}");
+            let events = service.events(&session.id).expect("events");
+            assert!(auto_retries(&events).is_empty(), "{tool}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn read_only_or_failed_tool_result_permits_reasoning_retry() {
+        for (tool, ok) in [
+            ("read", true),
+            ("grep", true),
+            ("anvil_app_read", true),
+            ("anvil_app_capabilities", true),
+            ("anvil_browser_observe", true),
+            ("anvil_plan_get", true),
+            ("bash", false),
+            ("write", false),
+        ] {
+            let (mut service, seen) = reasoning_service(vec![
+                Box::new(move |_opened, _cancel, sink| {
+                    sink(AdapterEvent::new(
+                        EventKind::ToolResult,
+                        serde_json::json!({ "tool": tool, "ok": ok }),
+                    ));
+                    Ok(RunOutcome::failed(reasoning_empty_error()))
+                }),
+                Box::new(|_opened, _cancel, sink| {
+                    sink(AdapterEvent::text_delta("retried"));
+                    Ok(RunOutcome::completed("", None))
+                }),
+            ]);
+            let session = service.open(&reasoning_spec("max")).expect("open");
+            let outcome = service.send(&session.id, "hello").expect("send");
+
+            assert_eq!(outcome.run.status, RunStatus::Completed, "{tool}/{ok}");
+            assert_eq!(
+                *seen.lock().expect("seen"),
+                vec!["max", "medium"],
+                "{tool}/{ok}"
+            );
+            assert_eq!(
+                outcome
+                    .message
+                    .as_ref()
+                    .map(|message| message.text.as_str()),
+                Some("retried"),
+                "{tool}/{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_stops_reasoning_retries() {
+        // Cancelled during the first retry: the second retry never starts.
+        let (mut service, seen) = reasoning_service(vec![
+            Box::new(|_opened, _cancel, _sink| {
+                Ok(RunOutcome::failed(reasoning_empty_error()))
+            }),
+            Box::new(|_opened, cancel, _sink| {
+                cancel.cancel();
+                Ok(RunOutcome::aborted(""))
+            }),
+            Box::new(|_opened, _cancel, sink| {
+                sink(AdapterEvent::text_delta("must not run"));
+                Ok(RunOutcome::completed("must not run", None))
+            }),
+        ]);
+        let session = service.open(&reasoning_spec("max")).expect("open");
+        let outcome = service.send(&session.id, "hello").expect("send");
+        assert_eq!(outcome.run.status, RunStatus::Aborted);
+        assert_eq!(*seen.lock().expect("seen"), vec!["max", "medium"]);
+
+        // Already cancelled on the failed attempt: no retry at all.
+        let (mut service, seen) = reasoning_service(vec![
+            Box::new(|_opened, cancel, _sink| {
+                cancel.cancel();
+                Ok(RunOutcome::failed(reasoning_empty_error()))
+            }),
+            Box::new(|_opened, _cancel, sink| {
+                sink(AdapterEvent::text_delta("must not run"));
+                Ok(RunOutcome::completed("must not run", None))
+            }),
+        ]);
+        let session = service.open(&reasoning_spec("max")).expect("open");
+        let outcome = service.send(&session.id, "hello").expect("send");
+        assert_eq!(outcome.run.status, RunStatus::Failed);
+        assert_eq!(*seen.lock().expect("seen"), vec!["max"]);
+        let events = service.events(&session.id).expect("events");
+        assert!(auto_retries(&events).is_empty(), "{events:?}");
     }
 
     #[test]

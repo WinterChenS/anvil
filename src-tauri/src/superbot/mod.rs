@@ -859,6 +859,9 @@ impl Superbot {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone()
                     .ok_or_else(|| "Anvi Pi runtime is not configured".to_string())?;
+                let _ = anvil_catalog::providers::ensure_custom_models_runtime_limits(
+                    &config.data_dir,
+                );
                 Arc::new(pi_transport::PiProcessTransport::new(config))
             }
         };

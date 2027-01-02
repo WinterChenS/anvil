@@ -1,0 +1,2 @@
+LISTEN
+{"path":"/v1/chat/completions","model":"auto/deepseek-v4.1-flash","max_completion_tokens":16384,"reasoning_effort":"low","stream":true}

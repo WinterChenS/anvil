@@ -1,0 +1,4 @@
+LISTEN
+{"path":"/v1/chat/completions","model":"auto/deepseek-v4.1-flash","max_completion_tokens":65536,"reasoning_effort":"max","stream":true}
+{"path":"/v1/chat/completions","model":"auto/deepseek-v4.1-flash","max_completion_tokens":65536,"reasoning_effort":"max","stream":true}
+{"path":"/v1/chat/completions","model":"auto/deepseek-v4.1-flash","max_completion_tokens":65536,"reasoning_effort":"max","stream":true}

@@ -455,6 +455,10 @@ impl PiAdapter {
         native: &NativeAdapterConfig,
     ) -> Result<Command> {
         crate::native_subagents::ensure_native_platform_supported().map_err(Error::Failed)?;
+        // Pi's `models.json` schema silently uses 16384 output tokens when a
+        // custom model omits `maxTokens`; reasoning can spend the whole budget
+        // and return an empty reply. Fill a safe budget before Pi starts.
+        let _ = anvil_catalog::providers::ensure_custom_models_runtime_limits(&native.data_dir);
         let args = crate::native_subagents::native_extension_args(bundle, &native.data_dir)
             .map_err(Error::Failed)?;
         let mounted = crate::native_subagents::mount_native_provider_state(&native.data_dir)

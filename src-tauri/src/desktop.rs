@@ -988,6 +988,26 @@ fn start_bundled_runtime(app: &tauri::App) {
         }
     }
 
+    // Older and manually entered custom gateway models may omit `maxTokens`.
+    // Pi's schema then silently falls back to 16384 output tokens, which a
+    // reasoning-heavy turn can spend entirely on thinking and return an empty
+    // reply. Backfill a safe budget unless the user declared one explicitly.
+    {
+        let catalog = app.state::<CatalogState>();
+        match anvil_catalog::providers::ensure_custom_models_runtime_limits(catalog.home()) {
+            Ok(0) => {}
+            Ok(count) => host.config.log.info(&format!(
+                "providers: filled a default maxTokens budget for {count} custom model(s)"
+            )),
+            Err(error) => host
+                .config
+                .log
+                .info(&format!(
+                    "providers: could not backfill model output budgets: {error}"
+                )),
+        }
+    }
+
     // `shellPath` is retired. A path written at startup is a promise the
     // machine can break (an interpreter moves, the Windows Store `bash.exe`
     // alias starts WSL and fails); the shell is now resolved when a command

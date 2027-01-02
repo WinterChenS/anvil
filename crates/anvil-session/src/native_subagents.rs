@@ -880,6 +880,38 @@ fn policy_extension_path(data_dir: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(roots.policy_extension))
 }
 
+/// Host-owned shell tool extension directory: `<data_dir>/extensions/anvil-shell`.
+///
+/// Desktop startup installs the shell extension into the bundled Pi agent dir
+/// (the Anvil data root) before any session starts. Native mode launches with
+/// `--no-extensions`, so without explicitly loading this host copy Pi's
+/// built-in bash falls back to `bash.exe` on PATH (WSL on a Windows PC without
+/// Git Bash). Only the exact host-owned directory is considered, and only when
+/// both files are regular non-symlink files; an absent, partial or symlinked
+/// copy is ignored so ambient extensions can never enter the isolated launch.
+pub fn host_shell_extension_path(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let base = absolute(data_dir)?;
+    let dir = base.join("extensions").join("anvil-shell");
+    let dir_metadata = match std::fs::symlink_metadata(&dir) {
+        Ok(metadata) => metadata,
+        Err(_) => return Ok(None),
+    };
+    if dir_metadata.file_type().is_symlink() || !dir_metadata.is_dir() {
+        return Ok(None);
+    }
+    for name in ["index.ts", "resolver.ts"] {
+        let path = dir.join(name);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(None),
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(dir))
+}
+
 /// Generate the host policy extension source for bundled `pi-subagents 0.91.0`.
 /// It registers the capability ceiling with `registerSubagentCapabilityCeiling`
 /// and enforces the parent tool/launch-option allowlist through a `tool_call`
@@ -2518,7 +2550,7 @@ pub fn native_extension_args(bundle: &BundledPi, data_dir: &Path) -> Result<Vec<
     })?;
     let ceiling = native_capability_ceiling();
     validate_policy_extension_source(&source, &ceiling)?;
-    Ok(vec![
+    let mut args = vec![
         "--no-extensions".to_string(),
         "--no-skills".to_string(),
         "--no-prompt-templates".to_string(),
@@ -2536,7 +2568,15 @@ pub fn native_extension_args(bundle: &BundledPi, data_dir: &Path) -> Result<Vec<
         display_path(&bundle.subagents_entry),
         "-e".to_string(),
         display_path(&policy_extension),
-    ])
+    ];
+    // Explicitly load the host-owned shell extension when installed so the
+    // native `bash`/`powershell` tools keep resolving Git Bash/PowerShell/cmd
+    // instead of falling back to PATH/WSL. Ambient copies stay excluded.
+    if let Some(shell_extension) = host_shell_extension_path(data_dir)? {
+        args.push("-e".to_string());
+        args.push(display_path(&shell_extension));
+    }
+    Ok(args)
 }
 
 fn validate_bundle_versions(bundle: &BundledPi) -> Result<(), String> {
@@ -3307,6 +3347,89 @@ mod tests {
             "{map:?}"
         );
         assert!(!map.contains_key("ANVIL_WORKER_DIR"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_launch_loads_only_the_complete_host_owned_shell_extension() {
+        let root = scratch("shell-extension");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("data");
+        prepare_native_state(&data).expect("state");
+
+        // Absent host copy keeps the three validated -e loads only.
+        let args = native_extension_args(&bundle, &data).expect("args");
+        assert_eq!(args.iter().filter(|arg| *arg == "-e").count(), 3, "{args:?}");
+
+        // A shell extension under the isolated agent dir is ambient and must
+        // never be loaded by native mode.
+        let isolated_shell = data
+            .join("pi-subagents")
+            .join("agent")
+            .join("extensions")
+            .join("anvil-shell");
+        std::fs::create_dir_all(&isolated_shell).expect("isolated shell dir");
+        std::fs::write(isolated_shell.join("index.ts"), "export default function () {}\n")
+            .expect("isolated index");
+        std::fs::write(isolated_shell.join("resolver.ts"), "export {}\n")
+            .expect("isolated resolver");
+        let args = native_extension_args(&bundle, &data).expect("args");
+        assert_eq!(args.iter().filter(|arg| *arg == "-e").count(), 3, "{args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("pi-subagents") && arg.contains("anvil-shell")),
+            "ambient isolated shell extension must not load: {args:?}"
+        );
+
+        // The host-owned directory is ignored until both files exist as
+        // regular files.
+        let host_shell = data.join("extensions").join("anvil-shell");
+        std::fs::create_dir_all(&host_shell).expect("host shell dir");
+        std::fs::write(host_shell.join("index.ts"), "export default function () {}\n")
+            .expect("host index");
+        let args = native_extension_args(&bundle, &data).expect("args");
+        assert_eq!(args.iter().filter(|arg| *arg == "-e").count(), 3, "{args:?}");
+
+        std::fs::write(host_shell.join("resolver.ts"), "export {}\n")
+            .expect("host resolver");
+        let args = native_extension_args(&bundle, &data).expect("args");
+        assert_eq!(args.iter().filter(|arg| *arg == "-e").count(), 4, "{args:?}");
+        let host_shell_path = display_path(&host_shell);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-e" && pair[1] == host_shell_path),
+            "host shell extension path must be loaded explicitly: {args:?}"
+        );
+        // Normal isolation flags and the host policy extension stay in place.
+        for flag in ["--no-extensions", "--no-approve", "--no-mcp"] {
+            assert!(args.iter().any(|arg| arg == flag), "{flag}: {args:?}");
+        }
+        let policy = policy_extension_path(&data).expect("policy path");
+        assert!(args.contains(&display_path(&policy)), "{args:?}");
+
+        // A symlinked host extension copy fails closed and is not loaded.
+        let _ = std::fs::remove_dir_all(&host_shell);
+        let target = root.join("real-anvil-shell");
+        std::fs::create_dir_all(&target).expect("symlink target");
+        std::fs::write(target.join("index.ts"), "export default function () {}\n")
+            .expect("target index");
+        std::fs::write(target.join("resolver.ts"), "export {}\n").expect("target resolver");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&target, &host_shell).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &host_shell).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let linked = false;
+        if linked {
+            let args = native_extension_args(&bundle, &data).expect("args with symlink");
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "-e").count(),
+                3,
+                "symlinked host shell must not load: {args:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
