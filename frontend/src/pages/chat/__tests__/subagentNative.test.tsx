@@ -1,12 +1,18 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useState, type ReactNode } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AppRoutes } from '../../../App'
+import type { TauriInternals } from '../../../host/tauri'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import type { LanguageEnvironment } from '../../../i18n/language'
 import type {
   ModelEvidenceView,
   NativeRunView,
   RailSubAgent,
+  RailView,
+  SessionDetail,
+  SessionSummary,
 } from '../../../chat/client'
 import type { LiveSubAgent } from '../../../chat/useChatSession'
 import {
@@ -344,21 +350,10 @@ describe('native sub-agent evidence display', () => {
 
   it('keeps legacy records unmarked and renders native host runs in a separate section', () => {
     const legacy = subAgentFromLive(live({ id: 'legacy-1', name: 'scout', status: 'completed' }))
-    const worker = {
-      id: 'worker-1',
-      sessionId: 'pi-1',
-      agent: 'worker',
-      task: 'old background task',
-      model: 'provider/model',
-      status: 'running',
-      startedAt: '2026-12-23T01:00:00Z',
-      elapsedMs: 3000,
-    }
     render(
       wrap(
         <SubAgentList
           agents={[legacy]}
-          workers={[worker]}
           nativeRuns={[nativeRun({ runId: 'run-host', state: 'interrupted', supportedControls: ['resume'] })]}
           activeId={null}
           onOpen={() => undefined}
@@ -372,19 +367,13 @@ describe('native sub-agent evidence display', () => {
     expect(legacyRow).toHaveAttribute('data-kind', 'subagent')
     expect(legacyRow).toHaveAttribute('data-mode', 'unspecified')
     expect(within(legacyRow).queryByTestId('chat-subagent-row-mode')).toBeNull()
-    // The background worker row lists like a sub-agent row: task, model, state.
-    const workerRow = screen.getByTestId('chat-worker-item')
-    expect(workerRow).toHaveTextContent('old background task')
-    expect(within(workerRow).getByTestId('chat-worker-row-model')).toHaveTextContent('provider/model')
-    expect(within(workerRow).getByTestId('chat-worker-row-status')).toHaveTextContent('运行中')
-    expect(within(workerRow).queryByTestId('chat-activity-kind')).toBeNull()
-    expect(within(workerRow).queryByTestId('chat-activity-mode')).toBeNull()
+    expect(screen.queryByTestId('chat-worker-item')).toBeNull()
     // Native host runs live in their own section, never folded into a legacy row.
     const section = screen.getByTestId('chat-native-runs')
     const nativeRow = within(section).getByTestId('chat-native-run')
     expect(nativeRow).toHaveAttribute('data-run-id', 'run-host')
     expect(nativeRow).toHaveAttribute('data-state', 'interrupted')
-    expect(section.contains(workerRow)).toBe(false)
+    expect(section.contains(legacyRow)).toBe(false)
   })
 
   it('collapses sensitive task, result and tool output by default and bounds large payloads', () => {
@@ -421,6 +410,71 @@ describe('native sub-agent evidence display', () => {
     const result = screen.getByTestId('chat-subagent-result')
     expect(result.tagName).toBe('DETAILS')
     expect(result).not.toHaveAttribute('open')
+  })
+})
+
+describe('composer activity trigger synchronization', () => {
+  it('counts native-only host runs in running, failed and total without double counting matched agents', () => {
+    const matchedAgent = subAgentFromLive(
+      live({ id: 'call-1#0', name: 'scout', nativeRunId: 'run-matched', status: 'running' }),
+    )
+    const runs = [
+      nativeRun({ runId: 'run-matched', state: 'running', mode: 'sync' }),
+      nativeRun({ runId: 'run-only', state: 'running', mode: 'async' }),
+      nativeRun({ runId: 'run-failed', state: 'failed', mode: 'async' }),
+    ]
+    render(
+      wrap(
+        <AgentActivityButton
+          agents={[matchedAgent]}
+          nativeRuns={runs}
+          open={false}
+          onToggle={() => undefined}
+        />,
+      ),
+    )
+    const trigger = screen.getByTestId('chat-subagent-trigger')
+    expect(trigger).toHaveAttribute('data-running', '2')
+    expect(trigger).toHaveAttribute('data-failed', '1')
+    expect(trigger).toHaveTextContent('2 运行中')
+    expect(trigger).toHaveTextContent('失败')
+  })
+
+  it.each(['failed', 'timed_out', 'cancelled', 'interrupted'])(
+    'counts native-only host run state %s as failed in the trigger',
+    (state) => {
+      render(
+        wrap(
+          <AgentActivityButton
+            agents={[]}
+            nativeRuns={[nativeRun({ runId: `run-${state}`, state, mode: 'async' })]}
+            open={false}
+            onToggle={() => undefined}
+          />,
+        ),
+      )
+      const trigger = screen.getByTestId('chat-subagent-trigger')
+      expect(trigger).toHaveAttribute('data-running', '0')
+      expect(trigger).toHaveAttribute('data-failed', '1')
+      expect(trigger).toHaveClass('has-failure')
+      expect(screen.getByTestId('chat-subagent-failed')).toHaveTextContent('1 失败')
+    },
+  )
+
+  it('renders the trigger for native-only host runs when no rail event has arrived yet', () => {
+    render(
+      wrap(
+        <AgentActivityButton
+          agents={[]}
+          nativeRuns={[nativeRun({ runId: 'run-only', state: 'running', mode: 'async' })]}
+          open={false}
+          onToggle={() => undefined}
+        />,
+      ),
+    )
+    const trigger = screen.getByTestId('chat-subagent-trigger')
+    expect(trigger).toHaveAttribute('data-running', '1')
+    expect(trigger).toHaveTextContent('1 运行中')
   })
 })
 
@@ -969,6 +1023,315 @@ describe('native run controls', () => {
     expect(screen.queryByTestId('chat-subagent-popover')).toBeNull()
     expect(input.value).toBe('draft text')
   })
+})
+
+describe('chat page subagent notice', () => {
+  const sessionId = 'pi-native'
+  const summary: SessionSummary = {
+    id: sessionId,
+    runtimeId: 'pi',
+    title: 'Native chat',
+    status: 'idle',
+    nativeId: 'native-pi-native',
+    model: 'auto/gpt-5.6-sol',
+    projectPath: 'D:\\work',
+    pinned: false,
+    archived: false,
+    messageCount: 2,
+    parentId: '',
+    branchAt: 0,
+    createdAt: '2026-12-11T00:00:00Z',
+    updatedAt: '2026-12-11T00:00:00Z',
+    preview: '',
+  }
+  const detail: SessionDetail = {
+    session: { ...summary, messageCount: 2 },
+    messages: [
+      {
+        id: 'm1',
+        sessionId,
+        runId: 'r1',
+        role: 'user',
+        text: 'Native chat question',
+        seq: 1,
+        createdAt: '2026-12-11T00:00:00Z',
+      },
+      {
+        id: 'm2',
+        sessionId,
+        runId: 'r1',
+        role: 'assistant',
+        text: 'Native chat answer',
+        seq: 2,
+        createdAt: '2026-12-11T00:00:01Z',
+      },
+    ],
+    runs: [
+      {
+        id: 'r1',
+        sessionId,
+        status: 'completed',
+        startedAt: '2026-12-11T00:00:00Z',
+        endedAt: '2026-12-11T00:00:01Z',
+        prompt: 'Native chat question',
+      },
+    ],
+  }
+  const rail: RailView = {
+    turns: [],
+    exec: [],
+    artifacts: [],
+    sources: [],
+    references: [],
+    subagents: [],
+    browser: { state: 'unavailable', reason: '' },
+    outsidePaths: 0,
+    empty: true,
+  }
+  const catalog = {
+    agents: [],
+    runtimes: [],
+    models: [],
+    skills: [],
+    tools: [],
+    mcp: [],
+    syncs: [],
+    adapterFailures: [],
+    scannedAt: '2026-12-11T00:00:00Z',
+  }
+
+  function installChatHost(
+    status: Record<string, unknown>,
+    options: {
+      summary?: Partial<SessionSummary>
+      rail?: () => RailView
+      nativeStatus?: () => NativeRunView[]
+    } = {},
+  ) {
+    const calls: string[] = []
+    const activeSummary = { ...summary, ...(options.summary ?? {}) }
+    const activeDetail: SessionDetail = {
+      ...detail,
+      session: { ...detail.session, ...(options.summary ?? {}) },
+    }
+    const internals = {
+      invoke: async (command: string, args?: Record<string, unknown>) => {
+        calls.push(command)
+        const requested = String(args?.sessionId ?? '')
+        if (
+          command === 'catalog_snapshot' ||
+          command === 'catalog_refresh' ||
+          command === 'catalog_sync_inventory'
+        ) {
+          return catalog
+        }
+        if (command === 'session_list') return { sessions: [activeSummary], total: 1 }
+        if (command === 'session_projects') return []
+        if (command === 'workspace_defaults') {
+          return { defaultWorkspace: 'D://work', projectsRoot: 'D://work//Projects' }
+        }
+        if (command === 'workspace_ensure') return 'D://work'
+        if (command === 'pi_subagent_status') return status
+        if (command === 'session_detail') return activeDetail
+        if (command === 'session_latest_seq') return 0
+        if (command === 'session_events') return []
+        if (command === 'session_context' || command === 'session_context_list') return null
+        if (command === 'session_rail') return options.rail?.() ?? rail
+        if (command === 'worker_overview') return []
+        if (command === 'native_subagents_status') return options.nativeStatus?.() ?? []
+        if (command === 'session_get' && requested === sessionId) return activeDetail
+        return null
+      },
+      listen: async () => () => undefined,
+    }
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      configurable: true,
+      value: internals as unknown as TauriInternals,
+    })
+    return { calls }
+  }
+
+  async function openChat() {
+    render(
+      <MemoryRouter initialEntries={['/chat']}>
+        <AppRoutes />
+      </MemoryRouter>,
+    )
+    const row = await screen.findByRole('button', { name: /Native chat/ })
+    fireEvent.click(row)
+    await screen.findByText('Native chat answer')
+  }
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    document.documentElement.lang = 'zh-CN'
+  })
+
+  afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
+  })
+
+  it('hides the legacy example-extension notice while native pi-subagents is active', async () => {
+    const host = installChatHost({
+      installed: false,
+      native: true,
+      agentDir: 'D:/data/anvil',
+      extensionDir: '',
+      agents: 0,
+      prompts: 0,
+      canInstall: true,
+      updateAvailable: false,
+    })
+    await openChat()
+    await waitFor(() => expect(host.calls).toContain('pi_subagent_status'))
+    expect(screen.queryByTestId('chat-subagent-notice')).toBeNull()
+    expect(screen.queryByTestId('chat-subagent-install')).toBeNull()
+  })
+
+  it('keeps the legacy install notice when native mode is off', async () => {
+    const host = installChatHost({
+      installed: false,
+      native: false,
+      agentDir: 'D:/data/anvil',
+      extensionDir: 'D:/data/anvil/extensions/subagent',
+      source: 'D:/pi/examples/extensions/subagent',
+      agents: 0,
+      prompts: 0,
+      canInstall: true,
+      updateAvailable: false,
+    })
+    await openChat()
+    await waitFor(() => expect(host.calls).toContain('pi_subagent_status'))
+    const notice = await screen.findByTestId('chat-subagent-notice')
+    expect(notice).toHaveTextContent('pi 的 subagent 扩展未安装')
+    expect(within(notice).getByTestId('chat-subagent-install')).toBeEnabled()
+  })
+
+  it('never requests the removed worker overview poll in native pi-subagents mode', async () => {
+    const host = installChatHost({
+      installed: true,
+      native: true,
+      agentDir: 'D:/data/anvil',
+      extensionDir: '',
+      agents: 1,
+      prompts: 0,
+      canInstall: false,
+      updateAvailable: false,
+    })
+    await openChat()
+    await waitFor(() => expect(host.calls).toContain('pi_subagent_status'))
+    // Cross the old 1.5s worker poll interval: the command must never be called.
+    await new Promise((resolve) => setTimeout(resolve, 1650))
+    expect(host.calls.filter((call) => call === 'worker_overview')).toHaveLength(0)
+  })
+
+  it('does not poll native status for a non-pi running rail subagent', async () => {
+    const legacyRail: RailView = {
+      ...rail,
+      subagents: [
+        {
+          id: 'legacy',
+          name: 'scout',
+          task: '',
+          model: '',
+          status: 'running',
+          turn: 1,
+          runId: 'r1',
+          steps: [],
+          result: '',
+          error: '',
+        },
+      ],
+      empty: false,
+    }
+    const host = installChatHost(
+      {
+        installed: false,
+        native: false,
+        agentDir: 'D:/data',
+        extensionDir: '',
+        agents: 0,
+        prompts: 0,
+        canInstall: false,
+        updateAvailable: false,
+      },
+      { summary: { runtimeId: 'codex' }, rail: () => legacyRail },
+    )
+    await openChat()
+    await screen.findByTestId('chat-subagent-trigger')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(host.calls).not.toContain('native_subagents_status')
+  })
+
+  it('keeps polling a local non-terminal native run after the pi rail child settles', async () => {
+    const railAgent = {
+      id: 'child-1',
+      name: 'scout',
+      task: 'count',
+      model: 'auto/gpt-5.6-sol',
+      status: 'running',
+      turn: 1,
+      runId: 'r1',
+      steps: [],
+      result: '',
+      error: '',
+      nativeRunId: 'run-pending',
+    }
+    let railState: RailView = { ...rail, subagents: [railAgent], empty: false }
+    const nativeRun: NativeRunView = {
+      runId: 'run-pending',
+      mode: 'async',
+      operation: 'single',
+      agents: ['scout'],
+      requested: {},
+      state: 'running',
+      requiresUserAction: false,
+      createdAtMs: 1,
+      hostDeadlineAtMs: 600000,
+      deadlineSource: 'host-default',
+      hasParent: true,
+      hasRunner: true,
+      statusSource: 'host_binding',
+      supportedControls: ['interrupt', 'stop'],
+      steerSupported: false,
+    }
+    let nativeRows: NativeRunView[] = [nativeRun]
+    const host = installChatHost(
+      {
+        installed: true,
+        native: true,
+        agentDir: 'D:/data/anvil',
+        extensionDir: '',
+        agents: 1,
+        prompts: 0,
+        canInstall: false,
+        updateAvailable: false,
+      },
+      { rail: () => railState, nativeStatus: () => nativeRows },
+    )
+    await openChat()
+    await waitFor(() =>
+      expect(
+        host.calls.filter((call) => call === 'native_subagents_status').length,
+      ).toBeGreaterThan(0),
+    )
+    await screen.findByTestId('chat-subagent-trigger')
+    // The rail child settles while the panel stays closed and the turn is idle.
+    railState = rail
+    fireEvent.click(screen.getByRole('button', { name: /Native chat/ }))
+    await waitFor(() =>
+      expect(host.calls.filter((call) => call === 'session_rail').length).toBeGreaterThan(1),
+    )
+    const before = host.calls.filter((call) => call === 'native_subagents_status').length
+    nativeRows = [{ ...nativeRun, state: 'completed' }]
+    await waitFor(
+      () =>
+        expect(
+          host.calls.filter((call) => call === 'native_subagents_status').length,
+        ).toBeGreaterThan(before),
+      { timeout: 6000 },
+    )
+  }, 10_000)
 })
 
 describe('rail folding carries native evidence without breaking old records', () => {

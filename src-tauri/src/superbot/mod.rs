@@ -13,12 +13,15 @@ pub mod host;
 pub(crate) mod actions;
 mod agent_loop;
 pub(crate) mod agent_service;
+mod host_bridge;
 pub(crate) mod agents;
 mod attachments;
 pub(crate) mod browser;
 mod credential;
 mod inline_credentials;
 mod pi;
+mod pi_runtime;
+mod pi_transport;
 pub(crate) mod schedule_service;
 pub(crate) mod skills;
 pub(crate) mod store;
@@ -40,6 +43,8 @@ mod input_attachment_tests;
 mod context_tests;
 #[cfg(test)]
 mod credential_tests;
+#[cfg(test)]
+mod pi_native_tests;
 #[cfg(test)]
 mod pending_choice_tests;
 #[cfg(test)]
@@ -90,6 +95,9 @@ pub(crate) const APPROVAL_TTL_MS: i64 = actions::ACTION_TTL_MS;
 /// Upper bound each shutdown join may hold the main thread. A worker stuck on a
 /// window getter or an in-flight runtime call must not keep the process alive.
 const SHUTDOWN_JOIN_BOUND: Duration = Duration::from_millis(2_000);
+
+/// Bound for Pi-native subagent task titles.
+const MAX_NATIVE_TASK_TITLE_CHARS: usize = 140;
 
 const MAX_QUEUED_USER: usize = 32;
 const MAX_QUEUED_RESULTS: usize = 32;
@@ -629,6 +637,19 @@ pub struct Superbot {
     agent_waits: Mutex<HashSet<String>>,
     installed_skill_catalog: RwLock<Option<PathBuf>>,
     agent_cancel: AtomicBool,
+    /// True only for the Pi-native production coordinator; legacy tests keep
+    /// the old JSON-envelope agent loop unchanged.
+    native_agent: AtomicBool,
+    /// Launch inputs installed by the host once the loopback bridge is ready.
+    pi_launch: Mutex<Option<pi_transport::PiLaunchConfig>>,
+    /// Lazily started persistent Pi RPC transport; replaced when it closes.
+    pi_transport: RwLock<Option<Arc<dyn pi_transport::PiTransport>>>,
+    /// Test-only factory so cache-reset regressions can observe a fresh
+    /// transport being created without spawning a real Pi child.
+    #[cfg(test)]
+    pi_transport_factory: Mutex<
+        Option<Arc<dyn Fn() -> Arc<dyn pi_transport::PiTransport> + Send + Sync>>,
+    >,
     wake_worker: Condvar,
     shutdown: AtomicBool,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -675,6 +696,27 @@ impl Superbot {
         reasoner: Arc<dyn Reasoner>,
         now: i64,
     ) -> Arc<Self> {
+        Self::build(data_dir, backend, reasoner, now, false)
+    }
+
+    /// Production constructor: the coordinator projects one Pi-native session
+    /// instead of running the legacy JSON-envelope agent loop.
+    pub(crate) fn new_native(
+        data_dir: PathBuf,
+        backend: Arc<dyn Backend>,
+        reasoner: Arc<dyn Reasoner>,
+        now: i64,
+    ) -> Arc<Self> {
+        Self::build(data_dir, backend, reasoner, now, true)
+    }
+
+    fn build(
+        data_dir: PathBuf,
+        backend: Arc<dyn Backend>,
+        reasoner: Arc<dyn Reasoner>,
+        now: i64,
+        native_agent: bool,
+    ) -> Arc<Self> {
         let (mut persisted, warning) = store::load(&data_dir);
         if let Some(warning) = warning {
             backend.log(&warning);
@@ -708,6 +750,11 @@ impl Superbot {
             agent_waits: Mutex::new(HashSet::new()),
             installed_skill_catalog: RwLock::new(None),
             agent_cancel: AtomicBool::new(false),
+            native_agent: AtomicBool::new(native_agent),
+            pi_launch: Mutex::new(None),
+            pi_transport: RwLock::new(None),
+            #[cfg(test)]
+            pi_transport_factory: Mutex::new(None),
             wake_worker: Condvar::new(),
             shutdown: AtomicBool::new(false),
             worker: Mutex::new(None),
@@ -762,6 +809,116 @@ impl Superbot {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether this coordinator runs the Pi-native runtime.
+    pub(crate) fn is_native_agent(&self) -> bool {
+        self.native_agent.load(Ordering::SeqCst)
+    }
+
+    /// Install the host bridge/bundle launch inputs. The transport still starts
+    /// lazily on the first prompt so app launch stays idle.
+    pub(crate) fn set_pi_launch_config(&self, config: pi_transport::PiLaunchConfig) {
+        *self
+            .pi_launch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config);
+    }
+
+    /// Return the cached live Pi transport or create one from the installed
+    /// launch config. Construction alone never spawns the child process.
+    pub(crate) fn ensure_pi_transport(
+        &self,
+    ) -> Result<Arc<dyn pi_transport::PiTransport>, String> {
+        {
+            let cached = self
+                .pi_transport
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(transport) = cached
+                && !transport.is_closed()
+            {
+                return Ok(transport);
+            }
+        }
+        #[cfg(test)]
+        let factory = self
+            .pi_transport_factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        #[cfg(not(test))]
+        let factory: Option<Arc<dyn Fn() -> Arc<dyn pi_transport::PiTransport> + Send + Sync>> = None;
+        let transport: Arc<dyn pi_transport::PiTransport> = match factory {
+            Some(factory) => factory(),
+            None => {
+                let config = self
+                    .pi_launch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .ok_or_else(|| "Anvi Pi runtime is not configured".to_string())?;
+                Arc::new(pi_transport::PiProcessTransport::new(config))
+            }
+        };
+        *self
+            .pi_transport
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&transport));
+        Ok(transport)
+    }
+
+    /// Return the cached live Pi transport without creating a new process.
+    /// Used by the worker's idle poll so unsolicited Pi runs stay single-consumer.
+    pub(super) fn cached_pi_transport(
+        &self,
+    ) -> Option<Arc<dyn pi_transport::PiTransport>> {
+        let cached = self
+            .pi_transport
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        cached.filter(|transport| !transport.is_closed())
+    }
+
+    /// Drop and shut down the cached Pi transport. Used on early exits where
+    /// queued records may still be stale so the next turn must start fresh
+    /// (the persisted Pi session id resumes the same conversation).
+    pub(crate) fn reset_pi_transport(&self) {
+        let transport = self
+            .pi_transport
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(transport) = transport {
+            transport.shutdown();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pi_transport_for_test(
+        &self,
+        transport: Arc<dyn pi_transport::PiTransport>,
+    ) {
+        *self
+            .pi_transport
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(transport);
+        // Tests install a live transport directly instead of starting a turn;
+        // wake an idle worker so it starts polling that cached transport.
+        self.wake_worker.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pi_transport_factory_for_test(
+        &self,
+        factory: Arc<dyn Fn() -> Arc<dyn pi_transport::PiTransport> + Send + Sync>,
+    ) {
+        *self
+            .pi_transport_factory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(factory);
     }
 
     /// True when a steering input is waiting for this turn's next boundary.
@@ -1841,6 +1998,9 @@ impl Superbot {
             let _ = self.backend.cancel_subagent(&task_id, run_id.as_deref());
         }
         self.abort_delegated_sessions(session_aborts);
+        // Close the persistent Pi child before joining the worker so a native
+        // turn blocked in `recv_timeout` observes the close and exits.
+        self.reset_pi_transport();
         self.wake_worker.notify_all();
         let worker = self
             .worker
@@ -2456,25 +2616,49 @@ impl Superbot {
 
     fn worker_loop(self: Arc<Self>) {
         loop {
-            let input = {
+            let mut input: Option<QueuedInput> = None;
+            {
                 let mut inner = self.lock();
                 loop {
                     if self.shutdown.load(Ordering::SeqCst) {
                         return;
                     }
-                    if let Some(input) = inner.queue_user.pop_front() {
+                    if let Some(queued) = inner.queue_user.pop_front() {
                         inner.in_reasoning = true;
-                        break input;
+                        input = Some(queued);
+                        break;
                     }
-                    if let Some(input) = inner.queue_result.pop_front() {
+                    if let Some(queued) = inner.queue_result.pop_front() {
                         inner.in_reasoning = true;
-                        break input;
+                        input = Some(queued);
+                        break;
+                    }
+                    // Native Pi can emit unsolicited runs (for example an idle
+                    // async subagent completion) while no user input is queued.
+                    // With a cached live transport, wake on a bounded timeout
+                    // instead of blocking forever so the worker consumes them.
+                    let native_idle = self.native_agent.load(Ordering::SeqCst)
+                        && self.cached_pi_transport().is_some();
+                    if native_idle {
+                        let (guard, _timed_out) = self
+                            .wake_worker
+                            .wait_timeout(inner, Duration::from_millis(25))
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        inner = guard;
+                        if inner.queue_user.is_empty() && inner.queue_result.is_empty() {
+                            break;
+                        }
+                        continue;
                     }
                     inner = self
                         .wake_worker
                         .wait(inner)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
+            }
+            let Some(input) = input else {
+                pi_runtime::poll_idle(&self);
+                continue;
             };
             self.run_turn(&input);
             {
@@ -2930,6 +3114,10 @@ impl Superbot {
     }
 
     fn run_turn(self: &Arc<Self>, input: &QueuedInput) {
+        if self.native_agent.load(Ordering::SeqCst) {
+            pi_runtime::run_turn(self, input);
+            return;
+        }
         self.maybe_auto_compact(input.at);
         let (prompt, images) = self.build_prompt_and_images(input);
         agent_loop::run_turn(self, prompt, images, input.at, input.message_id.clone());
@@ -3397,12 +3585,16 @@ impl Superbot {
                     options,
                     next,
                 } => self.add_pending(title, background, options, next, at, anchor.clone()),
-                Operation::ClearPending { id } => self.clear_pending(&id),
+                Operation::ClearPending { id } => {
+                    let _ = self.clear_pending(&id);
+                }
                 Operation::GoalCreate {
                     title,
                     description,
                     steps,
-                } => self.create_goal(title, description, steps, at, anchor.clone()),
+                } => {
+                    let _ = self.create_goal(title, description, steps, at, anchor.clone());
+                }
                 Operation::GoalUpdate {
                     id,
                     title,
@@ -3438,12 +3630,12 @@ impl Superbot {
         steps: Vec<GoalStep>,
         at: i64,
         anchor: Option<String>,
-    ) {
-        {
+    ) -> String {
+        let id = {
             let mut inner = self.lock();
             let id = inner.next_id("goal");
             inner.goals.push(Goal {
-                id,
+                id: id.clone(),
                 title: goal_text(&title, store::MAX_GOAL_TITLE_CHARS),
                 description: goal_text(&description, store::MAX_GOAL_DESCRIPTION_CHARS),
                 status: "active".to_string(),
@@ -3454,8 +3646,10 @@ impl Superbot {
             });
             inner.bound();
             self.persist(&inner);
-        }
+            id
+        };
         self.emit();
+        id
     }
 
     fn update_goal(&self, id: &str, patch: GoalPatch, at: i64) -> Result<(), String> {
@@ -3789,7 +3983,7 @@ impl Superbot {
         }
     }
 
-    fn clear_pending(&self, id: &str) {
+    fn clear_pending(&self, id: &str) -> bool {
         let changed = {
             let mut inner = self.lock();
             let before = inner.pending.len();
@@ -3804,6 +3998,148 @@ impl Superbot {
         if changed {
             self.emit();
         }
+        changed
+    }
+
+    /// Host-bridge `anvil_goal_create`: validate/clean model arguments with the
+    /// same bounds as the legacy `goal` operation, persist/emit through the
+    /// existing goal store and return the created goal snapshot.
+    pub(super) fn host_goal_create(&self, args: &Value, at: i64) -> Result<Value, String> {
+        let object = args
+            .as_object()
+            .ok_or_else(|| "superbot: goal_create 参数必须是对象".to_string())?;
+        let title = match object.get("title") {
+            Some(Value::String(text)) => {
+                let cleaned = store::clean_text(text, store::MAX_GOAL_TITLE_CHARS);
+                if cleaned.is_empty() {
+                    return Err("superbot: goal_create 的 title 不能为空".to_string());
+                }
+                cleaned
+            }
+            Some(_) => {
+                return Err("superbot: goal_create 的 title 必须是字符串".to_string());
+            }
+            None => return Err("superbot: goal_create 缺少字符串字段 title".to_string()),
+        };
+        let description = match object.get("description") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => {
+                store::clean_text(text, store::MAX_GOAL_DESCRIPTION_CHARS)
+            }
+            Some(_) => {
+                return Err("superbot: goal_create 的 description 必须是字符串".to_string());
+            }
+        };
+        let steps = match object.get("steps") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => pi::parse_goal_steps_value(value)?,
+        };
+        let id = self.create_goal(title, description, steps, at, None);
+        let goal = {
+            let inner = self.lock();
+            inner
+                .goals
+                .iter()
+                .find(|goal| goal.id == id)
+                .map(goal_snapshot_value)
+        };
+        let goal = goal.ok_or_else(|| "superbot: 新建目标不可用".to_string())?;
+        Ok(json!({ "ok": true, "goal": goal }))
+    }
+
+    /// Host-bridge `anvil_goal_update`: reuse the legacy command validation,
+    /// status/step parsers, persistence and emit, returning only the updated
+    /// goal snapshot.
+    pub(super) fn host_goal_update(&self, args: &Value, at: i64) -> Result<Value, String> {
+        let object = args
+            .as_object()
+            .ok_or_else(|| "superbot: goal_update 参数必须是对象".to_string())?;
+        let id = store::clean_text(&required_string(object, "id")?, 120);
+        let snapshot = self.command_goal_update(object, at)?;
+        let goal = snapshot
+            .get("goals")
+            .and_then(Value::as_array)
+            .and_then(|goals| {
+                goals
+                    .iter()
+                    .find(|goal| goal.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            })
+            .cloned()
+            .ok_or_else(|| format!("superbot: 目标 {id} 不存在"))?;
+        Ok(json!({ "ok": true, "goal": goal }))
+    }
+
+    /// Host-bridge `anvil_pending_create`: validate bounded title/background/
+    /// options/next, then persist and emit through the existing `add_pending`.
+    pub(super) fn host_pending_create(&self, args: &Value, at: i64) -> Result<Value, String> {
+        let object = args
+            .as_object()
+            .ok_or_else(|| "superbot: pending_create 参数必须是对象".to_string())?;
+        let required = |key: &str, max: usize| -> Result<String, String> {
+            let text = match object.get(key) {
+                Some(Value::String(text)) => text,
+                Some(_) => {
+                    return Err(format!("superbot: pending_create 的 {key} 必须是字符串"));
+                }
+                None => {
+                    return Err(format!("superbot: pending_create 缺少字符串字段 {key}"));
+                }
+            };
+            let cleaned = store::clean_text(text, max);
+            if cleaned.is_empty() {
+                return Err(format!("superbot: pending_create 的 {key} 不能为空"));
+            }
+            Ok(cleaned)
+        };
+        let title = required("title", 120)?;
+        let background = required("background", 4_000)?;
+        let next = required("next", 2_000)?;
+        let items = match object.get("options") {
+            Some(Value::Array(items)) => items,
+            Some(_) => {
+                return Err("superbot: pending_create 的 options 必须是数组".to_string());
+            }
+            None => return Err("superbot: pending_create 缺少数组字段 options".to_string()),
+        };
+        if items.is_empty() {
+            return Err("superbot: pending_create 的 options 不能为空".to_string());
+        }
+        if items.len() > 6 {
+            return Err("superbot: pending_create 选项过多".to_string());
+        }
+        let mut options = Vec::with_capacity(items.len());
+        for item in items {
+            let text = item
+                .as_str()
+                .ok_or_else(|| "superbot: pending_create 的 options 只能包含字符串".to_string())?;
+            let cleaned = store::clean_text(text, 200);
+            if cleaned.is_empty() {
+                return Err("superbot: pending_create 的 options 选项不能为空".to_string());
+            }
+            options.push(cleaned);
+        }
+        self.add_pending(title, background, options, next, at, None);
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Host-bridge `anvil_pending_clear`: reuse the existing pending removal;
+    /// report whether an item was actually removed (clear on missing id fails
+    /// closed with `cleared: false`, never pretending something happened).
+    pub(super) fn host_pending_clear(&self, args: &Value, at: i64) -> Result<Value, String> {
+        let _ = at;
+        let object = args
+            .as_object()
+            .ok_or_else(|| "superbot: pending_clear 参数必须是对象".to_string())?;
+        let id = match object.get("id") {
+            Some(Value::String(text)) => store::clean_text(text, 120),
+            Some(_) => return Err("superbot: pending_clear 的 id 必须是字符串".to_string()),
+            None => return Err("superbot: pending_clear 缺少字符串字段 id".to_string()),
+        };
+        if id.is_empty() {
+            return Err("superbot: pending_clear 的 id 不能为空".to_string());
+        }
+        let cleared = self.clear_pending(&id);
+        Ok(json!({ "ok": true, "cleared": cleared }))
     }
 
     // -----------------------------------------------------------------------
@@ -4357,6 +4693,236 @@ impl Superbot {
         };
         self.emit();
         Some(id)
+    }
+
+    /// Commit one Pi-native assistant message unconditionally. Pi owns message
+    /// ordering; unlike the legacy steering gate, a pending steer must never
+    /// drop an assistant message that already arrived from the model.
+    pub(super) fn append_native_assistant(&self, reply: &str, at: i64) -> Option<String> {
+        let text = store::clean_text(reply, store::MAX_TEXT_CHARS);
+        if text.is_empty() {
+            return None;
+        }
+        let id = {
+            let mut inner = self.lock();
+            let id = inner.next_id("msg");
+            inner.messages.push(Message {
+                id: id.clone(),
+                role: "assistant".to_string(),
+                text: text.clone(),
+                at,
+                attachments: Vec::new(),
+                model_text: None,
+            });
+            inner.bound();
+            self.persist(&inner);
+            id
+        };
+        self.emit();
+        self.backend.notify_assistant(&id, &text);
+        self.backend.record_conclusion(&text);
+        Some(id)
+    }
+
+    pub(super) fn append_native_system(&self, text: String, at: i64) {
+        self.append_message("system", text, at);
+    }
+
+    /// Create or update one Pi subagent task in the Anvi snapshot. Terminal
+    /// tasks are never resurrected by late running updates.
+    pub(super) fn upsert_native_task(
+        &self,
+        task_id: Option<&str>,
+        title: &str,
+        status: &str,
+        detail: &str,
+        at: i64,
+        anchor: Option<String>,
+    ) -> String {
+        let clean_title = store::clean_text(
+            &actions::redact_text(title, MAX_NATIVE_TASK_TITLE_CHARS),
+            MAX_NATIVE_TASK_TITLE_CHARS,
+        );
+        let clean_detail = store::clean_text(
+            &actions::redact_text(detail, pi_runtime::MAX_TASK_DETAIL_CHARS),
+            pi_runtime::MAX_TASK_DETAIL_CHARS,
+        );
+        let clean_status = match status {
+            "running" | "completed" | "failed" | "stopped" | "awaiting_approval" => status,
+            _ => "running",
+        };
+        let mut inner = self.lock();
+        let id = if let Some(existing_id) = task_id {
+            let Some(task) = inner
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == existing_id && task.kind == "subagent")
+            else {
+                return existing_id.to_string();
+            };
+            // Terminal tasks are immutable: a late tool event after user stop
+            // must not rewrite stopped -> completed/failed or mutate its detail.
+            let was_terminal = matches!(
+                task.status.as_str(),
+                "completed" | "failed" | "stopped" | "handoff"
+            );
+            if was_terminal {
+                return existing_id.to_string();
+            }
+            if !clean_title.is_empty() {
+                task.title = clean_title;
+            }
+            task.status = clean_status.to_string();
+            if !clean_detail.is_empty() {
+                task.detail = clean_detail;
+            }
+            if let Some(anchor) = anchor
+                && !anchor.trim().is_empty()
+            {
+                task.anchor_message_id = Some(anchor);
+            }
+            existing_id.to_string()
+        } else {
+            let id = inner.next_id("task");
+            inner.tasks.push(Task {
+                id: id.clone(),
+                kind: "subagent".to_string(),
+                title: if clean_title.is_empty() {
+                    "子代理".to_string()
+                } else {
+                    clean_title
+                },
+                status: clean_status.to_string(),
+                detail: clean_detail,
+                plan: None,
+                step: None,
+                tab_id: None,
+                run_id: None,
+                session_id: None,
+                attachments: Vec::new(),
+                anchor_message_id: anchor.filter(|anchor| !anchor.trim().is_empty()),
+                created_at: at,
+            });
+            id
+        };
+        inner.bound();
+        self.persist(&inner);
+        drop(inner);
+        self.emit();
+        id
+    }
+
+    /// Settle one non-terminal Pi subagent task matched by its async run id.
+    /// Completion notices can arrive on an idle spontaneous turn; terminal
+    /// tasks stay immutable and unknown runs are ignored.
+    pub(super) fn settle_native_task_by_run(&self, run_id: &str, status: &str, detail: &str) -> bool {
+        let run_id = run_id.trim();
+        if run_id.is_empty() {
+            return false;
+        }
+        let mapped = match status.trim().to_ascii_lowercase().as_str() {
+            "completed" => "completed",
+            "failed" => "failed",
+            "stopped" | "cancelled" | "canceled" => "stopped",
+            _ => return false,
+        };
+        let task_id = {
+            let inner = self.lock();
+            inner
+                .tasks
+                .iter()
+                .find(|task| {
+                    task.kind == "subagent"
+                        && !matches!(
+                            task.status.as_str(),
+                            "completed" | "failed" | "stopped" | "handoff"
+                        )
+                        && (task.run_id.as_deref() == Some(run_id)
+                            || task.detail.contains(run_id))
+                })
+                .map(|task| task.id.clone())
+        };
+        let Some(task_id) = task_id else {
+            return false;
+        };
+        let at = i64::try_from(anvil_session::clock::unix_millis()).unwrap_or(i64::MAX);
+        self.upsert_native_task(Some(task_id.as_str()), "", mapped, detail, at, None);
+        true
+    }
+
+    /// Fold one Pi compaction result into the existing context-summary and
+    /// compaction snapshot contract without invoking the legacy reasoner.
+    pub(super) fn record_native_compaction(&self, summary: &str, at: i64) {
+        let summary_text = store::clean_text(summary, store::CONTEXT_SUMMARY_MAX_CHARS);
+        if summary_text.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        // Match legacy compaction: never fold a late Pi summary after disable
+        // or host shutdown started.
+        if self.shutdown.load(Ordering::SeqCst) || !inner.config.enabled {
+            return;
+        }
+        let previous_summary = inner.context_summary.clone();
+        let through_index = previous_summary
+            .as_ref()
+            .and_then(|previous| previous.through_message_id.as_deref())
+            .and_then(|through| inner.messages.iter().position(|message| message.id == through));
+        let candidates: Vec<&Message> = match through_index {
+            Some(position) => inner.messages[position + 1..].iter().collect(),
+            None => inner.messages.iter().collect(),
+        };
+        let covered_now = candidates.len().min(u32::MAX as usize) as u32;
+        let before_chars = candidates
+            .iter()
+            .fold(0usize, |total, message| {
+                total.saturating_add(store::message_model_text(message).chars().count())
+            })
+            .min(u32::MAX as usize) as u32;
+        let after_chars = summary_text.chars().count().min(u32::MAX as usize) as u32;
+        let through_message_id = candidates
+            .last()
+            .map(|message| message.id.clone())
+            .or_else(|| {
+                previous_summary
+                    .as_ref()
+                    .and_then(|previous| previous.through_message_id.clone())
+            });
+        let covered_total = previous_summary
+            .as_ref()
+            .map(|previous| previous.covered_messages)
+            .unwrap_or(0)
+            .saturating_add(covered_now);
+        let id = inner.next_id("cmp");
+        inner.compactions.push(Compaction {
+            id,
+            at,
+            trigger: "auto".to_string(),
+            through_message_id: through_message_id.clone(),
+            covered_messages: covered_now,
+            before_chars,
+            after_chars,
+        });
+        inner.context_summary = Some(ContextSummary {
+            text: summary_text,
+            through_message_id,
+            covered_messages: covered_total,
+            updated_at: at,
+            trigger: "auto".to_string(),
+        });
+        inner.bound();
+        self.persist(&inner);
+        drop(inner);
+        self.emit();
+    }
+
+    pub(super) fn native_shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst) || !self.lock().config.enabled
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn native_latest_message_id(&self) -> Option<String> {
+        self.lock().messages.last().map(|message| message.id.clone())
     }
 }
 

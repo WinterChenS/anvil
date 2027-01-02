@@ -2,11 +2,11 @@
 //!
 //! PI-SUBAGENT-02 pins the bundled `pi-subagents 0.91.0` package and generates
 //! the host-owned configuration it uses in native mode. The persistent switch
-//! defaults to [`SubagentRuntimeMode::Native`] on the verified native platform
-//! (`native_platform_supported()`, macOS arm64) and to
-//! [`SubagentRuntimeMode::Legacy`] on every unsupported platform; an explicit
-//! persisted `legacy` switch rolls back. Corrupt/unreadable switches fail
-//! closed to `legacy`.
+//! defaults to [`SubagentRuntimeMode::Native`] on the six supported release
+//! targets (`native_platform_supported()`: mac-arm64, mac-x64, win-x64,
+//! win-arm64, linux-x64, linux-arm64) and to [`SubagentRuntimeMode::Legacy`] on
+//! every other platform; an explicit persisted `legacy` switch rolls back.
+//! Corrupt/unreadable switches fail closed to `legacy`.
 //!
 //! ADR 0010 adds the `browser-operator` native role and its single host-pinned
 //! `browser` tool allowance. The capability ceiling keeps `denyExtensions:false`
@@ -118,9 +118,10 @@ pub const APPROVAL_MAX_TTL_MS: u64 = 10 * 60 * 1000;
 /// Reason native conversations fail closed when the platform, switch, policy or
 /// lifecycle gate is unavailable.
 ///
-/// Native execution is enabled by default on the verified macOS arm64 platform
-/// and fails closed elsewhere instead of silently falling back to the legacy
-/// runtime. Hardened isolation, `autoResume:false`, default-off advanced
+/// Native execution is enabled by default on the six supported release targets
+/// (mac-arm64, mac-x64, win-x64, win-arm64, linux-x64, linux-arm64) and fails
+/// closed elsewhere instead of silently falling back to the legacy runtime.
+/// Hardened isolation, `autoResume:false`, default-off advanced
 /// capabilities, the host-owned lifecycle gate and the single-flight browser
 /// guard remain mandatory; there is no silent legacy fallback on a supported
 /// platform when the native policy, bundle or lifecycle gate fails.
@@ -129,22 +130,50 @@ pub const EXECUTION_BLOCKED_REASON: &str = "native Pi subagents execution requir
 /// Reason native execution fails closed on platforms where host-supervised
 /// runner ownership and cleanup are not implemented and verified.
 ///
-/// PI-SUBAGENT-04/06/07 real-process evidence covers macOS arm64 only.
-/// Windows has no Job Object implementation, and Linux, macOS x64 and every
-/// other platform are unverified; those platforms must stay on the legacy
-/// runtime instead of falling back to unsafe PID-only supervision.
-pub const NATIVE_PLATFORM_BLOCKED_REASON: &str = "native Pi subagents execution is disabled on this platform: host-supervised runner ownership and cleanup are verified only on macOS arm64; Windows has no Job Object implementation and Linux/other platforms are unverified; the legacy runtime remains active";
+/// The process supervisor supports the six release targets: macOS arm64/x64
+/// and Linux arm64/x64 use the Unix process table (`/proc` on Linux, `ps` on
+/// macOS) with identity-verified signals; Windows x64/arm64 use
+/// Toolhelp32/query-limited handles plus Job Object cleanup. Every other
+/// platform must stay on the legacy runtime instead of falling back to unsafe
+/// PID-only supervision.
+pub const NATIVE_PLATFORM_BLOCKED_REASON: &str = "native Pi subagents execution is disabled on this platform: host-supervised runner ownership and cleanup support only mac-arm64, mac-x64, win-x64, win-arm64, linux-x64 and linux-arm64 targets; unsupported platforms fail closed and the legacy runtime remains active";
 
-/// Whether this build targets the verified native platform (macOS arm64).
+/// Release target id (matching the bundled-Pi manifest `target`) for a host
+/// OS/architecture pair accepted by [`native_platform_policy`].
+///
+/// Accepts both Rust `std::env::consts` spellings (`aarch64`/`x86_64`) and the
+/// manifest spellings (`arm64`/`x64`).
+#[must_use]
+pub fn native_platform_target_id(host_os: &str, host_arch: &str) -> Option<&'static str> {
+    match (host_os, host_arch) {
+        ("macos", "aarch64" | "arm64") => Some("mac-arm64"),
+        ("macos", "x86_64" | "x64") => Some("mac-x64"),
+        ("windows", "x86_64" | "x64") => Some("win-x64"),
+        ("windows", "aarch64" | "arm64") => Some("win-arm64"),
+        ("linux", "x86_64" | "x64") => Some("linux-x64"),
+        ("linux", "aarch64" | "arm64") => Some("linux-arm64"),
+        _ => None,
+    }
+}
+
+/// Whether this build targets one of the six supported native platforms
+/// (mac-arm64, mac-x64, win-x64, win-arm64, linux-x64, linux-arm64).
 #[must_use]
 pub const fn native_platform_supported() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    cfg!(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    ))
 }
 
 /// Platform admission policy for host-supervised native execution. Accepts
-/// only the verified macOS arm64 target and fails closed everywhere else.
+/// the six supported release targets and fails closed everywhere else.
 pub fn native_platform_policy(host_os: &str, host_arch: &str) -> Result<(), String> {
-    if host_os == "macos" && matches!(host_arch, "aarch64" | "arm64") {
+    if native_platform_target_id(host_os, host_arch).is_some() {
         Ok(())
     } else {
         Err(format!(
@@ -327,8 +356,8 @@ pub fn switch_path(data_dir: &Path) -> PathBuf {
     data_dir.join(NATIVE_ROOT).join(SWITCH_FILE)
 }
 
-/// Default runtime mode when `runtime-mode.json` is absent: native on the
-/// verified platform, legacy everywhere else. An explicit persisted `legacy`
+/// Default runtime mode when `runtime-mode.json` is absent: native on a
+/// supported platform, legacy everywhere else. An explicit persisted `legacy`
 /// switch stays respected.
 #[must_use]
 pub const fn default_runtime_mode() -> SubagentRuntimeMode {
@@ -868,7 +897,9 @@ pub fn native_policy_extension_source(ceiling: &NativeCapabilityCeiling) -> Resu
 // blocks out-of-policy parent tools / launch options at call time.
 import fs from "node:fs";
 import path from "node:path";
-import {{ pathToFileURL }} from "node:url";
+import {{ fileURLToPath, pathToFileURL }} from "node:url";
+import childProcess from "node:child_process";
+import nodeModule from "node:module";
 
 const CEILING = {ceiling_json};
 const ALLOWED_PARENT_TOOLS = new Set({allowed_parent});
@@ -986,6 +1017,7 @@ export default function (pi) {{
   let registration;
   let failure;
   const block = (reason) => ({{ block: true, reason }});
+  installWindowsDetachedRunnerShim();
   installHostControlBridge(pi);
   pi.on("session_start", async (_event, ctx) => {{
     try {{
@@ -1056,6 +1088,98 @@ export default function (pi) {{
 /// Capability-aware policy helpers appended to the generated host policy
 /// extension. Kept as a raw string so braces stay literal JavaScript.
 const POLICY_EXTENSION_CAPABILITIES_JS: &str = r#"
+
+// pi-subagents 0.91.0 spawns its detached async runner with
+// `detached: process.platform !== "win32"`. Node on Windows terminates a
+// non-detached child when the parent Pi exits, which would drop an async run
+// before the host observer can observe/wake/clean it up. Keep the runner
+// detached on Windows (with windowsHide) for the host-supervised native mode.
+const WINDOWS_RUNNER_SCRIPT = /^subagent-runner-bootstrap\.(?:js|ts)$/;
+
+function isTrustedWindowsNodeExecutable(command) {
+  if (typeof command !== "string" || !path.isAbsolute(command)) return false;
+  // pi-subagents resolves its runner command with resolveNodeExecutable(process.execPath);
+  // trust only that exact bundled interpreter, never org/PATH node.exe.
+  const resolved = path.resolve(command);
+  const exec = path.resolve(process.execPath);
+  if (resolved.toLowerCase() !== exec.toLowerCase()) return false;
+  const base = path.basename(resolved).toLowerCase();
+  return base === "node.exe" || base === "node";
+}
+
+function isWindowsSubagentRunnerSpawn(command, args) {
+  if (!isTrustedWindowsNodeExecutable(command)) return false;
+  if (!Array.isArray(args) || args.length < 2) return false;
+  for (const value of args) {
+    if (typeof value !== "string") return false;
+  }
+  const runner = args[args.length - 2];
+  const config = args[args.length - 1];
+  if (!path.isAbsolute(runner) || !path.isAbsolute(config)) return false;
+  if (!WINDOWS_RUNNER_SCRIPT.test(path.basename(runner))) return false;
+  // Real bundled layout: .../pi-subagents/src/runs/background/subagent-runner-bootstrap.{js,ts}.
+  const segments = path.normalize(runner).split(/[\\/]+/).filter(Boolean);
+  const tail = segments.slice(-5);
+  if (
+    tail.length !== 5 ||
+    tail[0].toLowerCase() !== "pi-subagents" ||
+    tail[1] !== "src" ||
+    tail[2] !== "runs" ||
+    tail[3] !== "background"
+  ) {
+    return false;
+  }
+  // pi-subagents 0.91.0 invokes `[...preload, runner, cfgPath]` with optional
+  // host peer preload pairs and the native TypeScript flag. Anything else,
+  // including -c/-Command/-e shell wrappers, is an ordinary spawn and untouched.
+  const leading = args.slice(0, args.length - 2);
+  let index = 0;
+  while (index < leading.length) {
+    const value = leading[index];
+    if (value === "--import") {
+      const preloadUrl = leading[index + 1];
+      if (typeof preloadUrl !== "string" || !preloadUrl.startsWith("file:")) return false;
+      let preloadPath;
+      try {
+        preloadPath = fileURLToPath(preloadUrl);
+      } catch {
+        return false;
+      }
+      if (!path.isAbsolute(preloadPath) || path.basename(preloadPath) !== "runner-peer-preload.mjs") return false;
+      if (!path.normalize(preloadPath).split(/[\\/]+/).filter(Boolean).includes("pi-subagents")) return false;
+      index += 2;
+    } else if (value === "--experimental-strip-types") {
+      index += 1;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function installWindowsDetachedRunnerShim() {
+  if (process.platform !== "win32") return;
+  const originalSpawn = childProcess.spawn;
+  if (typeof originalSpawn !== "function" || originalSpawn.__anvilWindowsDetachedShim) return;
+  const wrapped = function (command, args, options) {
+    if (
+      options &&
+      typeof options === "object" &&
+      options.detached === false &&
+      isWindowsSubagentRunnerSpawn(command, args)
+    ) {
+      return originalSpawn.call(this, command, args, {
+        ...options,
+        detached: true,
+        windowsHide: options.windowsHide ?? true,
+      });
+    }
+    return originalSpawn.call(this, command, args, options);
+  };
+  wrapped.__anvilWindowsDetachedShim = true;
+  childProcess.spawn = wrapped;
+  if (typeof nodeModule.syncBuiltinESMExports === "function") nodeModule.syncBuiltinESMExports();
+}
 
 const CAPABILITY_FILE_ENV = "PI_SUBAGENTS_HOST_CAPABILITY_FILE";
 const HOST_CONTROL_REQUEST_ENV = "PI_SUBAGENTS_HOST_CONTROL_REQUEST";
@@ -1274,6 +1398,9 @@ pub fn validate_policy_extension_source(
         "subagent_steer",
         "subagent_stop",
         "installHostControlBridge",
+        "installWindowsDetachedRunnerShim",
+        "isWindowsSubagentRunnerSpawn",
+        "isTrustedWindowsNodeExecutable",
     ] {
         if !source.contains(needle) {
             return Err(format!(
@@ -1643,6 +1770,38 @@ pub fn native_child_environment(
             if !value.is_empty() {
                 env.insert(key.to_string(), value.clone());
             }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Pi 1.11's getShellConfig resolves Git Bash on Windows via
+        // %ProgramFiles%\Git\bin\bash.exe (and the x86 ProgramFiles fallback),
+        // so keep the OS shell-discovery variables in the sanitized block.
+        // Match case-insensitively but preserve the parent's own key spelling.
+        for name in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "SystemDrive"] {
+            if let Some((key, value)) = parent
+                .iter()
+                .find(|(candidate, value)| candidate.eq_ignore_ascii_case(name) && !value.is_empty())
+            {
+                env.insert(key.clone(), value.clone());
+            }
+        }
+        // Node 24 on Windows aborts at startup (CSPRNG initialization) when
+        // SYSTEMROOT is absent from an otherwise sanitized environment block.
+        let has_system_root = env
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("SystemRoot"));
+        if !has_system_root {
+            let system_root = parent
+                .get("SystemRoot")
+                .or_else(|| parent.get("SYSTEMROOT"))
+                .or_else(|| parent.get("windir"))
+                .cloned()
+                .or_else(|| std::env::var("SystemRoot").ok())
+                .or_else(|| std::env::var("SYSTEMROOT").ok())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| r"C:\Windows".to_string());
+            env.insert("SystemRoot".to_string(), system_root);
         }
     }
     env.insert("PATH".to_string(), minimal_child_path(bundle));
@@ -2168,6 +2327,14 @@ pub(crate) fn write_new_or_same(path: &Path, bytes: &[u8]) -> Result<(), String>
         set_private_file_mode(path)?;
         return Ok(());
     }
+    write_generated(path, bytes)
+}
+
+/// Write a host-owned generated file, replacing an older generated version
+/// atomically. Used only for files the host itself owns and regenerates
+/// (policy metadata, policy extension and canonical settings); user-editable
+/// security config still goes through [`write_new_or_same`].
+fn write_generated(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
@@ -2180,6 +2347,42 @@ pub(crate) fn write_new_or_same(path: &Path, bytes: &[u8]) -> Result<(), String>
     std::fs::rename(&temporary, path)
         .map_err(|error| format!("replace {}: {error}", path.display()))?;
     Ok(())
+}
+
+/// Write the host-owned native `agent/settings.json`.
+///
+/// Pi may persist unrelated top-level settings (for example the retired
+/// `shellPath`) in the isolated agent directory. Those must not brick every
+/// conversation after an upgrade. The security boundary is the `subagents`
+/// object: it must match the generated policy exactly, otherwise the file is
+/// treated as tampered and refused. When it matches, the canonical host-owned
+/// file is rewritten so extra keys cannot accumulate.
+fn write_native_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if path.exists() {
+        let existing = std::fs::read_to_string(path)
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        let existing_value: Value = serde_json::from_str(&existing).map_err(|error| {
+            format!(
+                "refusing to overwrite existing {}; it is not valid JSON: {error}",
+                path.display()
+            )
+        })?;
+        let generated: Value = serde_json::from_slice(bytes)
+            .map_err(|error| format!("generated native settings are not JSON: {error}"))?;
+        let existing_policy = existing_value
+            .as_object()
+            .and_then(|object| object.get("subagents"));
+        let generated_policy = generated
+            .as_object()
+            .and_then(|object| object.get("subagents"));
+        if existing_policy.is_none() || existing_policy != generated_policy {
+            return Err(format!(
+                "refusing to overwrite existing {}; move it aside explicitly before regenerating the native policy",
+                path.display()
+            ));
+        }
+    }
+    write_generated(path, bytes)
 }
 
 /// Create and version the isolated native policy/config tree.
@@ -2256,7 +2459,7 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
         ensure_private_dir(&dir)?;
     }
     write_new_or_same(&root.join(CONFIG_FILE), &bytes)?;
-    write_new_or_same(&root.join(POLICY_FILE), &policy_bytes)?;
+    write_generated(&root.join(POLICY_FILE), &policy_bytes)?;
     write_new_or_same(
         &PathBuf::from(&roots.agent_dir)
             .join("extensions")
@@ -2264,11 +2467,11 @@ pub fn prepare_native_state(data_dir: &Path) -> Result<NativePolicyState, String
             .join(CONFIG_FILE),
         &bytes,
     )?;
-    write_new_or_same(
+    write_native_settings(
         &PathBuf::from(&roots.agent_dir).join("settings.json"),
         &settings,
     )?;
-    write_new_or_same(
+    write_generated(
         &PathBuf::from(&roots.policy_extension),
         policy_extension.as_bytes(),
     )?;
@@ -2866,6 +3069,65 @@ mod tests {
     }
 
     #[test]
+    fn pi_managed_native_settings_keys_are_migrated_not_fatal() {
+        let root = scratch("native-settings-migration");
+        let data = root.join("data");
+        prepare_native_state(&data).expect("prepare");
+        let settings_path = data.join("pi-subagents/agent/settings.json");
+        let mut settings: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("read"))
+                .expect("json");
+        settings["shellPath"] = json!("C:/Program Files/Git/bin/bash.exe");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&settings).expect("serialize"),
+        )
+        .expect("inject pi-managed key");
+
+        prepare_native_state(&data).expect("extra Pi keys must not brick chat");
+        let rewritten: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("read"))
+                .expect("json");
+        assert_eq!(rewritten, settings_value());
+        assert!(rewritten.get("shellPath").is_none());
+
+        // A changed subagents policy is still refused as tampering.
+        let mut tampered = rewritten.clone();
+        tampered["subagents"]["agentOverrides"]["worker"]["tools"] =
+            json!(["bash", "subagent"]);
+        std::fs::write(
+            &settings_path,
+            serde_json::to_string_pretty(&tampered).expect("serialize"),
+        )
+        .expect("tamper");
+        let error = prepare_native_state(&data).expect_err("tampered settings refused");
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_generated_policy_metadata_and_extension_are_refreshed_on_upgrade() {
+        let root = scratch("native-policy-refresh");
+        let data = root.join("data");
+        prepare_native_state(&data).expect("prepare");
+        let policy_path = data.join("pi-subagents/policy.json");
+        let extension_path = data.join("pi-subagents/policy/anvil-native-policy.mjs");
+        std::fs::write(&policy_path, "{\"schema\":1,\"policyVersion\":\"old\"}\n")
+            .expect("stale policy");
+        std::fs::write(&extension_path, "// stale extension\n").expect("stale extension");
+
+        let state = prepare_native_state(&data).expect("host-owned files refresh");
+        let policy: Value =
+            serde_json::from_str(&std::fs::read_to_string(&policy_path).expect("read"))
+                .expect("json");
+        assert_eq!(policy["policyVersion"], state.policy["policyVersion"]);
+        let extension = std::fs::read_to_string(&extension_path).expect("read");
+        assert!(extension.contains("installHostControlBridge"));
+        assert!(!extension.contains("stale extension"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn auto_resume_must_be_strictly_false_and_never_falls_back_to_true() {
         let root = scratch("autoresume");
         let data = root.join("data");
@@ -3099,32 +3361,52 @@ mod tests {
     }
 
     #[test]
-    fn platform_policy_allows_only_verified_macos_arm64_and_fails_closed_elsewhere() {
-        assert!(native_platform_policy("macos", "aarch64").is_ok());
+    fn platform_policy_allows_six_release_targets_and_fails_closed_elsewhere() {
+        let allowed = [
+            ("macos", "aarch64", "mac-arm64"),
+            ("macos", "arm64", "mac-arm64"),
+            ("macos", "x86_64", "mac-x64"),
+            ("macos", "x64", "mac-x64"),
+            ("windows", "x86_64", "win-x64"),
+            ("windows", "x64", "win-x64"),
+            ("windows", "aarch64", "win-arm64"),
+            ("windows", "arm64", "win-arm64"),
+            ("linux", "x86_64", "linux-x64"),
+            ("linux", "x64", "linux-x64"),
+            ("linux", "aarch64", "linux-arm64"),
+            ("linux", "arm64", "linux-arm64"),
+        ];
+        for (os, arch, target) in allowed {
+            assert!(native_platform_policy(os, arch).is_ok(), "{os}/{arch}");
+            assert_eq!(native_platform_target_id(os, arch), Some(target), "{os}/{arch}");
+        }
         for (os, arch) in [
-            ("windows", "x86_64"),
-            ("windows", "aarch64"),
-            ("linux", "x86_64"),
-            ("linux", "aarch64"),
-            ("macos", "x86_64"),
+            ("windows", "x86"),
+            ("linux", "riscv64"),
+            ("macos", "ppc64"),
             ("freebsd", "x86_64"),
+            ("android", "aarch64"),
+            ("unknown", "unknown"),
         ] {
             let error =
                 native_platform_policy(os, arch).expect_err("unsupported platform must fail closed");
-            assert!(
-                error.contains("disabled on this platform"),
-                "{os}/{arch}: {error}"
-            );
-            if os == "windows" {
-                assert!(error.contains("Job Object"), "{os}/{arch}: {error}");
-            }
+            assert!(error.contains("disabled on this platform"), "{os}/{arch}: {error}");
+            assert!(error.contains(&format!("detected {os}/{arch}")), "{os}/{arch}: {error}");
+            assert_eq!(native_platform_target_id(os, arch), None, "{os}/{arch}");
         }
         assert_eq!(
             native_platform_supported(),
-            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            cfg!(any(
+                all(target_os = "macos", target_arch = "aarch64"),
+                all(target_os = "macos", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "aarch64"),
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "aarch64")
+            ))
         );
         if native_platform_supported() {
-            ensure_native_platform_supported().expect("verified platform");
+            ensure_native_platform_supported().expect("supported platform");
             let root = scratch("platform-reason");
             let data = root.join("data");
             prepare_native_state(&data).expect("state");
@@ -3135,6 +3417,14 @@ mod tests {
             let error = ensure_native_platform_supported()
                 .expect_err("unsupported host must fail closed");
             assert!(error.contains("disabled on this platform"), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "detected {}/{}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )),
+                "{error}"
+            );
         }
     }
 
@@ -3682,6 +3972,87 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn child_environment_preserves_windows_shell_discovery_variables() {
+        let root = scratch("env-windows-shell");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        let parent_env: Vec<(String, String)> = vec![
+            ("ProgramFiles".into(), r"C:\Program Files".into()),
+            ("ProgramFiles(x86)".into(), r"C:\Program Files (x86)".into()),
+            ("ProgramW6432".into(), r"C:\Program Files".into()),
+            ("SystemDrive".into(), "C:".into()),
+            ("ANVIL_DATA_DIR".into(), r"D:\anvil-accept\data".into()),
+            ("PI_CODING_AGENT_DIR".into(), r"C:\Users\real\.pi".into()),
+            ("NODE_OPTIONS".into(), "--require evil".into()),
+            ("evil".into(), "1".into()),
+            ("PATH".into(), r"C:\Users\real\bin;C:\Windows\System32".into()),
+        ];
+        let env = native_child_environment(&bundle, &data, &parent_env, &[]).expect("env");
+        assert_eq!(
+            env.get("ProgramFiles").map(String::as_str),
+            Some(r"C:\Program Files")
+        );
+        assert_eq!(
+            env.get("ProgramFiles(x86)").map(String::as_str),
+            Some(r"C:\Program Files (x86)")
+        );
+        assert_eq!(
+            env.get("ProgramW6432").map(String::as_str),
+            Some(r"C:\Program Files")
+        );
+        assert_eq!(env.get("SystemDrive").map(String::as_str), Some("C:"));
+        for key in ["ANVIL_DATA_DIR", "NODE_OPTIONS", "evil"] {
+            assert!(!env.contains_key(key), "{key} leaked into native child: {env:?}");
+        }
+        assert_eq!(
+            env.get("PI_CODING_AGENT_DIR").map(PathBuf::from),
+            Some(data.join("pi-subagents/agent")),
+            "host PI_CODING_AGENT_DIR must be replaced by the isolated agent dir"
+        );
+        for key in env.keys() {
+            assert!(!key.starts_with("ANVIL_"), "{key}: {env:?}");
+            assert!(!key.starts_with("PI_") || key == "PI_CODING_AGENT_DIR"
+                || key.starts_with("PI_SUBAGENTS_") || key == "PI_PACKAGE_DIR" || key == "PI_OFFLINE",
+                "unexpected inherited PI_* variable {key}");
+        }
+        let path = env.get("PATH").expect("PATH");
+        assert!(!path.contains(r"C:\Users\real\bin"), "host PATH leaked: {path}");
+        assert!(path.contains(r"C:\Windows\System32"), "System32 missing: {path}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn child_environment_lets_pi_resolve_installed_git_bash() {
+        let real_parent: Vec<(String, String)> = std::env::vars().collect();
+        let Some(program_files) = real_parent
+            .iter()
+            .find(|(key, value)| key.eq_ignore_ascii_case("ProgramFiles") && !value.is_empty())
+            .map(|(_, value)| value.clone())
+        else {
+            return;
+        };
+        let expected = PathBuf::from(&program_files).join(r"Git\bin\bash.exe");
+        if !expected.is_file() {
+            return;
+        }
+        let root = scratch("env-git-bash");
+        let bundle = fake_bundle(&root);
+        let data = root.join("data");
+        let env = native_child_environment(&bundle, &data, &real_parent, &[]).expect("env");
+        let forwarded = env
+            .iter()
+            .find(|(key, value)| key.eq_ignore_ascii_case("ProgramFiles") && !value.is_empty())
+            .map(|(_, value)| value.clone())
+            .expect("ProgramFiles preserved for Pi shell discovery");
+        let resolved = PathBuf::from(forwarded).join(r"Git\bin\bash.exe");
+        assert_eq!(resolved, expected);
+        assert!(resolved.is_file(), "{}", resolved.display());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn isolated_roots_have_private_modes_and_confined_paths() {
         let root = scratch("isolation");
@@ -3689,6 +4060,7 @@ mod tests {
         prepare_native_state(&data).expect("state");
         write_mode(&data, SubagentRuntimeMode::Native).expect("mode");
         let (roots_obj, _) = roots(&data).expect("roots");
+        let _ = &roots_obj;
         let base = data.join("pi-subagents");
         for dir in [
             "policy",
@@ -3764,6 +4136,7 @@ mod tests {
         let data = root.join("data");
         prepare_native_state(&data).expect("state");
         let (roots_obj, _) = roots(&data).expect("roots");
+        let _ = &roots_obj;
         let base = data.join("pi-subagents");
         let old = SystemTime::now() - Duration::from_secs(9 * 86_400);
         let new = SystemTime::now();
@@ -3978,6 +4351,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_detached_runner_shim_matches_only_the_trusted_bundled_runner_spawn() {
+        let ceiling = native_capability_ceiling();
+        let source = native_policy_extension_source(&ceiling).expect("source");
+        for guard in [
+            "function installWindowsDetachedRunnerShim",
+            "function isWindowsSubagentRunnerSpawn",
+            "function isTrustedWindowsNodeExecutable",
+            "process.execPath",
+            "WINDOWS_RUNNER_SCRIPT = /^subagent-runner-bootstrap\\.(?:js|ts)$/",
+            "runner-peer-preload.mjs",
+            "\"--experimental-strip-types\"",
+            "options.detached === false",
+            "detached: true",
+        ] {
+            assert!(source.contains(guard), "missing guard {guard:?}");
+        }
+        // A substring search on any argument would detach ordinary shell/tool spawns.
+        assert!(
+            !source.contains("value.includes(\"subagent-runner-bootstrap\")"),
+            "shim must not match the runner by substring anywhere in args"
+        );
+        assert!(source.contains("isWindowsSubagentRunnerSpawn(command, args)"));
+        // Ordinary shell wrappers are rejected by the leading-argument whitelist.
+        assert!(source.contains("including -c/-Command/-e shell wrappers"));
+        validate_policy_extension_source(&source, &ceiling).expect("valid source");
+    }
+
+    #[test]
     fn policy_extension_real_enforcement_and_preflight_are_fail_closed() {
         let root = scratch("preflight");
         let bundle = fake_bundle(&root);
@@ -4011,6 +4412,7 @@ mod tests {
             "registerSubagentCapabilityCeiling",
             "pi.on(\"tool_call\"",
             "\"denyExtensions\":false",
+            "installWindowsDetachedRunnerShim",
         ] {
             let broken = source.replace(needle, "REMOVED");
             let error = validate_policy_extension_source(&broken, &ceiling)

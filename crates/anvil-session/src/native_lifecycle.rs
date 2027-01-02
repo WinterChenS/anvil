@@ -3429,7 +3429,7 @@ pub fn decide_delivery(
     if !session_open {
         return Ok(DeliveryDecision {
             action: DeliveryAction::Blocked(
-                "owner session is closed or missing; the final report is not delivered as a wake"
+                "owner session is closed, missing or busy; the final report is not delivered as a wake"
                     .to_string(),
             ),
             binding: updated,
@@ -3578,12 +3578,14 @@ pub fn parse_ps_table(text: &str) -> Result<Vec<ProcessRow>, String> {
     Ok(rows)
 }
 
-/// Live process table. Unix only in PI-SUBAGENT-04 (macOS evidence); Windows
-/// has no Job Object implementation yet and must keep native async disabled.
 #[cfg(unix)]
-pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
+fn ps_list_processes() -> Result<Vec<ProcessRow>, String> {
+    // LC_ALL=C keeps `lstart` in the fixed five-token English format parsed by
+    // `parse_ps_table` regardless of the user's locale.
     let output = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,pgid=,lstart=,command="])
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .output()
         .map_err(|error| format!("run ps: {error}"))?;
     if !output.status.success() {
@@ -3593,9 +3595,301 @@ pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
     parse_ps_table(&text)
 }
 
-#[cfg(not(unix))]
+/// Parse one `/proc/<pid>/stat` record plus its `/proc/<pid>/cmdline` bytes.
+///
+/// The `comm` field in `stat` is parenthesised and may itself contain spaces
+/// or parentheses, so it is delimited from the first `(` to the last `)`.
+/// After that, fields are whitespace-separated: field 3 is `state`, 4 `ppid`,
+/// 5 `pgrp`, and 22 `starttime` (clock ticks since boot). The start time is
+/// returned as `linux-<ticks>`; together with pid it distinguishes PID reuse.
+#[cfg(target_os = "linux")]
+fn parse_linux_proc_row(pid: u32, stat: &str, cmdline: &[u8]) -> Option<ProcessRow> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].trim();
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // rest[0] = state (field 3); ppid = field 4; pgrp = field 5; starttime = field 22.
+    let ppid = rest.get(1)?.parse::<u32>().ok()?;
+    let pgid = rest.get(2)?.parse::<u32>().ok()?;
+    let starttime = rest.get(19)?.parse::<u64>().ok()?;
+    let command = String::from_utf8_lossy(cmdline)
+        .split('\0')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let command = command.trim();
+    let command = if command.is_empty() { comm } else { command };
+    if command.is_empty() {
+        return None;
+    }
+    Some(ProcessRow {
+        pid,
+        ppid,
+        pgid,
+        start_time: format!("linux-{starttime}"),
+        command: command.to_owned(),
+    })
+}
+
+/// Linux live process table read directly from `/proc`, so supervision does
+/// not depend on `ps` being installed or on its locale/column formatting.
+#[cfg(target_os = "linux")]
+fn linux_list_processes() -> Result<Vec<ProcessRow>, String> {
+    let entries = std::fs::read_dir("/proc").map_err(|error| format!("read /proc: {error}"))?;
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat_path = entry.path().join("stat");
+        let Ok(stat) = std::fs::read_to_string(&stat_path) else {
+            // The process exited between read_dir and stat; snapshots are
+            // point-in-time and naturally omit already-dead entries.
+            continue;
+        };
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let Some(row) = parse_linux_proc_row(pid, &stat, &cmdline) else {
+            continue;
+        };
+        rows.push(row);
+    }
+    rows.sort_by_key(|row| row.pid);
+    Ok(rows)
+}
+
+/// Live process table.
+#[cfg(target_os = "linux")]
 pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
-    Err("native runner supervision requires a unix process table; native async runs remain disabled on this platform (Windows Job Object is PI-SUBAGENT-09)"
+    match linux_list_processes() {
+        Ok(rows) => Ok(rows),
+        Err(proc_error) => ps_list_processes().map_err(|ps_error| {
+            format!("/proc unavailable ({proc_error}) and ps fallback failed ({ps_error})")
+        }),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
+    ps_list_processes()
+}
+
+#[cfg(windows)]
+struct WinHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl WinHandle {
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0
+    }
+
+    fn from_raw(raw: windows_sys::Win32::Foundation::HANDLE) -> Option<Self> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_process_start_time(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return Err(format!(
+            "GetProcessTimes failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(format!(
+        "win-{:08x}{:08x}",
+        creation.dwHighDateTime, creation.dwLowDateTime
+    ))
+}
+
+/// Read another process's full command line through
+/// `ProcessCommandLineInformation` (Win8.1+; verified on Windows 10 22H2).
+#[cfg(windows)]
+fn win_process_command_line(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Option<String> {
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessCommandLineInformation,
+    };
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
+    let mut needed = 0u32;
+    let _ = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if needed == 0 || needed > 1024 * 1024 {
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let mut returned = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessCommandLineInformation,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 || std::mem::size_of::<UNICODE_STRING>() > buffer.len() {
+        return None;
+    }
+    let unicode = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<UNICODE_STRING>()) };
+    let length = unicode.Length as usize;
+    if length == 0 || length % 2 != 0 || length > buffer.len() {
+        return None;
+    }
+    let base = buffer.as_ptr() as usize;
+    let end = base + buffer.len();
+    let pointer = unicode.Buffer as usize;
+    let bytes = if pointer >= base && pointer.saturating_add(length) <= end {
+        &buffer[pointer - base..pointer - base + length]
+    } else {
+        let offset = std::mem::size_of::<UNICODE_STRING>();
+        if offset + length <= buffer.len() {
+            &buffer[offset..offset + length]
+        } else {
+            return None;
+        }
+    };
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty() && !text.contains('\0'))
+}
+
+#[cfg(windows)]
+fn win_list_processes() -> Result<Vec<ProcessRow>, String> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    let Some(snapshot) = WinHandle::from_raw(raw) else {
+        return Err(format!(
+            "CreateToolhelp32Snapshot failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut ok = unsafe { Process32FirstW(snapshot.raw(), &mut entry) };
+    if ok == 0 {
+        return Err(format!(
+            "Process32FirstW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut rows = Vec::new();
+    loop {
+        let pid = entry.th32ProcessID;
+        let ppid = entry.th32ParentProcessID;
+        if pid != 0 {
+            let exe_len = entry
+                .szExeFile
+                .iter()
+                .position(|unit| *unit == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..exe_len])
+                .trim()
+                .to_owned();
+            // Every PID from the Toolhelp snapshot is retained even when the
+            // process cannot be queried (protected/elevated/exiting). Dropping
+            // such rows makes a live but unqueryable runner look like
+            // `runner-not-found`, which the termination path treats as
+            // already gone. For an incomplete row the start time stays empty,
+            // so identity verification fails closed (start-time mismatch)
+            // instead of matching a different process.
+            let (start_time, command) = {
+                let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                match WinHandle::from_raw(raw) {
+                    Some(process) => {
+                        let start_time =
+                            win_process_start_time(process.raw()).unwrap_or_default();
+                        let command = win_process_command_line(process.raw())
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or_else(|| exe.clone());
+                        (start_time, command)
+                    }
+                    None => (String::new(), exe.clone()),
+                }
+            };
+            rows.push(ProcessRow {
+                pid,
+                ppid,
+                pgid: 0,
+                start_time,
+                command,
+            });
+        }
+        ok = unsafe { Process32NextW(snapshot.raw(), &mut entry) };
+        if ok == 0 {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(windows)]
+pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
+    win_list_processes()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn list_processes() -> Result<Vec<ProcessRow>, String> {
+    Err("native runner supervision requires a supported unix or Windows process table"
         .to_string())
 }
 
@@ -3605,25 +3899,125 @@ pub fn runner_command_token(run_id: &str) -> String {
     format!("async-cfg-{run_id}.json")
 }
 
+/// Maximum byte length accepted for a parent liveness command token.
+const PARENT_COMMAND_TOKEN_MAX_BYTES: usize = 512;
+
+/// Extract a short, stable executable token from a parent command line.
+///
+/// Pi's command line carries `--system-prompt`/`--append-system-prompt`
+/// payloads with newlines and other control characters (and possibly
+/// secrets), so the full command line cannot be stored as the liveness token.
+/// Only the first executable argument is kept. Capture from the child handle
+/// and from the process table both run this extraction on the same command
+/// line, so `process_is_alive` can match it with `row.command.contains(token)`.
+fn parent_command_token(pid: u32, command: &str) -> Result<String, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(format!("process {pid} has no inspectable command title"));
+    }
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"').ok_or_else(|| {
+            format!("process {pid} has an unterminated quoted command title")
+        })?;
+        &rest[..end]
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_whitespace() || c.is_control())
+            .unwrap_or(trimmed.len());
+        &trimmed[..end]
+    };
+    if token.is_empty() {
+        return Err(format!("process {pid} has no inspectable command title"));
+    }
+    if token.chars().any(char::is_control) {
+        return Err(format!(
+            "process {pid} has an invalid control character in its command title"
+        ));
+    }
+    if token.len() > PARENT_COMMAND_TOKEN_MAX_BYTES {
+        return Err(format!(
+            "process {pid} command title token exceeds {PARENT_COMMAND_TOKEN_MAX_BYTES} bytes"
+        ));
+    }
+    Ok(String::from(token))
+}
+
 /// Capture the parent Pi RPC process identity while it is alive.
 ///
-/// Bundled Pi 1.11.0 sets its process title to `pi`, so the observed command
-/// title is recorded as the liveness token together with the start time. The
-/// parent identity is never used to signal a process.
+/// The first executable token of the observed command line is recorded as the
+/// liveness token together with the start time. The parent identity is never
+/// used to signal a process.
 pub fn capture_parent_identity(pid: u32, rows: &[ProcessRow]) -> Result<ProcessIdentity, String> {
     let row = rows
         .iter()
         .find(|row| row.pid == pid)
         .ok_or_else(|| format!("parent process {pid} not found in the process table"))?;
-    let command = row.command.trim();
-    if command.is_empty() || command.chars().any(char::is_control) {
-        return Err(format!("process {pid} has no inspectable command title"));
+    if row.start_time.trim().is_empty() {
+        return Err(format!("process {pid} has no inspectable start time"));
     }
+    let command_token = parent_command_token(pid, &row.command)?;
     Ok(ProcessIdentity {
         pid,
         parent_pid: None,
         start_time: row.start_time.clone(),
-        command_token: command.to_string(),
+        command_token,
+    })
+}
+
+/// Capture the parent identity directly from the spawned `Child` handle.
+///
+/// Windows: the handle returned by `CreateProcess` is queried with
+/// `GetProcessTimes` + `ProcessCommandLineInformation`, so capture does not
+/// depend on the process table snapshot seeing/opening the child in time.
+/// Unix: uses the process table (`/proc` on Linux, `ps` on macOS).
+#[cfg(windows)]
+pub fn capture_parent_identity_from_child(
+    child: &std::process::Child,
+) -> Result<ProcessIdentity, String> {
+    use std::os::windows::io::AsRawHandle;
+    let raw = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let start_time = win_process_start_time(raw)?;
+    let command = win_process_command_line(raw).ok_or_else(|| {
+        format!(
+            "process {} has no inspectable command line through its process handle",
+            child.id()
+        )
+    })?;
+    let command_token = parent_command_token(child.id(), &command)?;
+    Ok(ProcessIdentity {
+        pid: child.id(),
+        parent_pid: None,
+        start_time,
+        command_token,
+    })
+}
+
+#[cfg(unix)]
+pub fn capture_parent_identity_from_child(
+    child: &std::process::Child,
+) -> Result<ProcessIdentity, String> {
+    let rows = list_processes()?;
+    capture_parent_identity(child.id(), &rows)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn capture_parent_identity_from_child(
+    child: &std::process::Child,
+) -> Result<ProcessIdentity, String> {
+    Err(format!(
+        "capturing parent identity for process {} requires a supported unix or Windows process supervisor",
+        child.id()
+    ))
+}
+
+/// Whether a Windows snapshot still contains the runner identity. A row with
+/// the same PID but no observable start time is treated as still present
+/// because absence of query access is not proof that the process exited.
+#[cfg(windows)]
+fn win_runner_still_present(identity: &ProcessIdentity, rows: &[ProcessRow]) -> bool {
+    rows.iter().any(|row| {
+        row.pid == identity.pid
+            && (row.start_time.is_empty() || row.start_time == identity.start_time)
     })
 }
 
@@ -3739,9 +4133,19 @@ fn send_signal(pid: u32, signal: &str) -> Result<(), String> {
     }
 }
 
-#[cfg(not(unix))]
+/// Raw-PID signalling is refused on Windows: every termination must go through
+/// [`terminate_owned_runner`], which re-verifies the process identity on an
+/// opened handle before using a Job Object or `TerminateProcess`.
+#[cfg(windows)]
+#[allow(dead_code)]
 fn send_signal(_pid: u32, _signal: &str) -> Result<(), String> {
-    Err("signalling owned runners requires a unix platform (Windows stays disabled until PI-SUBAGENT-09)"
+    Err("refusing raw-PID signalling on Windows: termination requires identity verification and a verified process handle/Job Object"
+        .to_string())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn send_signal(_pid: u32, _signal: &str) -> Result<(), String> {
+    Err("signalling owned runners requires a supported unix or Windows process supervisor"
         .to_string())
 }
 
@@ -3758,7 +4162,11 @@ pub struct TerminationOutcome {
 
 /// Terminate one runner only after verifying its identity (start time +
 /// unique command token + not the parent) against the live process table.
-/// SIGTERM first; SIGKILL only after re-verifying identity following the grace.
+/// Unix sends SIGTERM first and escalates to SIGKILL only after re-verifying
+/// identity following the grace period; Windows has no graceful signal in this
+/// supervisor and uses identity-verified Job Object / TerminateProcess
+/// immediately, waiting up to the grace for exit.
+#[cfg(unix)]
 pub fn terminate_owned_runner(
     identity: &ProcessIdentity,
     parent_pid: Option<u32>,
@@ -3839,6 +4247,223 @@ pub fn terminate_owned_runner(
             });
         }
     }
+}
+
+#[cfg(windows)]
+fn win_verify_runner_handle(
+    handle: &WinHandle,
+    identity: &ProcessIdentity,
+    row: &ProcessRow,
+    parent_pid: Option<u32>,
+) -> Result<(), String> {
+    if parent_pid == Some(identity.pid) {
+        return Err("refusing to signal the parent process".to_string());
+    }
+    if row.pid != identity.pid {
+        return Err("pid-mismatch".to_string());
+    }
+    let start_time = win_process_start_time(handle.raw())?;
+    let command = win_process_command_line(handle.raw()).ok_or_else(|| {
+        "could not read runner command line for identity verification".to_string()
+    })?;
+    if !command.contains(RUNNER_BOOTSTRAP_MARKER) {
+        return Err("command-token-mismatch (not a subagent runner)".to_string());
+    }
+    validate_process_ownership(
+        identity,
+        &ProcessSnapshot {
+            pid: identity.pid,
+            parent_pid: Some(row.ppid),
+            start_time,
+            command,
+        },
+    )
+}
+
+#[cfg(windows)]
+fn win_create_job() -> Option<WinHandle> {
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    let job = WinHandle::from_raw(raw)?;
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(job)
+}
+
+/// Best-effort: put descendants already alive at termination time into the
+/// same Job Object so the whole runner process tree is cleaned up, never the
+/// host or the parent Pi.
+#[cfg(windows)]
+fn win_assign_descendants(job: &WinHandle, root_pid: u32, parent_pid: Option<u32>) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    let Ok(rows) = win_list_processes() else {
+        return;
+    };
+    let self_pid = std::process::id();
+    let mut frontier = vec![root_pid];
+    let mut assigned = std::collections::HashSet::new();
+    while let Some(parent) = frontier.pop() {
+        for row in &rows {
+            if row.ppid != parent || row.pid == self_pid || parent_pid == Some(row.pid) {
+                continue;
+            }
+            if !assigned.insert(row.pid) {
+                continue;
+            }
+            frontier.push(row.pid);
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE;
+            let raw = unsafe { OpenProcess(access, 0, row.pid) };
+            if let Some(process) = WinHandle::from_raw(raw) {
+                unsafe {
+                    AssignProcessToJobObject(job.raw(), process.raw());
+                }
+            }
+        }
+    }
+}
+
+/// Windows termination: verify the identity against the process table, open a
+/// handle and re-verify the same identity on that handle (closing the PID
+/// reuse race), then terminate through a Job Object (kill-on-close, runner +
+/// descendants) with identity-verified `TerminateProcess` as the fallback.
+#[cfg(windows)]
+pub fn terminate_owned_runner(
+    identity: &ProcessIdentity,
+    parent_pid: Option<u32>,
+    grace: Duration,
+) -> Result<TerminationOutcome, String> {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let rows = list_processes()?;
+    let row = match verify_owned_runner(identity, &rows, parent_pid) {
+        Ok(row) => row,
+        Err(reason) if reason == "runner-not-found" => {
+            return Ok(TerminationOutcome {
+                verified_before_signal: false,
+                already_gone: true,
+                signaled: false,
+                gone: true,
+                used_sigkill: false,
+                detail: "runner was already gone".to_string(),
+            });
+        }
+        Err(reason) => return Err(format!("refused to signal: {reason}")),
+    };
+    let access = PROCESS_QUERY_LIMITED_INFORMATION
+        | PROCESS_TERMINATE
+        | PROCESS_SET_QUOTA
+        | PROCESS_SYNCHRONIZE;
+    let raw = unsafe { OpenProcess(access, 0, identity.pid) };
+    let Some(process) = WinHandle::from_raw(raw) else {
+        let after = list_processes().map_err(|error| {
+            format!(
+                "cannot confirm whether verified runner {} exited after OpenProcess failed: {error}",
+                identity.pid
+            )
+        })?;
+        if !win_runner_still_present(identity, &after) {
+            return Ok(TerminationOutcome {
+                verified_before_signal: false,
+                already_gone: true,
+                signaled: false,
+                gone: true,
+                used_sigkill: false,
+                detail: "runner exited before it could be opened".to_string(),
+            });
+        }
+        return Err(format!(
+            "refused to signal: OpenProcess failed for verified runner {}: {}",
+            identity.pid,
+            std::io::Error::last_os_error()
+        ));
+    };
+    win_verify_runner_handle(&process, identity, &row, parent_pid)
+        .map_err(|reason| format!("refused to signal: {reason}"))?;
+    let job = win_create_job();
+    let mut terminated_via_job = false;
+    if let Some(job) = &job {
+        let assigned = unsafe { AssignProcessToJobObject(job.raw(), process.raw()) };
+        if assigned != 0 {
+            win_assign_descendants(job, identity.pid, parent_pid);
+            let killed = unsafe { TerminateJobObject(job.raw(), 1) };
+            if killed != 0 {
+                terminated_via_job = true;
+            }
+        }
+    }
+    if !terminated_via_job {
+        let killed = unsafe { TerminateProcess(process.raw(), 1) };
+        if killed == 0 {
+            return Err(format!(
+                "TerminateProcess failed for verified runner {}: {}",
+                identity.pid,
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let wait_ms = u32::try_from(grace.as_millis())
+        .unwrap_or(30_000)
+        .clamp(1, 30_000);
+    let wait = unsafe { WaitForSingleObject(process.raw(), wait_ms) };
+    if wait == WAIT_OBJECT_0 {
+        return Ok(TerminationOutcome {
+            verified_before_signal: true,
+            already_gone: false,
+            signaled: true,
+            gone: true,
+            used_sigkill: true,
+            detail: if terminated_via_job {
+                "terminated with Windows Job Object (kill-on-job-close)"
+            } else {
+                "terminated with identity-verified TerminateProcess"
+            }.to_string(),
+        });
+    }
+    let after = list_processes()?;
+    let gone = !win_runner_still_present(identity, &after);
+    Ok(TerminationOutcome {
+        verified_before_signal: true,
+        already_gone: false,
+        signaled: true,
+        gone,
+        used_sigkill: true,
+        detail: if gone {
+            "runner exited after Windows termination".to_string()
+        } else {
+            "runner still alive after Windows termination".to_string()
+        },
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn terminate_owned_runner(
+    _identity: &ProcessIdentity,
+    _parent_pid: Option<u32>,
+    _grace: Duration,
+) -> Result<TerminationOutcome, String> {
+    Err("terminating owned runners requires a supported unix or Windows process supervisor"
+        .to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -6082,6 +6707,7 @@ fn execute_explicit_resume(
         return Err(format!("resume cwd {} no longer exists", cwd.display()));
     }
     let mut command = std::process::Command::new(&bundle.node);
+    anvil_catalog::runtime::process::hide_console(&mut command);
     command
         .arg(&bundle.cli)
         .arg("--mode")
@@ -6753,10 +7379,13 @@ pub fn tick_session_lifecycle(
                                 .push(format!("{}: runner bind: {error}", current.run_id));
                         }
                     }
+                    // A missing parent identity means the parent is unknown,
+                    // not alive: only a verified live parent Pi suppresses the
+                    // host wake (it owns native notify/triggerTurn delivery).
                     let parent_alive = current
                         .parent
                         .as_ref()
-                        .is_none_or(|parent| process_is_alive(parent, &rows));
+                        .is_some_and(|parent| process_is_alive(parent, &rows));
                     let decision = decide_delivery(
                         data_dir,
                         &current,
@@ -6795,10 +7424,13 @@ pub fn tick_session_lifecycle(
             match observe_run(data_dir, &current, now_ms) {
                 Ok(observation) => {
                     let rows = list_processes().unwrap_or_default();
+                    // A missing parent identity means the parent is unknown,
+                    // not alive: only a verified live parent Pi suppresses the
+                    // host wake (it owns native notify/triggerTurn delivery).
                     let parent_alive = current
                         .parent
                         .as_ref()
-                        .is_none_or(|parent| process_is_alive(parent, &rows));
+                        .is_some_and(|parent| process_is_alive(parent, &rows));
                     let decision = decide_delivery(
                         data_dir,
                         &current,
@@ -7653,7 +8285,7 @@ mod tests {
         assert_eq!(runner.pgid, 42002);
 
         let parent = capture_parent_identity(42001, &rows).expect("parent identity");
-        assert!(parent.command_token.contains("pi-coding-agent"), "{:?}", parent.command_token);
+        assert_eq!(parent.command_token, "/isolated/node");
         assert!(process_is_alive(&parent, &rows));
         // Wrong start time means a reused PID: not alive.
         let mut stale_parent = parent.clone();
@@ -7690,6 +8322,356 @@ mod tests {
         // Missing processes are reported as already gone by validation.
         let gone = ProcessIdentity { pid: 55555, ..identity };
         assert_eq!(verify_owned_runner(&gone, &rows, Some(42001)).unwrap_err(), "runner-not-found");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_table_identity_and_job_termination_are_verified() {
+        use std::process::{Command, Stdio};
+        let root = scratch("windows-process");
+        let (bind_root, data) = native_data("windows-process-bind");
+        let run_id = test_run_id(41);
+        let token = runner_command_token(&run_id);
+        let script = format!(
+            "echo subagent-runner-bootstrap {token} >nul & ping -n 60 127.0.0.1 >nul"
+        );
+        let mut child = Command::new("cmd")
+            .args(["/C", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd child");
+        let mut rows = Vec::new();
+        let mut found = false;
+        for _ in 0..60 {
+            rows = list_processes().expect("windows process table");
+            if rows.iter().any(|row| {
+                row.pid == child.id()
+                    && row.command.contains("subagent-runner-bootstrap")
+                    && row.command.contains(&token)
+            }) {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(found, "child command line not visible: {rows:?}");
+        let self_row = rows
+            .iter()
+            .find(|row| row.pid == std::process::id())
+            .expect("self row");
+        assert!(!self_row.start_time.is_empty());
+        assert!(!self_row.command.is_empty());
+        let parent = capture_parent_identity(std::process::id(), &rows).expect("self identity");
+        assert!(process_is_alive(&parent, &rows));
+        let mut stale = parent.clone();
+        stale.start_time = "win-0000000000000000".into();
+        assert!(!process_is_alive(&stale, &rows));
+
+        let mut draft = draft(&data, &run_id, NativeRunMode::Async);
+        draft.cwd = root.display().to_string();
+        let mut binding = create_binding(&data, &draft).expect("binding");
+        let rows = list_processes().expect("rows");
+        let runner = find_runner_row(&rows, &run_id).expect("runner row");
+        assert_eq!(runner.pid, child.id());
+        let identity = bind_runner_identity(&data, &mut binding, &rows, 1_790_000_000_000)
+            .expect("bind")
+            .expect("runner identity");
+        assert_eq!(identity.pid, child.id());
+        assert!(binding.runner.is_some());
+
+        let mut wrong_start = identity.clone();
+        wrong_start.start_time = "win-0000000000000000".into();
+        let refused = terminate_owned_runner(
+            &wrong_start,
+            Some(std::process::id()),
+            Duration::from_millis(200),
+        )
+        .expect_err("wrong start time must be refused");
+        assert!(refused.contains("refused to signal"), "{refused}");
+        let foreign = ProcessIdentity {
+            pid: identity.pid,
+            parent_pid: None,
+            start_time: identity.start_time.clone(),
+            command_token: "foreign-token-not-ours".into(),
+        };
+        let refused = terminate_owned_runner(
+            &foreign,
+            Some(std::process::id()),
+            Duration::from_millis(200),
+        )
+        .expect_err("foreign token must be refused");
+        assert!(refused.contains("refused to signal"), "{refused}");
+        let parent_as_runner = ProcessIdentity {
+            pid: std::process::id(),
+            parent_pid: None,
+            start_time: parent.start_time.clone(),
+            command_token: runner_command_token(&run_id),
+        };
+        assert!(
+            terminate_owned_runner(
+                &parent_as_runner,
+                Some(std::process::id()),
+                Duration::from_millis(200),
+            )
+            .is_err()
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "refused termination must leave the runner alive"
+        );
+
+        let outcome = terminate_owned_runner(
+            &identity,
+            Some(std::process::id()),
+            Duration::from_millis(1_500),
+        )
+        .expect("terminate owned runner");
+        assert!(outcome.verified_before_signal, "{outcome:?}");
+        assert!(outcome.signaled, "{outcome:?}");
+        assert!(outcome.gone, "{outcome:?}");
+        let status = child.wait().expect("wait child");
+        assert!(!status.success(), "killed runner must not exit cleanly: {status:?}");
+        let rows = list_processes().expect("rows after");
+        assert!(!rows.iter().any(|row| {
+            row.pid == identity.pid && row.start_time == identity.start_time
+        }));
+        let _ = std::fs::remove_dir_all(&bind_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incomplete_process_rows_fail_closed_instead_of_looking_gone() {
+        // A Windows row whose start time could not be queried (protected or
+        // exiting process) must still be reported as present so termination
+        // refuses instead of returning already_gone.
+        let rows = vec![ProcessRow {
+            pid: 424242,
+            ppid: 1,
+            pgid: 0,
+            start_time: String::new(),
+            command: "node.exe".into(),
+        }];
+        let identity = ProcessIdentity {
+            pid: 424242,
+            parent_pid: None,
+            start_time: "win-0000000000000001".into(),
+            command_token: runner_command_token(&test_run_id(77)),
+        };
+        let error = capture_parent_identity(424242, &rows).expect_err("no start time");
+        assert!(error.contains("start time"), "{error}");
+        let runner_rows = vec![ProcessRow {
+            pid: 424242,
+            ppid: 1,
+            pgid: 0,
+            start_time: String::new(),
+            command: format!(
+                "node.exe {} {}",
+                RUNNER_BOOTSTRAP_MARKER,
+                runner_command_token(&test_run_id(77))
+            ),
+        }];
+        let error = verify_owned_runner(&identity, &runner_rows, None)
+            .expect_err("unqueryable live runner must not verify");
+        assert!(error.contains("start-time-mismatch"), "{error}");
+        assert_ne!(error, "runner-not-found");
+        #[cfg(windows)]
+        {
+            assert!(win_runner_still_present(&identity, &rows));
+            let reused = vec![ProcessRow {
+                pid: 424242,
+                ppid: 1,
+                pgid: 0,
+                start_time: "win-0000000000000002".into(),
+                command: "node.exe".into(),
+            }];
+            assert!(!win_runner_still_present(&identity, &reused));
+            assert!(!win_runner_still_present(&identity, &[]));
+        }
+        #[cfg(not(windows))]
+        let _ = (identity, rows);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_rows_keep_pid_ppid_pgid_starttime_and_command() {
+        let stat = "42002 (sub agent) S 42001 42002 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 2 0 0 123456 999 10";
+        let cmdline = b"/isolated/node\0--import\0file:///runner-preload.mjs\0";
+        let row = parse_linux_proc_row(42002, stat, cmdline).expect("proc row");
+        assert_eq!(row.pid, 42002);
+        assert_eq!(row.ppid, 42001);
+        assert_eq!(row.pgid, 42002);
+        assert_eq!(row.start_time, "linux-123456");
+        assert!(row.command.contains("/isolated/node"));
+        assert!(row.command.contains("runner-preload.mjs"));
+        // Empty cmdline (kernel thread or zombie) falls back to the comm.
+        let fallback = parse_linux_proc_row(42002, stat, b"").expect("fallback");
+        assert_eq!(fallback.command, "sub agent");
+        assert!(parse_linux_proc_row(1, "not-a-stat", b"").is_none());
+    }
+
+    #[test]
+    fn parent_command_token_extracts_executable_and_ignores_prompt_payload() {
+        let rows = vec![
+            ProcessRow {
+                pid: 42001,
+                ppid: 1,
+                pgid: 1,
+                start_time: "win-0000000000000001".into(),
+                command: "\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\bundle\\pi\\cli.js\" --system-prompt \"line1\nline2\n\"".into(),
+            },
+            ProcessRow {
+                pid: 42002,
+                ppid: 1,
+                pgid: 1,
+                start_time: "win-0000000000000002".into(),
+                command: "/isolated/node /isolated/pi/cli.js --append-system-prompt \"secret\npayload\"".into(),
+            },
+        ];
+        let quoted = capture_parent_identity(42001, &rows).expect("quoted parent");
+        assert_eq!(quoted.command_token, "C:\\Program Files\\nodejs\\node.exe");
+        assert!(!quoted.command_token.chars().any(char::is_control));
+        assert!(process_is_alive(&quoted, &rows));
+        validate_parent_identity(&quoted).expect("valid quoted parent identity");
+
+        let plain = capture_parent_identity(42002, &rows).expect("plain parent");
+        assert_eq!(plain.command_token, "/isolated/node");
+        assert!(!plain.command_token.contains("secret"));
+        assert!(process_is_alive(&plain, &rows));
+
+        let too_long = vec![ProcessRow {
+            pid: 42003,
+            ppid: 1,
+            pgid: 1,
+            start_time: "win-0000000000000003".into(),
+            command: format!("\"{}\" --system-prompt x", "a".repeat(513)),
+        }];
+        let error = capture_parent_identity(42003, &too_long).expect_err("oversized token");
+        assert!(error.contains("exceeds"), "{error}");
+
+        let empty = vec![ProcessRow {
+            pid: 42004,
+            ppid: 1,
+            pgid: 1,
+            start_time: "win-0000000000000004".into(),
+            command: "\"\" --system-prompt x".into(),
+        }];
+        let error = capture_parent_identity(42004, &empty).expect_err("empty token");
+        assert!(error.contains("no inspectable command title"), "{error}");
+
+        let unterminated = vec![ProcessRow {
+            pid: 42005,
+            ppid: 1,
+            pgid: 1,
+            start_time: "win-0000000000000005".into(),
+            command: "\"C:\\Program Files\\node.exe --system-prompt x".into(),
+        }];
+        let error = capture_parent_identity(42005, &unterminated).expect_err("unterminated quote");
+        assert!(error.contains("unterminated"), "{error}");
+
+        // validate_parent_identity still rejects control characters in tokens.
+        let control = ProcessIdentity {
+            pid: 1,
+            parent_pid: None,
+            start_time: "win-1".into(),
+            command_token: "bad\nline".into(),
+        };
+        assert!(validate_parent_identity(&control).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_handle_parent_identity_with_newline_prompt_is_live() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        // Pi passes --system-prompt payloads containing newlines; capture must
+        // still extract a safe token that matches the process table row.
+        let mut child = Command::new("cmd")
+            .raw_arg("/C ping -n 60 127.0.0.1 >nul & rem --system-prompt \"line1\nline2\"")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd child with newline command line");
+        let identity = capture_parent_identity_from_child(&child)
+            .expect("capture from child handle with newline command line");
+        assert!(
+            identity.command_token.to_ascii_lowercase().contains("cmd"),
+            "{:?}",
+            identity.command_token
+        );
+        assert!(!identity.command_token.chars().any(char::is_control));
+        validate_parent_identity(&identity).expect("valid parent identity");
+        let mut alive = false;
+        for _ in 0..40 {
+            let rows = list_processes().expect("windows process table");
+            if process_is_alive(&identity, &rows) {
+                alive = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alive, "child handle token must match the process table row");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_handle_parent_identity_is_live_then_gone() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd child");
+        let identity =
+            capture_parent_identity_from_child(&child).expect("capture from child handle");
+        assert_eq!(identity.pid, child.id());
+        assert!(!identity.start_time.is_empty());
+        assert!(!identity.command_token.is_empty());
+        validate_parent_identity(&identity).expect("valid parent identity");
+        let mut alive = false;
+        for _ in 0..40 {
+            let rows = list_processes().expect("windows process table");
+            if process_is_alive(&identity, &rows) {
+                alive = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(alive, "child handle identity must match the live process table");
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut gone = false;
+        for _ in 0..60 {
+            let rows = list_processes().expect("windows process table");
+            if !process_is_alive(&identity, &rows) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone, "killed child must not match the captured identity");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_terminate_nonexistent_runner_is_already_gone() {
+        let identity = ProcessIdentity {
+            pid: 0xFFFF_FF00,
+            parent_pid: None,
+            start_time: "win-0000000000000001".into(),
+            command_token: runner_command_token(&test_run_id(78)),
+        };
+        let outcome = terminate_owned_runner(&identity, None, Duration::from_millis(50))
+            .expect("missing runner is already gone");
+        assert!(outcome.already_gone, "{outcome:?}");
+        assert!(outcome.gone, "{outcome:?}");
+        assert!(!outcome.signaled, "{outcome:?}");
     }
 
     #[test]
@@ -9332,6 +10314,101 @@ mod tests {
         assert!(foreign.wakes.is_empty());
         assert!(foreign.observed_runs.is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn automatic_tick_wakes_async_run_without_a_recorded_parent_identity() {
+        // Regression: a completed async binding with `parent: null` (the early
+        // parent capture in the Pi adapter failed) must not be treated as if a
+        // live parent owned delivery; the host has to claim the wake instead
+        // of deferring forever.
+        let (root, data) = native_data("auto-tick-parent-none");
+        let run_id = test_run_id(58);
+        let mut draft = draft(&data, &run_id, NativeRunMode::Async);
+        draft.parent = None;
+        create_binding(&data, &draft).expect("binding");
+        seed_evidence(&data, &run_id, "session-owner-1");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let now = 1_790_000_001_000u64;
+        let grace = Duration::from_millis(10);
+
+        let open = tick_session_lifecycle(&data, "session-owner-1", now, true, grace)
+            .expect("tick parent none");
+        assert!(open.errors.is_empty(), "{:?}", open.errors);
+        assert_eq!(open.wakes.len(), 1, "{open:?}");
+        assert_eq!(open.wakes[0].run_id, run_id);
+        assert_eq!(open.wakes[0].owner_session, "session-owner-1");
+        let ledger = read_delivery(&data, &run_id).expect("ledger").expect("claimed");
+        assert_eq!(ledger.channel, DeliveryChannel::HostWake);
+
+        let again = tick_session_lifecycle(&data, "session-owner-1", now + 1_000, true, grace)
+            .expect("tick again");
+        assert!(again.wakes.is_empty(), "second tick must not wake again: {again:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn automatic_tick_defers_while_the_recorded_parent_identity_is_alive() {
+        let (root, data) = native_data("auto-tick-live-parent");
+        let run_id = test_run_id(59);
+        let rows = list_processes().expect("process table");
+        let parent = capture_parent_identity(std::process::id(), &rows)
+            .expect("parent identity of the live test process");
+        assert!(process_is_alive(&parent, &rows));
+        let mut draft = draft(&data, &run_id, NativeRunMode::Async);
+        draft.parent = Some(parent);
+        create_binding(&data, &draft).expect("binding");
+        seed_evidence(&data, &run_id, "session-owner-1");
+        write_artifact(&data, &run_id, "status.json", &status_complete(&run_id));
+        let now = 1_790_000_001_000u64;
+        let grace = Duration::from_millis(10);
+
+        let tick = tick_session_lifecycle(&data, "session-owner-1", now, true, grace)
+            .expect("tick live parent");
+        assert!(tick.errors.is_empty(), "{:?}", tick.errors);
+        assert!(tick.wakes.is_empty(), "a live parent keeps delivery: {tick:?}");
+        assert!(read_delivery(&data, &run_id).expect("ledger").is_none());
+        assert_eq!(load_binding(&data, &run_id).expect("binding").state, NativeRunState::Completed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_child_parent_identity_is_captured_while_the_child_runs() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd child");
+        let mut captured = None;
+        for _ in 0..40 {
+            let rows = list_processes().expect("windows process table");
+            if let Ok(identity) = capture_parent_identity(child.id(), &rows) {
+                assert!(process_is_alive(&identity, &rows));
+                captured = Some(identity);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let identity = captured.expect("live child parent identity");
+        assert_eq!(identity.pid, child.id());
+        assert!(!identity.start_time.is_empty());
+        assert!(!identity.command_token.is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut gone = false;
+        for _ in 0..60 {
+            let rows = list_processes().expect("windows process table");
+            if !process_is_alive(&identity, &rows) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(gone, "killed child must not match the captured identity");
     }
 
     fn write_status_value(data: &Path, run_id: &str, value: &Value) {

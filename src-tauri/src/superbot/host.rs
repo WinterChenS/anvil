@@ -23,7 +23,7 @@ use crate::state::HostState;
 
 use super::{
     Backend, BusyOperation, ReasonRequest, Reasoner, SubagentTick, Superbot, actions, browser,
-    inline_credentials, pi, subagent,
+    host_bridge::HostBridgeHandle, inline_credentials, pi, pi_transport, subagent,
 };
 
 /// Invalidation event only: the UI must read a fresh snapshot, never treat the
@@ -413,6 +413,7 @@ pub struct SuperbotState {
     scheduler: Mutex<Option<JoinHandle<()>>>,
     agent_observer_stop: Arc<(Mutex<bool>, Condvar)>,
     agent_observer: Mutex<Option<JoinHandle<()>>>,
+    host_bridge: Mutex<Option<HostBridgeHandle>>,
 }
 
 impl SuperbotState {
@@ -460,7 +461,53 @@ impl SuperbotState {
                 "anvil: superbot shutdown: agent observer thread did not stop within the bound"
             );
         }
+        let host_bridge = self
+            .host_bridge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(host_bridge) = host_bridge {
+            host_bridge.shutdown();
+        }
         self.superbot.shutdown();
+    }
+}
+
+/// Start the loopback host bridge and install the native Pi launch config.
+/// Readiness/errors are logged without the bridge token; on failure the
+/// launch config stays unset so sends fail with an honest system error.
+pub(super) fn start_native_host_bridge(
+    superbot: &Arc<Superbot>,
+    backend: &Arc<dyn Backend>,
+    data_dir: &Path,
+) -> Option<HostBridgeHandle> {
+    match HostBridgeHandle::start(Arc::downgrade(superbot)) {
+        Ok(bridge) => {
+            match backend.bundled_pi() {
+                Ok(bundle) => {
+                    superbot.set_pi_launch_config(pi_transport::PiLaunchConfig {
+                        bundle,
+                        data_dir: data_dir.to_path_buf(),
+                        bridge_url: bridge.url.clone(),
+                        bridge_token: bridge.token.clone(),
+                    });
+                    backend.log("superbot: pi-native host bridge ready");
+                }
+                Err(error) => {
+                    let limited = actions::redact_text(&error, 200)
+                        .replace(&bridge.token, "[redacted]");
+                    backend.log(&format!(
+                        "superbot: pi-native host bridge bundle unavailable: {limited}"
+                    ));
+                }
+            }
+            Some(bridge)
+        }
+        Err(error) => {
+            let limited = actions::redact_text(&error, 200);
+            backend.log(&format!("superbot: pi-native host bridge failed: {limited}"));
+            None
+        }
     }
 }
 
@@ -492,7 +539,7 @@ pub fn start(app: AppHandle) -> SuperbotState {
         .map(|state| state.config.data_dir.clone())
         .unwrap_or_default();
     let now = anvil_session::clock::unix_millis();
-    let superbot = Superbot::new(data_dir.clone(), backend, reasoner, now);
+    let superbot = Superbot::new_native(data_dir.clone(), Arc::clone(&backend), reasoner, now);
 
     // Wire the persistent collaborative Anvi browser runtime (ARCH-03) as the
     // main agent's browser tool backend before any turn can run. Managed
@@ -542,6 +589,8 @@ pub fn start(app: AppHandle) -> SuperbotState {
     if let Some(state) = app.try_state::<SessionState>() {
         superbot.set_installed_skill_catalog(Some(state.catalog_database().to_path_buf()));
     }
+
+    let host_bridge = start_native_host_bridge(&superbot, &backend, &data_dir);
 
     let stop = Arc::new((Mutex::new(false), Condvar::new()));
     let scheduler = {
@@ -606,6 +655,7 @@ pub fn start(app: AppHandle) -> SuperbotState {
         scheduler: Mutex::new(scheduler),
         agent_observer_stop,
         agent_observer: Mutex::new(agent_observer),
+        host_bridge: Mutex::new(host_bridge),
     }
 }
 

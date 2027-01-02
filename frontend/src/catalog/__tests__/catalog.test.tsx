@@ -643,6 +643,79 @@ describe("pi's subagent extension on the runtime page", () => {
     // Still missing, so the button is still there for a retry.
     expect(within(row).getByTestId('catalog-subagent-install')).toBeInTheDocument()
   })
+
+  it('shows the built-in official pi-subagents instead of install/update prompts in native mode', async () => {
+    const cases = [
+      { ...missing, native: true, canInstall: true },
+      { ...installed, native: true, updateAvailable: true },
+    ]
+    for (const status of cases) {
+      const calls = installHost({ pi_subagent_status: () => status })
+      const view = render(
+        <LanguageProvider>
+          <Harness>{(catalogView) => <SubagentExtensionPanel view={catalogView} />}</Harness>
+        </LanguageProvider>,
+      )
+      const row = await screen.findByTestId('catalog-subagent')
+      await waitFor(() =>
+        expect(within(row).getByTestId('catalog-subagent-state')).toHaveAttribute(
+          'data-status',
+          'native',
+        ),
+      )
+      expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent(
+        '内置官方 pi-subagents',
+      )
+      expect(row).toHaveTextContent('支持同步与异步子代理能力')
+      expect(row).not.toHaveTextContent('同步与异步子代理均可用')
+      expect(within(row).queryByTestId('catalog-subagent-install')).toBeNull()
+      expect(within(row).queryByTestId('catalog-subagent-update')).toBeNull()
+      const recheck = within(row).getByTestId('catalog-subagent-recheck')
+      expect(recheck).toBeEnabled()
+      const statusCalls = () => calls.filter((call) => call.command === 'pi_subagent_status').length
+      const before = statusCalls()
+      await userEvent.setup().click(recheck)
+      await waitFor(() => expect(statusCalls()).toBeGreaterThan(before))
+      expect(row).not.toHaveTextContent('未安装')
+      expect(row).not.toHaveTextContent('可更新')
+      expect(calls.some((call) => call.command === 'pi_subagent_install')).toBe(false)
+      expect(calls.some((call) => call.command === 'pi_subagent_update')).toBe(false)
+      view.unmount()
+    }
+  })
+
+  it('keeps the legacy update action when the installed copy is stale', async () => {
+    const notices: string[] = []
+    const stale = { ...installed, updateAvailable: true }
+    const calls = installHost({
+      pi_subagent_status: () => stale,
+      pi_subagent_update: () => ({
+        written: 3,
+        skipped: 0,
+        status: { ...stale, updateAvailable: false, installedDigest: 'new-digest' },
+      }),
+    })
+    const user = userEvent.setup()
+    render(
+      <LanguageProvider>
+        <Harness>
+          {(view) => <SubagentExtensionPanel view={view} onNotice={(m) => notices.push(m)} />}
+        </Harness>
+      </LanguageProvider>,
+    )
+    const row = await screen.findByTestId('catalog-subagent')
+    await waitFor(() =>
+      expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('可更新'),
+    )
+    expect(within(row).queryByTestId('catalog-subagent-update')).toBeInTheDocument()
+    await user.click(within(row).getByTestId('catalog-subagent-update'))
+    await waitFor(() =>
+      expect(within(row).getByTestId('catalog-subagent-state')).toHaveTextContent('已安装'),
+    )
+    expect(calls.some((call) => call.command === 'pi_subagent_update')).toBe(true)
+    expect(within(row).queryByTestId('catalog-subagent-update')).toBeNull()
+    expect(notices).toContain('扩展已更新（重写 3 个文件）。')
+  })
 })
 
 describe('bundled Pi (PIB03)', () => {

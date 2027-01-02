@@ -84,6 +84,64 @@ fn set_private_file_mode(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Verify `path` is a real directory or is missing below a real directory.
+/// On Windows a stat through a non-directory ancestor reports `NotFound`, so
+/// walk up to the nearest existing ancestor and fail closed unless it is a
+/// verifiable directory (not a file, symlink/reparse point or unreadable).
+fn ensure_directory_or_missing_under_dir(path: &Path) -> Result<(), String> {
+    let mut probe = path.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&probe) {
+            Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
+                return Err(format!(
+                    "browser operator: refusing symlinked/reparse isolated path {}",
+                    probe.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "browser operator: {} is not a directory",
+                    probe.display()
+                ));
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    return Err(format!(
+                        "browser operator: cannot verify isolated path {}",
+                        probe.display()
+                    ));
+                };
+                if parent == probe.as_path() || parent.as_os_str().is_empty() {
+                    return Err(format!(
+                        "browser operator: cannot verify isolated path {}",
+                        probe.display()
+                    ));
+                }
+                probe = parent.to_path_buf();
+            }
+            Err(error) => {
+                return Err(format!(
+                    "browser operator: stat {}: {error}",
+                    probe.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Resolve `<data_dir>/pi-subagents/agent` and refuse a symlinked isolated
 /// root so a planted link can never redirect generated files.
 pub(super) fn isolated_agent_root(data_dir: &Path) -> Result<PathBuf, String> {
@@ -104,32 +162,17 @@ pub(super) fn isolated_agent_root(data_dir: &Path) -> Result<PathBuf, String> {
     if !root.ends_with(Path::new(NATIVE_ROOT).join(AGENT_DIR)) {
         return Err("browser operator: isolated agent dir escaped its data dir".to_string());
     }
-    for ancestor in [
-        data_dir.join(NATIVE_ROOT),
-        data_dir.join(NATIVE_ROOT).join(AGENT_DIR),
-    ] {
-        match std::fs::symlink_metadata(&ancestor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "browser operator: refusing symlinked isolated dir {}",
-                    ancestor.display()
-                ));
-            }
-            Ok(meta) if !meta.is_dir() => {
-                return Err(format!(
-                    "browser operator: {} is not a directory",
-                    ancestor.display()
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "browser operator: stat {}: {error}",
-                    ancestor.display()
-                ));
-            }
-        }
+    let base = root
+        .parent()
+        .and_then(|pi_subagents| pi_subagents.parent())
+        .filter(|base| root == base.join(NATIVE_ROOT).join(AGENT_DIR))
+        .ok_or_else(|| {
+            "browser operator: isolated agent dir escaped its data dir".to_string()
+        })?;
+    let native_root = base.join(NATIVE_ROOT);
+    let agent_root = native_root.join(AGENT_DIR);
+    for prefix in [base, native_root.as_path(), agent_root.as_path()] {
+        ensure_directory_or_missing_under_dir(prefix)?;
     }
     Ok(root)
 }
@@ -144,18 +187,28 @@ fn reject_symlink_components(root: &Path, path: &Path) -> Result<(), String> {
             root.display()
         )
     })?;
+    ensure_directory_or_missing_under_dir(root)?;
     let mut current = root.to_path_buf();
     for component in rest.components() {
         current.push(component.as_os_str());
         match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
                 return Err(format!(
-                    "browser operator: refusing symlink inside isolated root: {}",
+                    "browser operator: refusing symlink/reparse inside isolated root: {}",
+                    current.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(format!(
+                    "browser operator: {} is not a directory",
                     current.display()
                 ));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ensure_directory_or_missing_under_dir(&current)?;
+                break;
+            }
             Err(error) => {
                 return Err(format!(
                     "browser operator: stat {}: {error}",
@@ -190,6 +243,12 @@ fn prepare_private_file(root: &Path, relative: &str) -> Result<PathBuf, String> 
             std::fs::remove_file(&path).map_err(|error| {
                 format!("browser operator: unlink symlink {}: {error}", path.display())
             })?;
+        }
+        Ok(meta) if is_reparse_point(&meta) => {
+            return Err(format!(
+                "browser operator: refusing reparse point {}",
+                path.display()
+            ));
         }
         Ok(meta) if !meta.is_file() => {
             return Err(format!(
@@ -231,6 +290,10 @@ fn unlink_owned(root: &Path, relative: &str) -> Result<(), String> {
             })?;
             Ok(())
         }
+        Ok(meta) if is_reparse_point(&meta) => Err(format!(
+            "browser operator: refusing to remove reparse point {}",
+            path.display()
+        )),
         Ok(_) => Err(format!(
             "browser operator: refusing to remove non-file {}",
             path.display()
@@ -257,8 +320,21 @@ fn remove_owned_extension_dir(root: &Path) {
 /// touched; foreign agents/extensions are left alone.
 pub(super) fn cleanup_stale_files(data_dir: &Path) -> Result<(), String> {
     let root = isolated_agent_root(data_dir)?;
-    if !root.exists() {
-        return Ok(());
+    match std::fs::symlink_metadata(&root) {
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && !is_reparse_point(&meta) => {}
+        Ok(_) => {
+            return Err(format!(
+                "browser operator: {} is not a directory",
+                root.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("browser operator: stat {}: {error}", root.display()));
+        }
     }
     for relative in [
         AGENT_RELATIVE_PATH,

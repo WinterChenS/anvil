@@ -36,7 +36,7 @@ import {
   collabKindIcon,
   collabKindKey,
 } from './CollabEventCard'
-import type { SuperbotCommand } from './client'
+import type { SuperbotCommand, SuperbotTask } from './client'
 
 type Translate = (key: MessageKey, params?: Record<string, string | number>) => string
 
@@ -159,6 +159,47 @@ const DECISION_KEYS: Record<string, MessageKey> = {
 
 function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+// Pi-native subagent tasks carry Pi tool statuses; map them onto the agent
+// status vocabulary the sidebar badge and filters already understand.
+const PI_TASK_STATUS_MAP: Record<string, string> = {
+  running: 'running',
+  queued: 'pending',
+  awaiting_approval: 'pending',
+  completed: 'completed',
+  failed: 'failed',
+  stopped: 'stopped',
+  handoff: 'completed',
+}
+
+const PI_TASK_ACTIVE_STATUSES = new Set(['running', 'queued', 'awaiting_approval'])
+
+export function piSubagentTaskStatus(task: SuperbotTask): string {
+  return PI_TASK_STATUS_MAP[task.status] ?? 'unknown'
+}
+
+export function piSubagentTaskActive(task: SuperbotTask): boolean {
+  return PI_TASK_ACTIVE_STATUSES.has(task.status)
+}
+
+/**
+ * Pi subagent tasks are additive to the old `anvi_ui_snapshot.subagents` rows.
+ * Drop any task whose id is already shown as an Anvi agent (and duplicate task
+ * ids) so the combined count and list never double-report a run.
+ */
+export function uniquePiSubagentTasks(
+  subagents: AnviUiSubagent[],
+  piTasks: SuperbotTask[],
+): SuperbotTask[] {
+  const seen = new Set(subagents.map((agent) => agent.agentId))
+  const rows: SuperbotTask[] = []
+  for (const task of piTasks) {
+    if (task.kind !== 'subagent' || seen.has(task.id)) continue
+    seen.add(task.id)
+    rows.push(task)
+  }
+  return rows
 }
 
 function formatMoment(value: number, language: Language): string {
@@ -1104,9 +1145,13 @@ export function AnviAgentsPanel({
   language,
   t,
   onRefresh,
-}: PanelBaseProps) {
+  piTasks = [],
+}: PanelBaseProps & { piTasks?: SuperbotTask[] }) {
   const subagents = snapshot.subagents
-  const activeCount = anviSubagentActiveCount(subagents)
+  const piRows = uniquePiSubagentTasks(subagents, piTasks)
+  const activeCount =
+    anviSubagentActiveCount(subagents) + piRows.filter(piSubagentTaskActive).length
+  const totalCount = subagents.length + piRows.length
   const ordered = [...subagents].sort((left, right) => {
     const active = Number(anviSubagentActive(right)) - Number(anviSubagentActive(left))
     if (active !== 0) return active
@@ -1135,17 +1180,20 @@ export function AnviAgentsPanel({
           <span>{t('superbot.retry')}</span>
         </button>
       </div>
-      {!snapshot.subagentsAvailable && !error && !(loading && snapshot.generatedAt === 0) ? (
+      {!snapshot.subagentsAvailable &&
+      piRows.length === 0 &&
+      !error &&
+      !(loading && snapshot.generatedAt === 0) ? (
         <p className="sb-side-empty" data-testid="superbot-agents-unavailable">
           {t('superbot.agents.unavailable')}
         </p>
       ) : null}
-      {snapshot.subagentsAvailable ? (
+      {snapshot.subagentsAvailable || piRows.length > 0 ? (
         <>
           <p className="sb-side-summary" data-testid="superbot-agents-count">
-            {t('superbot.agents.count', { active: activeCount, total: subagents.length })}
+            {t('superbot.agents.count', { active: activeCount, total: totalCount })}
           </p>
-          {ordered.length === 0 ? (
+          {ordered.length === 0 && piRows.length === 0 ? (
             <p className="sb-side-empty" data-testid="superbot-agents-empty">
               {t('superbot.agents.empty')}
             </p>
@@ -1270,6 +1318,68 @@ export function AnviAgentsPanel({
                             )
                           })}
                         </ol>
+                      ) : null}
+                    </div>
+                  </li>
+                )
+              })}
+              {piRows.map((task) => {
+                const status = piSubagentTaskStatus(task)
+                const active = piSubagentTaskActive(task)
+                const title = clip(
+                  task.title.trim() || t('superbot.agents.untitled'),
+                  MAX_AGENT_TITLE_CHARS,
+                )
+                const detail = task.detail ? clip(task.detail, MAX_AGENT_TEXT_CHARS) : ''
+                const createdAt =
+                  typeof task.createdAt === 'number' &&
+                  Number.isFinite(task.createdAt) &&
+                  task.createdAt > 0
+                    ? task.createdAt
+                    : 0
+                const updated = createdAt > 0 ? formatMoment(createdAt, language) : ''
+                return (
+                  <li
+                    key={`pi-${task.id}`}
+                    className="sb-side-item sb-agent-row"
+                    data-testid={`superbot-pi-agent-${task.id}`}
+                    data-status={status}
+                    data-active={active ? 'true' : 'false'}
+                  >
+                    <span className="sb-side-item-icon" aria-hidden="true">
+                      <Icon name="bot" size={14} />
+                    </span>
+                    <div className="sb-side-item-copy">
+                      <div className="sb-goal-head">
+                        <p className="sb-side-item-title">{title}</p>
+                        <span
+                          className={`sb-goal-badge is-${status}`}
+                          data-testid={`superbot-pi-agent-status-${task.id}`}
+                        >
+                          {subagentStatusLabel(t, status)}
+                        </span>
+                      </div>
+                      <p
+                        className="sb-side-item-meta"
+                        data-testid={`superbot-pi-agent-meta-${task.id}`}
+                      >
+                        <span>{t('superbot.agents.role.other')}</span>
+                        {updated ? (
+                          <>
+                            <span aria-hidden="true"> · </span>
+                            <time dateTime={new Date(createdAt).toISOString()}>
+                              {t('superbot.agents.updated', { time: updated })}
+                            </time>
+                          </>
+                        ) : null}
+                      </p>
+                      {detail ? (
+                        <p
+                          className="sb-side-item-text sb-agent-result"
+                          data-testid={`superbot-pi-agent-detail-${task.id}`}
+                        >
+                          {detail}
+                        </p>
                       ) : null}
                     </div>
                   </li>

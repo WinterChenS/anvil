@@ -82,7 +82,6 @@ import {
   type SessionMessage,
   type SessionSummary,
   setSessionModel,
-  workerOverview,
   type BrowserTabInfo,
   type ThinkingLevel,
   type UiAnswer,
@@ -95,9 +94,6 @@ import {
   listenHost,
   type BrowserShowPayload,
   type BrowserTabsState,
-  WORKERS_EVENT,
-  type WorkersPayload,
-  type WorkerInfo,
 } from '../../host/tauri'
 import {
   anchorOffsetFor,
@@ -1858,13 +1854,27 @@ export default function ChatPage() {
   const [subAgentOpen, setSubAgentOpen] = useState(false)
   const [subAgentActive, setSubAgentActive] = useState<string | null>(null)
   const [archivedAgents, setArchivedAgents] = useState<string[]>([])
-  const [workers, setWorkers] = useState<WorkerInfo[]>([])
-  // Host-owned native run status/controls. Polling is throttled and active only
-  // while the sub-agent panel or drawer is visible; sample mode never polls.
+  // The runtime the next turn will run on. pi delegates only through its
+  // `subagent` capability, so this is also the condition for the install notice
+  // and the native host-run polling path.
+  const activeRuntime = live.current?.session.runtimeId ?? live.model?.runtimeId ?? ''
+  // Host-owned native run status/controls exist only on pi. Legacy extension or
+  // other-runtime (codex etc.) running rail rows are not evidence of a native
+  // run, and local non-terminal native runs keep the hook polling by itself
+  // after a turn ends; this flag is only the page-level activity signal.
+  const hasRunningPiRailSubagent =
+    activeRuntime === 'pi' &&
+    (live.rail?.subagents ?? []).some((agent) => isRunningStatus(agent.status ?? 'running'))
   const nativeSubagents = useNativeSubagents({
     sessionId: sample ? null : currentId,
     sample,
-    active: !sample && Boolean(currentId) && (subAgentOpen || subAgentActive !== null),
+    // Poll while the panel/drawer is visible, a turn or pi-delegated child is
+    // active, even when the popover is closed. Sample and empty sessions never
+    // poll; the hook extends this for local non-terminal rows with a timeout.
+    active:
+      !sample &&
+      Boolean(currentId) &&
+      (subAgentOpen || subAgentActive !== null || live.running || hasRunningPiRailSubagent),
   })
   // Messages written while a turn is streaming. They live in the history
   // provider keyed by conversation, so switching conversations, leaving the
@@ -3149,15 +3159,12 @@ export default function ChatPage() {
     followRef.current = false
     resetReadingAnchor()
   }, [markReaderActivity, resetReadingAnchor, stopPlacement])
-  // The runtime the next turn will run on. pi delegates only through its
-  // `subagent` extension, so this is also the condition for the install notice.
-  const activeRuntime = liveSession?.runtimeId ?? live.model?.runtimeId ?? ''
-
   // One check per runtime selection, not per render: the answer is a filesystem
   // fact and the host command reads it fresh anyway. A failure (plain browser,
   // jsdom) hides the notice instead of showing a broken one.
   const [subagent, setSubagent] = useState<PiSubagentStatus | null>(null)
   const [subagentBusy, setSubagentBusy] = useState(false)
+  const nativeSubagentMode = subagent?.native === true
   useEffect(() => {
     if (sample || activeRuntime !== 'pi') {
       setSubagent(null)
@@ -3303,61 +3310,11 @@ export default function ChatPage() {
     }
   }, [currentId])
 
-  // Background workers outlive the turn that started them; read the host's
-  // running snapshot and follow its change events so they show above the
-  // composer while they run.
-  useEffect(() => {
-    if (sample || !currentId) {
-      setWorkers([])
-      return
-    }
-    // The previous conversation's worker rows must not be mistaken for this
-    // session's while the fresh overview read is in flight.
-    setWorkers([])
-    let disposed = false
-    let unlisten: (() => void) | null = null
-    const apply = (rows: unknown) => {
-      if (!Array.isArray(rows)) return
-      setWorkers(
-        rows.filter(
-          (worker): worker is WorkerInfo =>
-            Boolean(worker) &&
-            typeof worker === 'object' &&
-            typeof (worker as WorkerInfo).id === 'string' &&
-            (worker as WorkerInfo).sessionId === currentId,
-        ),
-      )
-    }
-    const refresh = () => {
-      void workerOverview(currentId)
-        .then((rows) => {
-          if (!disposed) apply(rows)
-        })
-        .catch(() => undefined)
-    }
-    void listenHost<WorkersPayload>(WORKERS_EVENT, (payload) => {
-      if (!disposed) apply(payload?.workers)
-    })
-      .then((cleanup) => {
-        if (disposed) cleanup()
-        else unlisten = cleanup
-      })
-      .catch(() => undefined)
-    refresh()
-    const timer = window.setInterval(refresh, 1500)
-    return () => {
-      disposed = true
-      unlisten?.()
-      window.clearInterval(timer)
-    }
-  }, [sample, currentId])
-
-  // Sub-agents and background workers can keep running after the main turn has
-  // ended and the session is idle. Give their conversation the same history-row
-  // spinner through the separate visual activity hint, never through
-  // `runningId` (which gates queued-turn draining).
+  // Sub-agents can keep running after the main turn has ended and the session
+  // is idle. Give their conversation the same history-row spinner through the
+  // separate visual activity hint, never through `runningId` (which gates
+  // queued-turn draining).
   const runningSubAgent = subAgents.some((agent) => isRunningStatus(agent.status))
-  const runningWorker = workers.some((worker) => worker.status === 'running')
   const setActivityId = history.setActivityId
   // Leaving this conversation (or the chat page) drops the old id first, so a
   // spinner cannot stick to the row the reader moved away from.
@@ -3367,8 +3324,8 @@ export default function ChatPage() {
   }, [sample, currentId, setActivityId])
   useEffect(() => {
     if (sample) return
-    setActivityId(currentId && (runningSubAgent || runningWorker) ? currentId : null)
-  }, [sample, currentId, runningSubAgent, runningWorker, setActivityId])
+    setActivityId(currentId && runningSubAgent ? currentId : null)
+  }, [sample, currentId, runningSubAgent, setActivityId])
 
   const archiveSubAgent = (id: string) => {
     setArchivedAgents((previous) => {
@@ -4156,7 +4113,11 @@ export default function ChatPage() {
           ) : null}
           </div>
 
-          {!sample && activeRuntime === 'pi' && subagent && !subagent.installed ? (
+          {!sample &&
+          activeRuntime === 'pi' &&
+          subagent &&
+          !subagent.installed &&
+          !nativeSubagentMode ? (
             <div
               className="chat-subagent-notice"
               data-testid="chat-subagent-notice"
@@ -4193,7 +4154,6 @@ export default function ChatPage() {
                 <div className="chat-subagent-slot">
                   <AgentActivityButton
                     agents={visibleAgents}
-                    workers={workers}
                     open={subAgentOpen}
                     onToggle={() => setSubAgentOpen((open) => !open)}
                     activeId={subAgentActive}

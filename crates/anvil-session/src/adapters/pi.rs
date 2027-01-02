@@ -93,6 +93,76 @@ fn session_dir_for(context: &SessionContext, cwd: &str) -> Option<PathBuf> {
     }
 }
 
+/// Rewrite a persisted native `pi-subagents` roster back to the legacy
+/// synchronous `subagent` description. A session opened while native mode was
+/// active stores the native roster (`async: true/false`, `boundedFanout`,
+/// `asyncByDefault`) in its append prompt; when the same session is later run
+/// in legacy mode those capabilities do not exist and the retired
+/// `background_worker` tool is not loaded, so the prompt must not promise them.
+///
+/// Non-roster append text and already-legacy blocks are returned unchanged.
+#[must_use]
+pub(crate) fn rewrite_native_roster_for_legacy(append: &str) -> String {
+    const HEADER: &str = "## 子 agent（委派）";
+    let Some(start) = append.find(HEADER) else {
+        return append.to_owned();
+    };
+    let rest = &append[start..];
+    let end = rest.find("\n## ").map_or(append.len(), |offset| start + offset);
+    let block = &append[start..end];
+    let native_markers = ["`async: true`", "`async: false`", "boundedFanout", "asyncByDefault"];
+    if !native_markers.iter().any(|marker| block.contains(marker)) {
+        return append.to_owned();
+    }
+    let agents: Vec<&str> = block
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- `") && line.contains(" — "))
+        .collect();
+    let concurrency = block
+        .lines()
+        .find_map(|line| {
+            line.split("同时最多并行 ")
+                .nth(1)
+                .and_then(|tail| tail.split_whitespace().next())
+                .and_then(|value| value.parse::<u32>().ok())
+        })
+        .unwrap_or(4);
+    let policy = if block.contains("用户没有点名某个子 agent 时不要委派") {
+        "explicit"
+    } else {
+        "auto"
+    };
+    let mut replacement = String::from(HEADER);
+    replacement.push_str("\n\n");
+    replacement.push_str(
+        "下面这些子 agent 可以直接用 `subagent` 工具调用：`agent` 填左边的名字，`task` 写要它做的事。每个子 agent 是独立进程、独立上下文，适合边界清楚、能独立完成、结论能压缩成一段话的活。\n\n",
+    );
+    for agent in agents {
+        replacement.push_str(agent);
+        replacement.push('\n');
+    }
+    replacement.push_str("\n规则：\n");
+    replacement.push_str("- 先判断值不值得委派：一句话能做完、或者需要你手上已有上下文的事，自己做更快。\n");
+    replacement.push_str(
+        "- 只有名字和任务真的对得上才用。上面没有合适的就自己做，不要硬套一个名字，也不要编名字——编出来的名字会直接失败。\n",
+    );
+    if policy == "explicit" {
+        replacement.push_str("- 用户没有点名某个子 agent 时不要委派：自己完成。\n");
+    }
+    if concurrency > 0 {
+        replacement.push_str(&format!("- 同时最多并行 {concurrency} 个子任务。\n"));
+    }
+    replacement.push_str(
+        "- 调用 `subagent` 时同步等待结果：本轮必须等子 agent 返回后才能继续，不要假定会在后台异步执行。\n",
+    );
+    let mut out = String::with_capacity(append.len() + replacement.len());
+    out.push_str(&append[..start]);
+    out.push_str(&replacement);
+    out.push_str(&append[end..]);
+    out
+}
+
 /// pi's built-in tools. Naming all of them means "the defaults", not "narrow".
 const BUILTIN_TOOLS: [&str; 7] = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 
@@ -359,9 +429,9 @@ impl PiAdapter {
             command.arg("--system-prompt").arg(rendered);
         }
         if !opened.append_system_prompt.trim().is_empty() {
-            command
-                .arg("--append-system-prompt")
-                .arg(&opened.append_system_prompt);
+            let append =
+                rewrite_native_roster_for_legacy(&opened.append_system_prompt);
+            command.arg("--append-system-prompt").arg(append);
         }
         if !opened.thinking.trim().is_empty() {
             command.arg("--thinking").arg(opened.thinking.trim());
@@ -371,13 +441,6 @@ impl PiAdapter {
                 command.arg("--skill").arg(skill);
             }
         }
-        // Where the `background_worker` extension hands a job to the host. One
-        // directory per conversation, named by the runtime's own id: the host
-        // reads the directory to know which conversation a finished worker
-        // belongs to, so nothing inside the request has to say it twice.
-        let workers = context.state_dir.join("workers").join(&opened.native_id);
-        let _ = std::fs::create_dir_all(&workers);
-        command.env("ANVIL_WORKER_DIR", &workers);
         Ok(command)
     }
 
@@ -411,6 +474,7 @@ impl PiAdapter {
         let session_dir = std::fs::canonicalize(&session_dir).unwrap_or(session_dir);
         let _ = mounted;
         let mut command = Command::new(&bundle.node);
+        anvil_catalog::runtime::process::hide_console(&mut command);
         command.arg(&bundle.cli);
         command.env_clear();
         for (key, value) in &env {
@@ -446,9 +510,13 @@ impl PiAdapter {
             command.arg("--system-prompt").arg(rendered);
         }
         if !opened.append_system_prompt.trim().is_empty() {
-            command
-                .arg("--append-system-prompt")
-                .arg(&opened.append_system_prompt);
+            // Existing sessions persist the delegation block they were opened
+            // with. Rewrite the legacy background_worker roster so resumed
+            // native conversations point at Pi's own async `subagent` tool.
+            let append = crate::subagents::rewrite_legacy_roster_for_native(
+                &opened.append_system_prompt,
+            );
+            command.arg("--append-system-prompt").arg(append);
         }
         if !opened.thinking.trim().is_empty() {
             command.arg("--thinking").arg(opened.thinking.trim());
@@ -721,11 +789,59 @@ impl SessionAdapter for PiAdapter {
                 let (provider, id) = crate::subagents::split_provider_id(&opened.model);
                 Some((provider.unwrap_or_default(), id))
             };
+            // PI-SUBAGENT-06: capture the live parent Pi identity right after
+            // spawn, before the RPC loop starts, so it is still visible in the
+            // process table. Bindings created during this turn then carry the
+            // parent from the start; a binding with `parent: null` used to
+            // suppress the host wake forever once the turn exited. A bounded
+            // retry covers the process table lagging behind spawn; the
+            // settle-time attach stays as a fallback and a failure here is
+            // logged without blocking the turn. The identity is only used for
+            // liveness; the host never signals the parent.
+            let mut parent = None;
+            let mut capture_error: Option<String> = None;
+            // Prefer the direct Child handle (Windows: GetProcessTimes +
+            // ProcessCommandLineInformation on the handle returned by
+            // CreateProcess), which does not depend on the process table
+            // snapshot seeing or opening the just-spawned child.
+            match crate::native_lifecycle::capture_parent_identity_from_child(&child) {
+                Ok(identity) => parent = Some(identity),
+                Err(error) => capture_error = Some(error),
+            }
+            if parent.is_none() {
+                for attempt in 0..10 {
+                    match crate::native_lifecycle::list_processes() {
+                        Ok(rows) => {
+                            match crate::native_lifecycle::capture_parent_identity(
+                                child.id(),
+                                &rows,
+                            ) {
+                                Ok(identity) => {
+                                    parent = Some(identity);
+                                    break;
+                                }
+                                Err(error) => capture_error = Some(error),
+                            }
+                        }
+                        Err(error) => {
+                            capture_error = Some(format!("process table unavailable: {error}"));
+                        }
+                    }
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+            if parent.is_none()
+                && let Some(error) = capture_error
+            {
+                eprintln!("anvil: native parent identity capture at spawn failed: {error}");
+            }
             crate::native_lifecycle::NativeProjectionContext {
                 cwd: opened.cwd.clone(),
                 parent_model,
                 catalog: native.catalog.clone(),
-                parent: None,
+                parent,
                 host_deadline_cap_ms: None,
             }
         });
@@ -983,8 +1099,13 @@ impl SessionAdapter for PiAdapter {
         if !native_projected_runs.is_empty() {
             if let Some((_, native)) = &native_bridge {
                 let now = crate::native_lifecycle::now_unix_ms();
-                let rows = crate::native_lifecycle::list_processes().unwrap_or_default();
-                match crate::native_lifecycle::capture_parent_identity(child.id(), &rows) {
+                let captured = crate::native_lifecycle::capture_parent_identity_from_child(&child)
+                    .or_else(|handle_error| {
+                        let rows = crate::native_lifecycle::list_processes()?;
+                        crate::native_lifecycle::capture_parent_identity(child.id(), &rows)
+                            .map_err(|table_error| format!("{handle_error}; {table_error}"))
+                    });
+                match captured {
                     Ok(identity) => {
                         if let Err(error) =
                             crate::native_lifecycle::attach_parent_identity_if_missing(
@@ -1024,6 +1145,18 @@ impl SessionAdapter for PiAdapter {
         // successful retry cleared it; a failed one keeps the provider's own
         // message rather than the bare process exit.
         let provider_error = turn_error.clone().or_else(|| retry_final_error.clone());
+        // Windows Node can abort in libuv async teardown after Pi has already
+        // settled the turn and emitted its final text. Only that exact
+        // shutdown-stage assertion, with a settled turn, no failure/provider
+        // error and real answer text, is a diagnostic rather than a failed turn.
+        let shutdown_assertion = should_ignore_libuv_shutdown_assertion(
+            settled,
+            failure.is_some(),
+            provider_error.is_some(),
+            retry_error.is_some(),
+            &text,
+            &stderr_tail,
+        );
 
         if let Some(failure) = failure {
             return Ok(RunOutcome {
@@ -1035,26 +1168,33 @@ impl SessionAdapter for PiAdapter {
             });
         }
         if !status.success() {
-            return Ok(RunOutcome {
-                status: RunStatus::Failed,
-                text,
-                // The exit code alone says nothing actionable; the provider's own
-                // message is what the page can show.
-                error: Some(
-                    provider_error
-                        .clone()
-                        .or_else(|| retry_error.clone())
-                        .unwrap_or_else(|| {
-                            if stderr_tail.is_empty() {
-                                format!("pi exited with {status}")
-                            } else {
-                                last_line(&stderr_tail)
-                            }
-                        }),
-                ),
-                usage,
-                native_id: None,
-            });
+            if shutdown_assertion {
+                eprintln!(
+                    "anvil: ignoring Windows libuv async shutdown assertion after settled turn: {}",
+                    last_line(&stderr_tail)
+                );
+            } else {
+                return Ok(RunOutcome {
+                    status: RunStatus::Failed,
+                    text,
+                    // The exit code alone says nothing actionable; the provider's own
+                    // message is what the page can show.
+                    error: Some(
+                        provider_error
+                            .clone()
+                            .or_else(|| retry_error.clone())
+                            .unwrap_or_else(|| {
+                                if stderr_tail.is_empty() {
+                                    format!("pi exited with {status}")
+                                } else {
+                                    last_line(&stderr_tail)
+                                }
+                            }),
+                    ),
+                    usage,
+                    native_id: None,
+                });
+            }
         }
         if let Some(error) = provider_error {
             return Ok(RunOutcome {
@@ -1501,6 +1641,31 @@ fn synthetic_exit() -> std::process::ExitStatus {
         use std::os::windows::process::ExitStatusExt;
         std::process::ExitStatus::from_raw(1)
     }
+}
+
+/// Recognize Node/libuv's Windows async-handle teardown assertion without
+/// matching unrelated stderr, crashes or provider errors.
+fn is_libuv_windows_async_shutdown_assertion(stderr: &str) -> bool {
+    stderr.contains("UV_HANDLE_CLOSING")
+        && (stderr.contains(r"src\win\async.c") || stderr.contains("src/win/async.c"))
+}
+
+/// Whether a non-zero Pi exit is only the Windows libuv async teardown
+/// assertion after an otherwise successful settled turn.
+fn should_ignore_libuv_shutdown_assertion(
+    settled: bool,
+    has_failure: bool,
+    has_provider_error: bool,
+    has_retry_error: bool,
+    text: &str,
+    stderr: &str,
+) -> bool {
+    settled
+        && !has_failure
+        && !has_provider_error
+        && !has_retry_error
+        && !text.trim().is_empty()
+        && is_libuv_windows_async_shutdown_assertion(stderr)
 }
 
 /// The last non-empty line of a diagnostics tail: that is the message that
@@ -2908,12 +3073,19 @@ mod tests {
         assert!(!message.contains("sk-live-secretvalue123"), "{message}");
     }
 
-    #[cfg(unix)]
     fn scripted_pi(
         name: &str,
         lines: &[&str],
     ) -> (PiAdapter, SessionContext, OpenedSession, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
+        scripted_pi_with(name, lines, "", 0)
+    }
+
+    fn scripted_pi_with(
+        name: &str,
+        lines: &[&str],
+        stderr: &str,
+        exit_code: i32,
+    ) -> (PiAdapter, SessionContext, OpenedSession, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "anvil-pi-fake-{name}-{}-{}",
             std::process::id(),
@@ -2922,23 +3094,47 @@ mod tests {
         let state_dir = root.join("state");
         let cwd = state_dir.join("sess-1");
         std::fs::create_dir_all(&cwd).expect("session dir");
-        let script = root.join("pi-fake.sh");
-        let mut body = String::from("#!/bin/sh\nread line\ncat <<'PI_EVENTS'\n");
+        let mut events = String::new();
         for line in lines {
-            body.push_str(line);
-            body.push('\n');
+            events.push_str(line);
+            events.push('\n');
         }
-        body.push_str("PI_EVENTS\nexit 0\n");
-        std::fs::write(&script, body).expect("write fake pi");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake pi");
+        let events_path = root.join("events.txt");
+        let stderr_path = root.join("stderr.txt");
+        std::fs::write(&events_path, events).expect("write fake events");
+        std::fs::write(&stderr_path, stderr).expect("write fake stderr");
+        #[cfg(windows)]
+        let script = {
+            let script = root.join("pi-fake.cmd");
+            let body = format!(
+                "@echo off\r\nset /p line=\r\ntype \"%~dp0events.txt\"\r\nif exist \"%~dp0stderr.txt\" type \"%~dp0stderr.txt\" 1>&2\r\nexit /b {exit_code}\r\n"
+            );
+            std::fs::write(&script, body).expect("write fake pi");
+            script
+        };
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = root.join("pi-fake.sh");
+            let body = format!(
+                "#!/bin/sh\nread line\ncat '{}'\nif [ -s '{}' ]; then cat '{}' >&2; fi\nexit {}\n",
+                events_path.display(),
+                stderr_path.display(),
+                stderr_path.display(),
+                exit_code
+            );
+            std::fs::write(&script, body).expect("write fake pi");
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake pi");
+            script
+        };
         let adapter = PiAdapter::new(Some(script));
         let context = SessionContext {
             state_dir,
             run_timeout: Some(Duration::from_secs(15)),
         };
         let opened = OpenedSession {
-            runtime_id: ID.to_string(),
+            runtime_id: ID.into(),
             native_id: "sess-1".into(),
             cwd: cwd.to_string_lossy().into_owned(),
             ..OpenedSession::default()
@@ -2946,9 +3142,13 @@ mod tests {
         (adapter, context, opened, root)
     }
 
-    #[cfg(unix)]
-    fn run_scripted_pi(name: &str, lines: &[&str]) -> (RunOutcome, Vec<AdapterEvent>) {
-        let (adapter, context, opened, root) = scripted_pi(name, lines);
+    fn run_scripted_pi_with(
+        name: &str,
+        lines: &[&str],
+        stderr: &str,
+        exit_code: i32,
+    ) -> (RunOutcome, Vec<AdapterEvent>) {
+        let (adapter, context, opened, root) = scripted_pi_with(name, lines, stderr, exit_code);
         let turn = Turn::text("hi");
         let cancel = Cancel::new();
         let mut captured = Vec::new();
@@ -2962,7 +3162,10 @@ mod tests {
         (outcome, captured)
     }
 
-    #[cfg(unix)]
+    fn run_scripted_pi(name: &str, lines: &[&str]) -> (RunOutcome, Vec<AdapterEvent>) {
+        run_scripted_pi_with(name, lines, "", 0)
+    }
+
     #[test]
     fn a_final_provider_error_fails_the_turn_even_when_pi_exits_zero() {
         let lines = [
@@ -2990,7 +3193,6 @@ mod tests {
         assert_eq!(retries[1].payload["finalError"], "429 Too Many Requests: retry later");
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_successful_retry_returns_completed_with_the_final_text() {
         let lines = [
@@ -3016,7 +3218,6 @@ mod tests {
         assert_eq!(retry_end.payload["success"], true);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_final_error_without_its_own_message_uses_the_retry_reason() {
         let lines = [
@@ -3030,7 +3231,6 @@ mod tests {
         assert_eq!(outcome.error.as_deref(), Some("503 service unavailable"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_truncated_turn_still_completes() {
         let lines = [
@@ -3046,6 +3246,141 @@ mod tests {
             .find(|event| event.kind == EventKind::MessageCompleted)
             .expect("message completed");
         assert_eq!(done.payload["stopReason"], "length");
+    }
+
+    #[test]
+    fn libuv_shutdown_assertion_after_settled_text_keeps_completed() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"已安排"}],"stopReason":"stop"}}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let stderr = r"Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c, line 94";
+        let (outcome, captured) =
+            run_scripted_pi_with("libuv-settled", &lines, stderr, 1);
+        assert_eq!(outcome.status, RunStatus::Completed, "{outcome:?}");
+        assert_eq!(outcome.text, "已安排");
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        assert!(
+            captured
+                .iter()
+                .any(|event| event.kind == EventKind::MessageCompleted),
+            "completed message event must remain"
+        );
+    }
+
+    #[test]
+    fn libuv_shutdown_assertion_requires_settled_turn() {
+        let stderr = r"Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c, line 94";
+        assert!(!should_ignore_libuv_shutdown_assertion(
+            false,
+            false,
+            false,
+            false,
+            "已安排",
+            stderr
+        ));
+        assert!(should_ignore_libuv_shutdown_assertion(
+            true,
+            false,
+            false,
+            false,
+            "已安排",
+            stderr
+        ));
+        // A failure event, provider error or retry error vetoes the tolerance.
+        assert!(!should_ignore_libuv_shutdown_assertion(
+            true,
+            true,
+            false,
+            false,
+            "已安排",
+            stderr
+        ));
+        assert!(!should_ignore_libuv_shutdown_assertion(
+            true,
+            false,
+            true,
+            false,
+            "已安排",
+            stderr
+        ));
+        assert!(!should_ignore_libuv_shutdown_assertion(
+            true,
+            false,
+            false,
+            true,
+            "已安排",
+            stderr
+        ));
+        // A settled turn with no final text is never tolerated.
+        assert!(!should_ignore_libuv_shutdown_assertion(
+            true, false, false, false, "   ", stderr
+        ));
+    }
+
+    #[test]
+    fn libuv_shutdown_assertion_requires_the_exact_windows_assertion() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"已安排"}],"stopReason":"stop"}}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        for (name, stderr) in [
+            ("libuv-other-stderr", "Error: provider process crashed"),
+            (
+                "libuv-missing-path",
+                "Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src/unix/core.c, line 1",
+            ),
+            (
+                "libuv-missing-closing",
+                r"Assertion failed: something else, file src\win\async.c, line 94",
+            ),
+        ] {
+            let (outcome, _captured) =
+                run_scripted_pi_with(name, &lines, stderr, 1);
+            assert_eq!(outcome.status, RunStatus::Failed, "{name}: {outcome:?}");
+            assert!(
+                outcome.error.is_some(),
+                "{name}: exit failure must remain visible"
+            );
+        }
+    }
+
+    #[test]
+    fn libuv_shutdown_assertion_requires_final_text() {
+        let lines = [r#"{"type":"agent_settled"}"#];
+        let stderr = r"Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c, line 94";
+        let (outcome, _captured) =
+            run_scripted_pi_with("libuv-empty", &lines, stderr, 1);
+        assert_eq!(outcome.status, RunStatus::Failed, "{outcome:?}");
+        assert!(outcome.text.trim().is_empty(), "{:?}", outcome.text);
+        assert!(outcome.error.is_some(), "{:?}", outcome.error);
+    }
+
+    #[test]
+    fn libuv_shutdown_assertion_never_hides_provider_error() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 Too Many Requests: retry later"}}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let stderr = r"Assertion failed: !(handle->flags & UV_HANDLE_CLOSING), file src\win\async.c, line 94";
+        let (outcome, _captured) =
+            run_scripted_pi_with("libuv-provider-error", &lines, stderr, 1);
+        assert_eq!(outcome.status, RunStatus::Failed, "{outcome:?}");
+        let error = outcome.error.unwrap_or_default();
+        assert!(error.contains("429 Too Many Requests"), "{error}");
+        assert!(!error.contains("UV_HANDLE_CLOSING"), "{error}");
+    }
+
+    #[test]
+    fn plain_completion_without_assertion_still_completes() {
+        let lines = [
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"normal answer"}],"stopReason":"stop"}}"#,
+            r#"{"type":"agent_settled"}"#,
+        ];
+        let (outcome, _captured) = run_scripted_pi("plain-complete", &lines);
+        assert_eq!(outcome.status, RunStatus::Completed, "{outcome:?}");
+        assert_eq!(outcome.text, "normal answer");
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
     }
 
     #[test]
@@ -4096,6 +4431,37 @@ mod tests {
         let command = prompt_command("turn-1", "hello", &[]);
         assert_eq!(command["message"], "hello");
         assert!(command.get("images").is_none());
+    }
+
+    #[test]
+    fn legacy_command_rewrites_a_persisted_native_roster_back_to_sync_subagent() {
+        let native = crate::subagents::native_roster("auto", 3);
+        let opened = OpenedSession {
+            append_system_prompt: format!("# Notes\n\n{native}\n## Other\nkeep"),
+            ..Default::default()
+        };
+        let args = argv(opened, true, &[]);
+        let append = args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .and_then(|index| args.get(index + 1))
+            .expect("append prompt");
+        assert!(append.contains("# Notes"), "{append}");
+        assert!(append.contains("## Other\nkeep"), "{append}");
+        assert!(append.contains("`subagent`"), "{append}");
+        assert!(append.contains("同步等待结果"), "{append}");
+        assert!(append.contains("`reviewer` —"), "{append}");
+        assert!(!append.contains("async: true"), "{append}");
+        assert!(!append.contains("async: false"), "{append}");
+        assert!(!append.contains("asyncByDefault"), "{append}");
+        assert!(!append.contains("boundedFanout"), "{append}");
+        assert!(!append.contains("background_worker"), "{append}");
+        assert!(!append.contains("async 能力"), "{append}");
+
+        // Ordinary append text and legacy blocks stay byte-for-byte unchanged.
+        assert_eq!(rewrite_native_roster_for_legacy("历史结论摘要"), "历史结论摘要");
+        let legacy = "## 子 agent（委派）\n\n- `scout` — Fast recon\n- 同时最多并行 2 个子任务。";
+        assert_eq!(rewrite_native_roster_for_legacy(legacy), legacy);
     }
 
     #[test]

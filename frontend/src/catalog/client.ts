@@ -737,6 +737,8 @@ export type CatalogStatus = (typeof CATALOG_STATUS)[number]
  */
 export interface PiSubagentStatus {
   installed: boolean
+  /** Native bundled pi-subagents is active; the legacy example is not required. */
+  native?: boolean
   agentDir: string
   extensionDir: string
   source?: string

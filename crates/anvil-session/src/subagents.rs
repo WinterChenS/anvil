@@ -322,6 +322,106 @@ pub fn sync(dir: &Path, declared: &[DeclaredAgent]) -> Result<SyncReport> {
 /// Empty when there is nothing to delegate to, or when the agent's policy is
 /// `never` — in that case the caller also drops `subagent` from the allowlist, so
 /// a roster would describe a tool the model does not have.
+/// Delegation block for the bundled native `pi-subagents 0.91.0` runtime.
+///
+/// Native execution uses Pi's own `subagent` tool under the host config
+/// `asyncByDefault: false` / `forceTopLevelAsync: false`: omitting `async` does
+/// not mean background async, so the prompt tells the model to pass
+/// `async: true` explicitly for background runs and `async: false` when it
+/// needs the result now. `boundedFanout` is off by default, so parallel/chain
+/// composites are refused unless the host enables that capability; the roster
+/// therefore only promises single-agent launches. The legacy host-owned
+/// `background_worker` tool is neither loaded nor mentioned. Only roles allowed
+/// by the host capability ceiling are listed; anything else would be refused
+/// before launch.
+#[must_use]
+pub fn native_roster(policy: &str, concurrency: u32) -> String {
+    const NATIVE_ROLES: [(&str, &str); 3] = [
+        (
+            "reviewer",
+            "Code review specialist for quality and security analysis",
+        ),
+        (
+            "scout",
+            "Fast codebase recon that returns compressed context for handoff to other agents",
+        ),
+        (
+            "worker",
+            "General-purpose subagent with full capabilities, isolated context",
+        ),
+    ];
+    if policy == "never" {
+        return String::new();
+    }
+    let mut out = String::from("## 子 agent（委派）\n\n");
+    out.push_str(
+        "下面这些子 agent 可以直接用 `subagent` 工具调用：`agent` 填左边的名字，`task` 写要它做的事。每个子 agent 是独立进程、独立上下文，适合边界清楚、能独立完成、结论能压缩成一段话的活。\n\n",
+    );
+    for (name, description) in NATIVE_ROLES {
+        out.push_str(&format!("- `{name}` — {description}\n"));
+    }
+    out.push_str("\n规则：\n");
+    out.push_str("- 先判断值不值得委派：一句话能做完、或者需要你手上已有上下文的事，自己做更快。\n");
+    out.push_str(
+        "- 只有名字和任务真的对得上才用。上面没有合适的就自己做，不要硬套一个名字，也不要编名字——编出来的名字会直接失败。\n",
+    );
+    if policy == "explicit" {
+        out.push_str("- 用户没有点名某个子 agent 时不要委派：自己完成。\n");
+    }
+    if concurrency > 0 {
+        out.push_str(&format!("- 同时最多并行 {concurrency} 个子任务。\n"));
+    }
+    out.push_str(
+        "- 调用 `subagent` 时显式指定执行方式：需要在后台运行时必须显式传 `async: true`（完成后的通知与唤醒由宿主处理）；省略 `async` 不能假定会在后台异步执行，当前配置 `asyncByDefault: false` 不会自动转后台。不要使用 `background_worker`。\n",
+    );
+    out.push_str(
+        "- 答案现在就要用、必须拿到结果才能继续时，显式传 `async: false` 同步等待；也可以查询 `subagent_status` 或等待 `subagent_wait`。\n",
+    );
+    out.push_str(
+        "- 当前策略默认只支持单个 agent 调用（一个 `agent` + 一个 `task`）：并行多个子任务或链式步骤属于复合运行，默认被拒绝（`boundedFanout` 默认关闭）。只有宿主显式开启 `boundedFanout` 能力后才可能执行组合；否则不要发起并行或链式调用，也不要传 `async: false` 去尝试执行组合。不要为同一个任务重复启动子 agent。\n",
+    );
+    out
+}
+
+/// Replace the legacy delegation block in an existing session's stored append
+/// prompt with the native `subagent` block.
+#[must_use]
+pub fn rewrite_legacy_roster_for_native(append: &str) -> String {
+    const HEADER: &str = "## 子 agent（委派）";
+    let Some(start) = append.find(HEADER) else {
+        return append.to_string();
+    };
+    let rest = &append[start..];
+    let end = rest.find("\n## ").map_or(append.len(), |offset| start + offset);
+    let block = &append[start..end];
+    if !block.contains("`background_worker`")
+        && !block.contains("`live-assistance`")
+        && !block.contains("`planner`")
+    {
+        return append.to_string();
+    }
+    let concurrency = block
+        .lines()
+        .find_map(|line| {
+            line.split("同时最多并行 ")
+                .nth(1)
+                .and_then(|tail| tail.split_whitespace().next())
+                .and_then(|value| value.parse::<u32>().ok())
+        })
+        .unwrap_or(4);
+    let policy = if block.contains("用户没有点名某个子 agent 时不要委派") {
+        "explicit"
+    } else {
+        "auto"
+    };
+    let replacement = native_roster(policy, concurrency);
+    let mut out = String::with_capacity(append.len() + replacement.len());
+    out.push_str(&append[..start]);
+    out.push_str(&replacement);
+    out.push_str(&append[end..]);
+    out
+}
+
 #[must_use]
 pub fn roster(dir: &Path, policy: &str, concurrency: u32) -> String {
     if policy == "never" {
@@ -348,20 +448,6 @@ pub fn roster(dir: &Path, policy: &str, concurrency: u32) -> String {
     }
     if concurrency > 0 {
         out.push_str(&format!("- 同时最多并行 {concurrency} 个子任务。\n"));
-    }
-    // The background tool only exists when Anvil installed its extension next
-    // to `subagent`; promising a tool that is not loaded is worse than silence.
-    let background = dir
-        .parent()
-        .map(|agent| agent.join("extensions").join("anvil-background").join("index.ts"))
-        .is_some_and(|path| path.is_file());
-    if background {
-        out.push_str(
-            "- 活儿长、跑起来要几分钟，而且你不需要中途看结果时，改用 `background_worker`（参数相同：`agent` + `task`）。它会立刻返回，本轮可以正常结束，用户还能继续跟你说话；worker 完成后，它的报告会作为新一轮自动送回来。\n",
-        );
-        out.push_str(
-            "- 反过来，答案现在就要用、必须拿到结果才能继续，就用 `subagent` 同步等它。不要为了同一个任务同时用两个工具。\n",
-        );
     }
     out
 }
@@ -1067,6 +1153,29 @@ pub fn text_signals_stop(text: &str) -> bool {
         || lower.contains("interrupted")
 }
 
+fn explicit_item_error(item: &Value) -> Option<String> {
+    item.get("error")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("errorMessage").and_then(Value::as_str))
+        .map(str::to_string)
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn explicit_item_stderr(item: &Value) -> Option<String> {
+    item.get("stderr")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|text| !text.trim().is_empty())
+}
+
+fn raw_status_signals_timeout(raw_status: &str) -> bool {
+    let lower = raw_status.trim().to_ascii_lowercase();
+    lower.contains("timeout")
+        || lower.contains("timed_out")
+        || lower.contains("timed out")
+        || lower.contains("deadline_exceeded")
+}
+
 #[must_use]
 pub fn status_from_text(status: &str) -> &'static str {
     let lower = status.trim().to_ascii_lowercase();
@@ -1221,9 +1330,14 @@ pub fn normalize_tool_outcome(record: &Value) -> Option<NormalizedToolOutcome> {
         .or_else(|| record.get("details"))
     else {
         if kind == "end" && (is_error || !content_text.trim().is_empty()) {
-            outcome.timed_out = text_signals_timeout(&content_text);
-            outcome.cancelled = text_signals_stop(&content_text);
-            outcome.stopped = outcome.cancelled;
+            // Without details there is no completion status; only an explicit
+            // tool error may turn its text into timeout/stop state. A successful
+            // final answer that happens to mention these words stays success.
+            if is_error {
+                outcome.timed_out = text_signals_timeout(&content_text);
+                outcome.cancelled = text_signals_stop(&content_text);
+                outcome.stopped = outcome.cancelled;
+            }
             outcome.identity.tool_call_id =
                 valid_run_id(record.get("toolCallId").and_then(Value::as_str));
             outcome.identity.run_id = extract_run_id_from_text(&content_text);
@@ -1310,8 +1424,6 @@ pub fn normalize_tool_outcome(record: &Value) -> Option<NormalizedToolOutcome> {
         }
     }
 
-    outcome.timed_out = text_signals_timeout(&content_text);
-    outcome.cancelled = text_signals_stop(&content_text);
     let mut any_result = false;
     if let Some(results) = details.get("results").and_then(Value::as_array) {
         for (index, item) in results.iter().enumerate() {
@@ -1330,27 +1442,64 @@ pub fn normalize_tool_outcome(record: &Value) -> Option<NormalizedToolOutcome> {
                 .or_else(|| item.pointer("/progress/status").and_then(Value::as_str))
                 .unwrap_or("")
                 .to_string();
-            let item_error = item
-                .get("error")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("errorMessage").and_then(Value::as_str))
-                .or_else(|| item.get("stderr").and_then(Value::as_str))
-                .map(str::to_string)
-                .filter(|text| !text.trim().is_empty());
-            let raw_lower = raw_status.to_ascii_lowercase();
-            let item_timed_out = item.get("timedOut").and_then(Value::as_bool) == Some(true)
-                || item.get("timed_out").and_then(Value::as_bool) == Some(true)
-                || raw_lower.contains("timeout")
-                || raw_lower.contains("timed_out")
-                || raw_lower.contains("timed out")
-                || item.get("error").and_then(Value::as_str).is_some_and(text_signals_timeout)
-                || item_error.as_deref().is_some_and(text_signals_timeout)
-                || item.get("output").and_then(Value::as_str).is_some_and(text_signals_timeout);
-            let item_stopped = item.get("stopped").and_then(Value::as_bool) == Some(true)
+            let status_kind = status_from_text(&raw_status);
+            let explicit_error = explicit_item_error(item);
+            let stderr_text = explicit_item_stderr(item);
+            let explicit_success = item.get("success").and_then(Value::as_bool);
+            let item_is_error = item.get("isError").and_then(Value::as_bool) == Some(true);
+            let explicit_timeout = item.get("timedOut").and_then(Value::as_bool) == Some(true)
+                || item.get("timed_out").and_then(Value::as_bool) == Some(true);
+            let explicit_stop = item.get("stopped").and_then(Value::as_bool) == Some(true)
                 || item.get("cancelled").and_then(Value::as_bool) == Some(true)
                 || item.get("canceled").and_then(Value::as_bool) == Some(true)
-                || item.get("interrupted").and_then(Value::as_bool) == Some(true)
-                || status_from_text(&raw_status) == "interrupted";
+                || item.get("interrupted").and_then(Value::as_bool) == Some(true);
+            let status_timeout = raw_status_signals_timeout(&raw_status);
+            let status_stopped = status_kind == "interrupted";
+            let explicit_error_timeout = explicit_error.as_deref().is_some_and(text_signals_timeout);
+            let explicit_error_stop = explicit_error.as_deref().is_some_and(text_signals_stop);
+
+            let exit_ok = child.exit_code.map(|code| code == 0);
+            let legacy_ok = if !raw_status.trim().is_empty() {
+                status_kind == "completed"
+                    && child.exit_code.is_none_or(|code| code == 0)
+                    && explicit_error.is_none()
+                    && !is_error
+                    && !item_is_error
+            } else {
+                child.exit_code.unwrap_or(1) == 0
+                    && explicit_error.is_none()
+                    && !is_error
+                    && !item_is_error
+            };
+            let new_ok = if is_error || item_is_error {
+                false
+            } else if let Some(success) = explicit_success {
+                success
+            } else if let Some(exit_ok) = exit_ok {
+                exit_ok && explicit_error.is_none() && status_kind != "failed"
+            } else {
+                status_kind == "completed" && explicit_error.is_none()
+            };
+            let base_ok = if outcome.legacy { legacy_ok } else { new_ok };
+
+            // stderr is a diagnostic, never a success/failure signal on its own:
+            // anvil-shell always prints an info line there. Only a genuinely
+            // failed (non-stopped) result may fall back to it as error text, and
+            // stderr wording never drives timed_out/stopped state — those come
+            // only from explicit flags, raw status, or an explicit error field.
+            let explicitly_stopped = !explicit_timeout
+                && !status_timeout
+                && !explicit_error_timeout
+                && (explicit_stop || status_stopped || explicit_error_stop);
+            let fallback_error = if !base_ok && !explicitly_stopped && explicit_error.is_none() {
+                stderr_text
+            } else {
+                None
+            };
+            let item_timed_out =
+                explicit_timeout || status_timeout || explicit_error_timeout;
+            let item_stopped = !item_timed_out && explicitly_stopped;
+
             if item_timed_out {
                 child.status = "failed".to_string();
                 child.status_reason = Some("timed_out".to_string());
@@ -1359,48 +1508,35 @@ pub fn normalize_tool_outcome(record: &Value) -> Option<NormalizedToolOutcome> {
                 child.status = "interrupted".to_string();
                 child.status_reason = Some("stopped".to_string());
                 outcome.cancelled = true;
-            } else if outcome.legacy {
-                let exit = child.exit_code.unwrap_or(1);
-                let message = item_error.clone().unwrap_or_default();
-                let ok = exit == 0 && message.is_empty() && !is_error;
-                child.status = if ok { "completed" } else { "failed" }.to_string();
-                child.status_reason = Some(if ok { "completed" } else { "failed" }.to_string());
-                child.error = item_error;
+            } else if base_ok {
+                child.status = "completed".to_string();
+                child.status_reason = Some("completed".to_string());
+            } else if status_kind == "running"
+                || (raw_status.trim().is_empty()
+                    && kind == "update"
+                    && explicit_success.is_none()
+                    && child.exit_code.is_none())
+            {
+                child.status = "running".to_string();
+                child.status_reason = Some("running".to_string());
             } else {
-                let explicit_success = item.get("success").and_then(Value::as_bool);
-                let status_ok = status_from_text(&raw_status) == "completed";
-                let status_failed = status_from_text(&raw_status) == "failed";
-                let exit_ok = child.exit_code.map(|code| code == 0);
-                let ok = if is_error {
-                    false
-                } else if let Some(success) = explicit_success {
-                    success
-                } else if let Some(exit_ok) = exit_ok {
-                    exit_ok && item_error.is_none() && !status_failed
-                } else {
-                    status_ok && item_error.is_none()
-                };
-                if ok {
-                    child.status = "completed".to_string();
-                    child.status_reason = Some("completed".to_string());
-                } else if status_from_text(&raw_status) == "running"
-                    || (raw_status.is_empty()
-                        && kind == "update"
-                        && explicit_success.is_none()
-                        && child.exit_code.is_none())
+                let status_failed = status_kind == "failed";
+                child.status = "failed".to_string();
+                child.status_reason = Some(if status_failed
+                    || explicit_error.is_some()
+                    || is_error
+                    || item_is_error
                 {
-                    child.status = "running".to_string();
-                    child.status_reason = Some("running".to_string());
+                    "failed".to_string()
                 } else {
-                    child.status = "failed".to_string();
-                    child.status_reason = Some(if status_failed || item_error.is_some() || is_error {
-                        "failed".to_string()
-                    } else {
-                        "incomplete".to_string()
-                    });
-                }
-                child.error = item_error;
+                    "incomplete".to_string()
+                });
             }
+            child.error = if matches!(child.status.as_str(), "completed" | "running") {
+                None
+            } else {
+                explicit_error.or(fallback_error)
+            };
             if let Some(raw) = item.get("requestedModel").and_then(Value::as_str) {
                 let (value, suffix) = model_value_from_raw(raw, SOURCE_UPSTREAM_REQUESTED);
                 child.requested_model = Some(value);
@@ -1474,6 +1610,25 @@ pub fn normalize_tool_outcome(record: &Value) -> Option<NormalizedToolOutcome> {
                 .and_then(|list| list.get(index));
             child.progress = normalize_child_progress(item, fallback_progress);
             outcome.children.push(child);
+        }
+    }
+    // The tool result text is the child's final answer on success. Only scan it
+    // for timeout/stop wording when the tool errored or every reported child
+    // failed/interrupted; completed output must never flip the run state.
+    let any_completed = outcome
+        .children
+        .iter()
+        .any(|child| child.status == "completed");
+    let any_failed = outcome
+        .children
+        .iter()
+        .any(|child| child.status == "failed" || child.status == "interrupted");
+    if is_error || (any_failed && !any_completed) {
+        if text_signals_timeout(&content_text) {
+            outcome.timed_out = true;
+        }
+        if text_signals_stop(&content_text) {
+            outcome.cancelled = true;
         }
     }
     if !any_result && kind == "end" {
@@ -3103,6 +3258,42 @@ mod tests {
     }
 
     #[test]
+    fn native_roster_uses_pi_subagents_sync_and_async_not_background_worker() {
+        let text = native_roster("auto", 2);
+        assert!(text.contains("`subagent`"), "{text}");
+        assert!(text.contains("async: true"), "{text}");
+        assert!(text.contains("async: false"), "{text}");
+        assert!(text.contains("asyncByDefault: false"), "{text}");
+        assert!(text.contains("boundedFanout"), "{text}");
+        assert!(text.contains("只支持单个 agent"), "{text}");
+        assert!(!text.contains("默认在后台异步运行"), "{text}");
+        assert!(!text.contains("单个 agent 默认"), "{text}");
+        assert!(!text.contains("显式传 `async: false` 同步执行"), "{text}");
+        assert!(text.contains("同时最多并行 2 个子任务"), "{text}");
+        assert!(text.contains("`scout`") && text.contains("`reviewer`") && text.contains("`worker`"));
+        assert!(native_roster("never", 2).is_empty());
+        assert!(native_roster("explicit", 2).contains("用户没有点名某个子 agent 时不要委派"));
+    }
+
+    #[test]
+    fn legacy_stored_roster_is_rewritten_to_point_at_official_subagent() {
+        let stored = "# Notes\n\n## 子 agent（委派）\n\n- `custom` — old\n- 同时最多并行 6 个子任务。\n+ 用户没有点名某个子 agent 时不要委派：自己完成。\n- 改用 `background_worker`。\n\n## 其他\nkeep me";
+        let rewritten = rewrite_legacy_roster_for_native(stored);
+        assert!(rewritten.contains("# Notes"), "{rewritten}");
+        assert!(rewritten.contains("## 其他\nkeep me"), "{rewritten}");
+        assert!(rewritten.contains("`subagent`"), "{rewritten}");
+        assert!(rewritten.contains("async: false"), "{rewritten}");
+        assert!(rewritten.contains("同时最多并行 6 个子任务"), "{rewritten}");
+        assert!(rewritten.contains("用户没有点名某个子 agent 时不要委派"), "{rewritten}");
+        assert!(!rewritten.contains("改用 `background_worker`"), "{rewritten}");
+        assert!(rewritten.contains("不要使用 `background_worker`"), "{rewritten}");
+        assert!(!rewritten.contains("`custom`"), "{rewritten}");
+        // Already-native blocks are left byte-for-byte alone.
+        let native = native_roster("auto", 4);
+        assert_eq!(rewrite_legacy_roster_for_native(&native), native);
+    }
+
+    #[test]
     fn front_matter_without_name_or_description_is_not_an_agent() {
         let dir = scratch("broken");
         std::fs::write(dir.join("a.md"), "---\nname: only\n---\n\nbody\n").expect("a");
@@ -3466,6 +3657,222 @@ mod native_tests {
         .expect("receipt");
         assert!(receipt.is_receipt_only);
         assert_eq!(receipt.mode, Some(NormalizedMode::Async));
+    }
+
+    #[test]
+    fn legacy_completed_ignores_stderr_info_and_keywords_in_output() {
+        let record = serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_legacy_ok",
+            "toolName": "subagent",
+            "isError": false,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": "The timeout, cancelled, stopped and aborted branches are handled."
+                }],
+                "details": {
+                    "results": [{
+                        "agent": "scout",
+                        "status": "completed",
+                        "exitCode": 0,
+                        "stderr": "[anvil-shell] Shell: Git Bash (bash syntax). The bash tool runs POSIX shell commands.",
+                        "output": "timeout cancelled stopped aborted",
+                        "messages": [{
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "timeout cancelled stopped aborted"}]
+                        }]
+                    }]
+                }
+            }
+        });
+        let outcome = normalize_tool_outcome(&record).expect("legacy completed outcome");
+        assert!(outcome.legacy);
+        let child = &outcome.children[0];
+        assert_eq!(child.status, "completed");
+        assert_eq!(child.status_reason.as_deref(), Some("completed"));
+        assert_eq!(child.error, None);
+        assert!(!outcome.timed_out);
+        assert!(!outcome.cancelled);
+        assert!(!outcome.stopped);
+        assert!(!outcome.interrupted);
+    }
+
+    #[test]
+    fn legacy_failed_keeps_error_message_and_aborted_maps_interrupted() {
+        let failed = normalize_tool_outcome(&serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_legacy_fail",
+            "toolName": "subagent",
+            "isError": false,
+            "result": {
+                "content": [{"type": "text", "text": "failed"}],
+                "details": {
+                    "results": [{
+                        "agent": "worker",
+                        "status": "failed",
+                        "exitCode": 1,
+                        "stderr": "[anvil-shell] Shell: Git Bash (bash syntax).",
+                        "errorMessage": "model quota exhausted"
+                    }]
+                }
+            }
+        }))
+        .expect("legacy failed outcome");
+        assert!(failed.legacy);
+        assert_eq!(failed.children[0].status, "failed");
+        assert_eq!(failed.children[0].status_reason.as_deref(), Some("failed"));
+        assert_eq!(failed.children[0].error.as_deref(), Some("model quota exhausted"));
+        assert!(!failed.timed_out);
+        assert!(!failed.cancelled);
+
+        // A real failure with no explicit error may use stderr as diagnostics.
+        let failed_stderr = normalize_tool_outcome(&serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_legacy_fail_stderr",
+            "toolName": "subagent",
+            "result": { "details": { "results": [{
+                "agent": "worker",
+                "status": "failed",
+                "exitCode": 1,
+                "stderr": "[anvil-shell] Shell: Git Bash (bash syntax)."
+            }] } }
+        }))
+        .expect("legacy failed with stderr");
+        assert_eq!(failed_stderr.children[0].status, "failed");
+        assert_eq!(
+            failed_stderr.children[0].error.as_deref(),
+            Some("[anvil-shell] Shell: Git Bash (bash syntax).")
+        );
+
+        let aborted = normalize_tool_outcome(&serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_legacy_aborted",
+            "toolName": "subagent",
+            "result": { "details": { "results": [{
+                "agent": "scout",
+                "status": "aborted",
+                "exitCode": 0,
+                "stderr": "[anvil-shell] Shell: Git Bash (bash syntax).",
+                "errorMessage": "Subagent was aborted before starting"
+            }] } }
+        }))
+        .expect("legacy aborted outcome");
+        assert!(aborted.legacy);
+        assert_eq!(aborted.children[0].status, "interrupted");
+        assert_eq!(aborted.children[0].status_reason.as_deref(), Some("stopped"));
+        assert_eq!(
+            aborted.children[0].error.as_deref(),
+            Some("Subagent was aborted before starting")
+        );
+        assert!(aborted.cancelled || aborted.stopped || aborted.interrupted);
+        assert!(!aborted.timed_out);
+    }
+
+    #[test]
+    fn failed_stderr_timeout_and_stop_wording_stays_error_text_not_state() {
+        let legacy = normalize_tool_outcome(&serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_legacy_fail_stderr_words",
+            "toolName": "subagent",
+            "isError": false,
+            "result": {
+                "content": [{"type": "text", "text": "failed"}],
+                "details": {
+                    "results": [{
+                        "agent": "worker",
+                        "status": "failed",
+                        "exitCode": 1,
+                        "stderr": "note: timeout exceeded and cancelled/stopped earlier"
+                    }]
+                }
+            }
+        }))
+        .expect("legacy failed with stderr wording");
+        assert!(legacy.legacy);
+        let child = &legacy.children[0];
+        assert_eq!(child.status, "failed", "{child:?}");
+        assert_eq!(child.status_reason.as_deref(), Some("failed"));
+        assert_eq!(
+            child.error.as_deref(),
+            Some("note: timeout exceeded and cancelled/stopped earlier")
+        );
+        assert!(!legacy.timed_out);
+        assert!(!legacy.cancelled);
+        assert!(!legacy.stopped);
+        assert!(!legacy.interrupted);
+
+        let new_shape = normalize_tool_outcome(&serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_new_fail_stderr_words",
+            "toolName": "subagent",
+            "isError": false,
+            "result": {
+                "content": [{"type": "text", "text": "failed"}],
+                "details": {
+                    "mode": "single",
+                    "runId": "00000000-0000-4000-8000-000000000098",
+                    "results": [{
+                        "agent": "worker",
+                        "status": "failed",
+                        "exitCode": 1,
+                        "stderr": "warning: no deadline set; timed out/stopped wording only"
+                    }]
+                }
+            }
+        }))
+        .expect("new shape failed with stderr wording");
+        assert!(!new_shape.legacy);
+        let child = &new_shape.children[0];
+        assert_eq!(child.status, "failed", "{child:?}");
+        assert_eq!(child.status_reason.as_deref(), Some("failed"));
+        assert_eq!(
+            child.error.as_deref(),
+            Some("warning: no deadline set; timed out/stopped wording only")
+        );
+        assert!(!new_shape.timed_out);
+        assert!(!new_shape.cancelled);
+        assert!(!new_shape.stopped);
+        assert!(!new_shape.interrupted);
+    }
+
+    #[test]
+    fn new_shape_completed_answer_keywords_do_not_mark_timeout_or_cancel() {
+        let outcome = normalize_tool_outcome(&serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_new_ok",
+            "toolName": "subagent",
+            "isError": false,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": "The timeout, cancelled, stopped and aborted paths were reviewed."
+                }],
+                "details": {
+                    "mode": "single",
+                    "runId": "00000000-0000-4000-8000-000000000099",
+                    "results": [{
+                        "agent": "scout",
+                        "status": "completed",
+                        "success": true,
+                        "exitCode": 0,
+                        "stderr": "[anvil-shell] Shell: Git Bash (bash syntax). timeout warning: no deadline set",
+                        "finalOutput": "timeout cancelled stopped aborted",
+                        "output": "timeout cancelled stopped aborted"
+                    }]
+                }
+            }
+        }))
+        .expect("new shape completed outcome");
+        assert!(!outcome.legacy);
+        assert_eq!(outcome.children.len(), 1);
+        assert_eq!(outcome.children[0].status, "completed");
+        assert_eq!(outcome.children[0].status_reason.as_deref(), Some("completed"));
+        assert_eq!(outcome.children[0].error, None);
+        assert!(!outcome.timed_out);
+        assert!(!outcome.cancelled);
+        assert!(!outcome.stopped);
+        assert!(!outcome.interrupted);
     }
 
     #[test]

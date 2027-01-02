@@ -2,7 +2,9 @@ import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { NativeControlReceipt, NativeRunView } from '../../../chat/client'
 import {
+  NATIVE_STATUS_PENDING_TIMEOUT_MS,
   NATIVE_STATUS_POLL_MS,
+  isNativeRunTerminal,
   useNativeSubagents,
   type NativeSubagentsClient,
 } from '../useNativeSubagents'
@@ -51,21 +53,23 @@ function Harness({
   client,
   sessionId,
   active,
+  sample = false,
   probe,
 }: {
   client: NativeSubagentsClient
   sessionId: string | null
   active: boolean
+  sample?: boolean
   probe: { current: Probe }
 }) {
-  probe.current = useNativeSubagents({ client, sessionId, sample: false, active })
+  probe.current = useNativeSubagents({ client, sessionId, sample, active })
   return null
 }
 
 describe('useNativeSubagents', () => {
   it('polls only while active, throttles duplicate reads and never scans on a closed panel', async () => {
     vi.useFakeTimers()
-    const status = vi.fn(async () => [run()])
+    const status = vi.fn(async () => [run({ state: 'completed' })])
     const control = vi.fn(async () => receipt())
     const client: NativeSubagentsClient = { status, control }
     const probe: { current: Probe } = { current: null }
@@ -106,6 +110,84 @@ describe('useNativeSubagents', () => {
       await Promise.resolve()
     })
     expect(status).toHaveBeenCalledTimes(2)
+  })
+
+  it('never polls a sample or sessionless conversation even when marked active', async () => {
+    vi.useFakeTimers()
+    const status = vi.fn(async () => [run()])
+    const client: NativeSubagentsClient = { status, control: async () => receipt() }
+    const probe: { current: Probe } = { current: null }
+    const { rerender } = render(
+      <Harness client={client} sessionId={null} active probe={probe} />,
+    )
+    await act(async () => {})
+    rerender(<Harness client={client} sessionId="s1" sample active probe={probe} />)
+    await act(async () => {})
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NATIVE_STATUS_POLL_MS * 2)
+    })
+    expect(status).not.toHaveBeenCalled()
+  })
+
+  it('keeps polling local non-terminal runs after activity ends until a terminal state', async () => {
+    vi.useFakeTimers()
+    expect(isNativeRunTerminal('unknown')).toBe(false)
+    expect(isNativeRunTerminal('pending')).toBe(false)
+    expect(isNativeRunTerminal('completed')).toBe(true)
+    const rows = [
+      [run({ state: 'pending' })],
+      [run({ state: 'unknown' })],
+      [run({ state: 'completed' })],
+    ]
+    let index = 0
+    const status = vi.fn(async () => rows[Math.min(index++, rows.length - 1)])
+    const client: NativeSubagentsClient = { status, control: async () => receipt() }
+    const probe: { current: Probe } = { current: null }
+    const { rerender } = render(
+      <Harness client={client} sessionId="s1" active probe={probe} />,
+    )
+    await act(async () => {})
+    expect(status).toHaveBeenCalledTimes(1)
+    expect(probe.current?.runs[0]?.state).toBe('pending')
+
+    rerender(<Harness client={client} sessionId="s1" active={false} probe={probe} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NATIVE_STATUS_POLL_MS)
+    })
+    expect(status).toHaveBeenCalledTimes(2)
+    expect(probe.current?.runs[0]?.state).toBe('unknown')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NATIVE_STATUS_POLL_MS)
+    })
+    expect(status).toHaveBeenCalledTimes(3)
+    expect(probe.current?.runs[0]?.state).toBe('completed')
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NATIVE_STATUS_POLL_MS * 2)
+    })
+    expect(status).toHaveBeenCalledTimes(3)
+  })
+
+  it('stops polling stale non-terminal runs after the bounded timeout', async () => {
+    vi.useFakeTimers()
+    const status = vi.fn(async () => [run({ state: 'unknown' })])
+    const client: NativeSubagentsClient = { status, control: async () => receipt() }
+    const probe: { current: Probe } = { current: null }
+    const { rerender } = render(
+      <Harness client={client} sessionId="s1" active probe={probe} />,
+    )
+    await act(async () => {})
+    rerender(<Harness client={client} sessionId="s1" active={false} probe={probe} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NATIVE_STATUS_PENDING_TIMEOUT_MS + NATIVE_STATUS_POLL_MS)
+    })
+    const callsAtTimeout = status.mock.calls.length
+    expect(callsAtTimeout).toBeGreaterThan(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NATIVE_STATUS_POLL_MS * 3)
+    })
+    expect(status.mock.calls.length).toBe(callsAtTimeout)
   })
 
   it('runs reattach/control through the host client with one-shot approval ids and explicit phases', async () => {

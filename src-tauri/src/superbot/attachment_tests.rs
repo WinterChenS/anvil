@@ -179,20 +179,33 @@ fn file_attachment(kind: &str, name: &str, path: &str, ext: &str, label: &str) -
 fn read_session_attachments_are_sanitized_bounded_persisted_and_restored() {
     let dir = scratch("read");
     let now = 1_767_578_400_000;
+    // Build real absolute paths under the OS temp dir so the host path-shape
+    // checks accept valid cards on Windows as well as Unix.
+    let project = std::env::temp_dir().join(format!(
+        "anvil-project-{}-{now}",
+        std::process::id()
+    ));
+    let out = project.join("out");
+    let path_text = |path: &Path| path.to_string_lossy().into_owned();
+    let report_path = path_text(&out.join("report.html"));
+    let chart_path = path_text(&out.join("chart.png"));
+    let bundle_path = path_text(&out.join("bundle.zip"));
+    let parent_escape_path = path_text(&project.join("..").join("escape.txt"));
+    let key_path = path_text(&project.join("key"));
     let mut attachments = vec![
-        file_attachment("html", "report.html", "/tmp/anvil-project/out/report.html", "html", "HTML"),
-        file_attachment("image", "chart.png", "/tmp/anvil-project/out/chart.png", "png", "PNG"),
-        file_attachment("file", "bundle.zip", "/tmp/anvil-project/out/bundle.zip", "zip", "ZIP"),
+        file_attachment("html", "report.html", &report_path, "html", "HTML"),
+        file_attachment("image", "chart.png", &chart_path, "png", "PNG"),
+        file_attachment("file", "bundle.zip", &bundle_path, "zip", "ZIP"),
         // Model-forged or malformed attachments are never trusted.
         file_attachment("file", "relative.txt", "relative/evil.txt", "txt", "TXT"),
-        file_attachment("file", "parent.txt", "/tmp/anvil-project/../escape.txt", "txt", "TXT"),
-        json!({ "kind": "credential", "path": "/tmp/anvil-project/key" }),
+        file_attachment("file", "parent.txt", &parent_escape_path, "txt", "TXT"),
+        json!({ "kind": "credential", "path": key_path }),
     ];
     for index in 0..10 {
         attachments.push(file_attachment(
             "file",
             &format!("doc-{index}.pdf"),
-            &format!("/tmp/anvil-project/out/doc-{index}.pdf"),
+            &path_text(&out.join(format!("doc-{index}.pdf"))),
             "pdf",
             "PDF",
         ));
@@ -230,7 +243,7 @@ fn read_session_attachments_are_sanitized_bounded_persisted_and_restored() {
     assert_eq!(cards.len(), store::MAX_TASK_ATTACHMENTS, "{task}");
     assert_eq!(cards[0]["kind"], json!("html"));
     assert_eq!(cards[0]["name"], json!("report.html"));
-    assert_eq!(cards[0]["path"], json!("/tmp/anvil-project/out/report.html"));
+    assert_eq!(cards[0]["path"], json!(report_path));
     assert_eq!(cards[0]["typeLabel"], json!("HTML"));
     assert_eq!(cards[0]["relative"], json!("out/report.html"));
     assert_eq!(cards[0]["bytes"], json!(1234));
@@ -240,7 +253,7 @@ fn read_session_attachments_are_sanitized_bounded_persisted_and_restored() {
     for card in cards {
         assert!(card["kind"] != json!("credential"), "{card}");
         let path = card["path"].as_str().unwrap();
-        assert!(path.starts_with("/tmp/anvil-project/out/"), "{card}");
+        assert!(Path::new(path).starts_with(&out), "{card}");
         assert!(!path.contains(".."), "{card}");
     }
 

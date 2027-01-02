@@ -37,11 +37,11 @@ fn error_body(code: &str, message: &str) -> Value {
     json!({ "ok": false, "code": code, "error": message })
 }
 
-/// 32 bytes of OS entropy as lowercase hex. On non-Unix platforms no OS
-/// entropy source is available without a new dependency, so the server fails
-/// closed instead of emitting a guessable token.
+/// 32 bytes of OS entropy as lowercase hex. Unix reads `/dev/urandom` and
+/// Windows calls `BCryptGenRandom`; every other platform fails closed instead
+/// of emitting a guessable token.
 #[cfg(unix)]
-pub(super) fn random_token() -> Result<String, String> {
+pub(crate) fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; TOKEN_BYTES];
     let mut source = std::fs::File::open("/dev/urandom")
         .map_err(|error| format!("browser operator: open /dev/urandom: {error}"))?;
@@ -56,8 +56,46 @@ pub(super) fn random_token() -> Result<String, String> {
     Ok(token)
 }
 
-#[cfg(not(unix))]
-pub(super) fn random_token() -> Result<String, String> {
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(
+        algorithm: *mut std::ffi::c_void,
+        buffer: *mut u8,
+        length: u32,
+        flags: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+pub(crate) fn random_token() -> Result<String, String> {
+    // BCRYPT_USE_SYSTEM_PREFERRED_RNG asks bcrypt to use the OS system-preferred
+    // CSPRNG so no algorithm handle has to be opened or closed.
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut bytes = [0u8; TOKEN_BYTES];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            TOKEN_BYTES as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "browser operator: BCryptGenRandom failed with status {status:#x}"
+        ));
+    }
+    let mut token = String::with_capacity(TOKEN_BYTES * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn random_token() -> Result<String, String> {
     Err(
         "browser operator: no OS entropy source is available on this platform; refusing to emit a guessable token"
             .to_string(),
@@ -466,7 +504,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn random_token_is_32_bytes_of_os_entropy_hex() {
         let first = random_token().expect("token");
         let second = random_token().expect("token");

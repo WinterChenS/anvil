@@ -27,7 +27,7 @@ pub(crate) mod operator_credentials;
 #[allow(dead_code)]
 mod operator_extension;
 #[allow(dead_code)]
-mod operator_server;
+pub(crate) mod operator_server;
 mod pi;
 pub(crate) mod plan;
 mod runner;

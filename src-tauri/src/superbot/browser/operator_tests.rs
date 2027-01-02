@@ -61,6 +61,16 @@ impl Drop for ScratchDir {
     }
 }
 
+/// Build an absolute path under the OS temp dir so path-shape assertions work
+/// on both Unix and Windows regardless of drive prefixes.
+fn temp_abs_path(parts: &[&str]) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    for part in parts {
+        path.push(part);
+    }
+    path
+}
+
 fn scratch_dir(name: &str) -> ScratchDir {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1533,7 +1543,8 @@ fn protocol_never_exposes_pointer_mode_and_extension_source_is_unchanged() {
         "extension must not expose pointerMode: {source}"
     );
     assert!(!source.contains("persistentPointer"), "{source}");
-    let markdown = agent_markdown(Path::new("/tmp/anvil-pointer-operator/ext.mjs")).expect("markdown");
+    let markdown = agent_markdown(&temp_abs_path(&["anvil-pointer-operator", "ext.mjs"]))
+        .expect("markdown");
     assert!(!markdown.contains("pointerMode"), "{markdown}");
 }
 
@@ -2238,10 +2249,26 @@ fn stale_generated_files_are_cleaned_and_symlinks_never_redirect_writes() {
     assert!(root.join("agents").join("reviewer.md").is_file());
     files.cleanup();
 
-    // A stale leftover whose data dir is a file fails closed.
+    // A data dir that is a file fails closed on every platform, including
+    // Windows where stat through the file reports NotFound.
     let file_dir = data_dir.join("file.txt");
     std::fs::write(&file_dir, "x").expect("file");
+    assert!(isolated_agent_root(&file_dir).is_err());
     assert!(cleanup_stale_files(&file_dir).is_err());
+    assert!(GeneratedOperatorFiles::write(&file_dir, &endpoint, &LOCKED_TOKEN).is_err());
+    // A non-directory component of the isolated tree is rejected on every
+    // platform, including Windows where stat through a file reports NotFound.
+    let blocked_dir = scratch_dir("stale-blocked");
+    std::fs::write(blocked_dir.join("pi-subagents"), "blocker").expect("blocker");
+    assert!(isolated_agent_root(&blocked_dir).is_err());
+    assert!(cleanup_stale_files(&blocked_dir).is_err());
+    assert!(GeneratedOperatorFiles::write(&blocked_dir, &endpoint, &LOCKED_TOKEN).is_err());
+    // A non-directory agent root leaf is rejected as well.
+    let blocked_agent = scratch_dir("stale-blocked-agent");
+    std::fs::create_dir_all(blocked_agent.join("pi-subagents")).expect("native root");
+    std::fs::write(blocked_agent.join("pi-subagents").join("agent"), "blocker").expect("blocker");
+    assert!(isolated_agent_root(&blocked_agent).is_err());
+    assert!(cleanup_stale_files(&blocked_agent).is_err());
 
     // Path confinement refuses traversal.
     assert!(anvil_session::native_subagents::confined_join(&root, "../escape.md").is_err());
@@ -2336,10 +2363,10 @@ fn generated_inputs_reject_unsafe_endpoints_paths_and_tokens() {
         assert!(extension_source(bad).is_err(), "{bad:?} must be refused");
     }
     assert!(agent_markdown(Path::new("relative/ext.mjs")).is_err());
-    assert!(agent_markdown(Path::new("/tmp/line\nbreak/ext.mjs")).is_err());
-    assert!(agent_markdown(Path::new("/tmp/colon space: x/ext.mjs")).is_err());
-    assert!(agent_markdown(Path::new("/tmp/hash # comment/ext.mjs")).is_err());
-    assert!(agent_markdown(&PathBuf::from("/tmp/plain/ext.mjs")).is_ok());
+    assert!(agent_markdown(&temp_abs_path(&["line\nbreak", "ext.mjs"])).is_err());
+    assert!(agent_markdown(&temp_abs_path(&["colon space: x", "ext.mjs"])).is_err());
+    assert!(agent_markdown(&temp_abs_path(&["hash # comment", "ext.mjs"])).is_err());
+    assert!(agent_markdown(&temp_abs_path(&["plain", "ext.mjs"])).is_ok());
 
     // A failed generation rolls back files already written: here the
     // extension dir slot is occupied by a regular file.
@@ -2385,7 +2412,7 @@ fn b3_surface_uses_the_shared_timeout_and_agent_name() {
     assert!(!root.join(AGENT_REL).exists());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn entropy_tokens_are_hex_and_unique() {
     let first = random_token().expect("token");

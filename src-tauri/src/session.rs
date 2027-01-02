@@ -172,6 +172,20 @@ impl SessionState {
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
+    /// Delegation instructions matching the active subagent runtime mode.
+    /// Native mode uses Pi's own `subagent` tool (official `pi-subagents`
+    /// sync/async); legacy mode keeps the same `subagent` surface without the
+    /// retired custom `background_worker` extension.
+    fn roster(&self, policy: &str, concurrency: u32) -> String {
+        if anvil_session::native_subagents::read_mode(&self.data_dir())
+            == SubagentRuntimeMode::Native
+        {
+            crate::subagents::native_roster_for(policy, concurrency)
+        } else {
+            crate::subagents::roster_for(policy, concurrency)
+        }
+    }
+
     /// Enabled `pi` models from the live host catalog, used to validate
     /// explicit per-task model/thinking before any generic subagent starts.
     pub(crate) fn native_model_catalog(&self) -> Vec<anvil_session::subagents::ModelCatalogEntry> {
@@ -345,7 +359,12 @@ impl SessionState {
         );
         let mut wakes = Vec::new();
         for owner in owners {
-            let session_open = self.is_live(&owner);
+            // Claiming a host wake consumes the one-time delivery ledger, so
+            // the claim is only allowed while the owner can take the wake:
+            // alive, idle in the ledger and with no turn in flight. A busy
+            // session keeps the user's turn; the ledger stays unclaimed and the
+            // next tick retries instead of dropping the report.
+            let session_open = self.native_wake_claimable(&owner);
             let tick = anvil_session::native_lifecycle::tick_session_lifecycle(
                 &data_dir,
                 &owner,
@@ -502,11 +521,17 @@ impl SessionState {
                             ),
                         }
                     }
-                    None => anvil_session::default_registry_with_pi(std::sync::Arc::new(
-                        anvil_session::adapters::pi::PiAdapter::unavailable(format!(
-                            "{reason}; bundled Pi runtime is unavailable"
-                        )),
-                    )),
+                    None => {
+                        let detail = self
+                            .pi_failure()
+                            .map(|error| format!(": {error}"))
+                            .unwrap_or_default();
+                        anvil_session::default_registry_with_pi(std::sync::Arc::new(
+                            anvil_session::adapters::pi::PiAdapter::unavailable(format!(
+                                "{reason}; bundled Pi runtime is unavailable{detail}"
+                            )),
+                        ))
+                    }
                 }
             } else {
                 anvil_session::default_registry_with_pi(std::sync::Arc::new(
@@ -748,7 +773,7 @@ impl SessionState {
         } else {
             String::new()
         };
-        let roster = crate::subagents::roster_for(&agent.delegation_policy, agent.concurrency);
+        let roster = self.roster(&agent.delegation_policy, agent.concurrency);
         let notes = join_notes(&self.memory_notes(), &roster);
         let cwd = self.schedule_workspace(schedule_id, title)?;
         let spec = spec_for_agent(
@@ -977,6 +1002,17 @@ impl SessionState {
         session_id: &str,
         report: anvil_session::worker::WakeReport,
     ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let result = self.deliver_native_wake_turn(session_id, report);
+        self.log_turn(session_id, &result, started.elapsed());
+        result.map(|_| ())
+    }
+
+    fn deliver_native_wake_turn(
+        &self,
+        session_id: &str,
+        report: anvil_session::worker::WakeReport,
+    ) -> Result<SendReport, String> {
         if !self.is_live(session_id) {
             return Err(format!(
                 "native wake: owner session {session_id:?} no longer exists; report not delivered"
@@ -999,15 +1035,21 @@ impl SessionState {
         &self,
         session_id: &str,
         report: anvil_session::worker::WakeReport,
-    ) -> Result<(), String> {
+    ) -> Result<SendReport, String> {
         let _inflight = self.claim_turn(session_id)?;
         let roots = self.skill_roots();
         let mut service = self.turn_service()?;
         service.set_skill_roots(roots);
-        service
+        let outcome = service
             .send_wake(session_id, report)
-            .map(|_| ())
-            .map_err(|error| error.to_wire().to_string())
+            .map_err(|error| error.to_wire().to_string())?;
+        Ok(SendReport {
+            run_id: outcome.run.id,
+            status: outcome.run.status.as_str().to_string(),
+            error: outcome.run.error,
+            message: outcome.message,
+            event_count: outcome.event_count,
+        })
     }
 
     /// Whether a conversation can take a new turn right now.
@@ -1031,6 +1073,20 @@ impl SessionState {
             .unwrap_or(false)
     }
 
+    /// Whether the one-time host wake ledger may be claimed for this session:
+    /// the owner must still exist, be idle in the ledger and have no turn
+    /// claimed in flight. Anything else keeps the user's turn and leaves the
+    /// ledger untouched for a later tick.
+    pub(crate) fn native_wake_claimable(&self, session_id: &str) -> bool {
+        if !self.is_live(session_id) || !self.is_idle(session_id) {
+            return false;
+        }
+        self.inflight
+            .lock()
+            .map(|inflight| !inflight.contains(session_id))
+            .unwrap_or(false)
+    }
+
     /// Root of the runtime files. Background workers queue under it.
     pub(crate) fn state_dir(&self) -> &Path {
         &self.state_dir
@@ -1050,7 +1106,7 @@ pub(crate) fn open_for_task(
     title: Option<String>,
 ) -> Result<SessionSummary, String> {
     self.with_writer(|service| {
-        let roster = crate::subagents::roster_for("auto", 4);
+        let roster = self.roster("auto", 4);
         let spec = model_spec(runtime_id, model_id, cwd, title, &roster);
         service.open(&spec).map_err(|error| error.to_wire().to_string())
     })
@@ -1074,7 +1130,7 @@ pub(crate) fn open_for_agent(
     } else {
         String::new()
     };
-    let roster = crate::subagents::roster_for(&agent.delegation_policy, agent.concurrency);
+    let roster = self.roster(&agent.delegation_policy, agent.concurrency);
     let notes = join_notes(&self.memory_notes(), &roster);
     let spec = spec_for_agent(agent, skills, memory, cwd, title, &notes);
     self.with_writer(|service| {
@@ -1233,26 +1289,54 @@ pub(crate) fn open_for_agent(
         let Some(host) = app.try_state::<crate::state::HostState>() else {
             return;
         };
-        let line = match result {
-            Ok(report) => format!(
-                "session: {session_id} turn {} in {} ms ({} events){}",
-                report.status,
-                took.as_millis(),
-                report.event_count,
-                report
-                    .error
-                    .as_deref()
-                    .filter(|reason| !reason.trim().is_empty())
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default(),
-            ),
-            Err(error) => format!(
-                "session: {session_id} turn not started after {} ms: {error}",
-                took.as_millis()
-            ),
-        };
+        let line = turn_log_line(session_id, result, took);
         host.config.log.info(&line);
     }
+}
+
+/// One sanitized line per turn in the host log: ordinary chat turns and
+/// host-woken turns (native subagent completion wake) share this exact format.
+fn turn_log_line(
+    session_id: &str,
+    result: &Result<SendReport, String>,
+    took: std::time::Duration,
+) -> String {
+    match result {
+        Ok(report) => format!(
+            "session: {session_id} turn {} in {} ms ({} events){}",
+            report.status,
+            took.as_millis(),
+            report.event_count,
+            report
+                .error
+                .as_deref()
+                .filter(|reason| !reason.trim().is_empty())
+                .map(|reason| format!(": {}", sanitize_log_reason(reason)))
+                .unwrap_or_default(),
+        ),
+        Err(error) => format!(
+            "session: {session_id} turn not started after {} ms: {}",
+            took.as_millis(),
+            sanitize_log_reason(error)
+        ),
+    }
+}
+
+/// Keep turn-error text on one log line: control characters (including
+/// newlines from provider output) become spaces and long reasons are clipped.
+fn sanitize_log_reason(reason: &str) -> String {
+    const MAX_CHARS: usize = 240;
+    let cleaned: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        return trimmed.to_owned();
+    }
+    let mut clipped: String = trimmed.chars().take(MAX_CHARS).collect();
+    clipped.push('…');
+    clipped
 }
 
 /// What one `session_send` produced.
@@ -1393,7 +1477,7 @@ pub async fn session_open(
             } else {
                 String::new()
             };
-            let roster = crate::subagents::roster_for(&agent.delegation_policy, agent.concurrency);
+            let roster = state.roster(&agent.delegation_policy, agent.concurrency);
             let notes = join_notes(&state.memory_notes(), &roster);
             Some(spec_for_agent(
                 agent,
@@ -1410,7 +1494,7 @@ pub async fn session_open(
         let spec = persona.unwrap_or_else(|| {
             // No saved agent means no saved policy: delegation is on, at the
             // catalog's default ceiling.
-            let roster = crate::subagents::roster_for("auto", 4);
+            let roster = state.roster("auto", 4);
             let notes = join_notes(&state.memory_notes(), &roster);
             // No explicit project: the service gives the conversation its own
             // isolated directory under the workspace root.
@@ -2876,6 +2960,210 @@ mod tests {
             })
             .expect("ledger readable");
         assert!(sessions.sessions.is_empty(), "no wake turn was created: {:?}", sessions.sessions);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wake_turn_log_lines_match_chat_turn_format_and_are_sanitized() {
+        let report = |status: &str, error: Option<&str>| SendReport {
+            run_id: "run-1".into(),
+            status: status.into(),
+            error: error.map(str::to_string),
+            message: None,
+            event_count: 7,
+        };
+        assert_eq!(
+            turn_log_line(
+                "pi-owner",
+                &Ok(report("completed", None)),
+                std::time::Duration::from_millis(1234)
+            ),
+            "session: pi-owner turn completed in 1234 ms (7 events)"
+        );
+        assert_eq!(
+            turn_log_line(
+                "pi-owner",
+                &Ok(report("failed", Some("provider 401
+second line"))),
+                std::time::Duration::from_millis(50)
+            ),
+            "session: pi-owner turn failed in 50 ms (7 events): provider 401 second line"
+        );
+        assert_eq!(
+            turn_log_line(
+                "pi-owner",
+                &Ok(report("aborted", None)),
+                std::time::Duration::from_millis(2)
+            ),
+            "session: pi-owner turn aborted in 2 ms (7 events)"
+        );
+        let not_started = turn_log_line(
+            "pi-owner",
+            &Err("native wake: session busy".into()),
+            std::time::Duration::from_millis(3),
+        );
+        assert_eq!(
+            not_started,
+            "session: pi-owner turn not started after 3 ms: native wake: session busy"
+        );
+        assert!(!not_started.contains('\n'));
+    }
+
+    #[test]
+    fn native_observer_tick_leaves_the_wake_ledger_unclaimed_while_the_session_is_busy() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join(".tmp")
+            .join("test")
+            .join("host-session")
+            .join("native-wake-busy");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        anvil_session::native_subagents::write_mode(
+            &dir,
+            anvil_session::native_subagents::SubagentRuntimeMode::Native,
+        )
+        .expect("native switch");
+        anvil_session::native_subagents::prepare_native_state(&dir).expect("native state");
+        let database = dir.join("sessions.sqlite");
+        let state = SessionState::new(
+            database.clone(),
+            dir.join("state"),
+            dir.join("catalog.sqlite"),
+        );
+        state.ensure().expect("init");
+        let session_id = "native-busy-owner";
+        let mut store = anvil_session::Store::open(&database).expect("open ledger");
+        store
+            .create_session(&anvil_session::store::NewSession {
+                id: session_id,
+                runtime_id: "pi",
+                title: "native busy owner",
+                model: "fixture/model",
+                project_path: "/tmp/native-busy",
+                parent_id: "",
+                branch_at: 0,
+                allow_tools: true,
+                tools: &[],
+                agent_id: "",
+                thinking: "",
+                system_prompt: "",
+                append_prompt: "",
+                skills: &[],
+                at: "2026-01-01T00:00:00Z",
+            })
+            .expect("create session");
+        drop(store);
+        let run_id = "00000000-0000-4000-8000-000000000901";
+        // The observer tick uses real time, so the fixture's deadline has to
+        // sit in the future of now (not a fixed 2026 timestamp) or the
+        // deadline sweep marks the run timed out before delivery.
+        let created_at_ms = anvil_session::native_lifecycle::now_unix_ms();
+        let (roots, _) = anvil_session::native_subagents::roots(&dir).expect("native roots");
+        let async_dir = Path::new(&roots.temp_dir)
+            .join("pi-subagents-uid-501")
+            .join("async-subagent-runs")
+            .join(run_id);
+        std::fs::create_dir_all(&async_dir).expect("async dir");
+        anvil_session::native_lifecycle::create_binding(
+            &dir,
+            &anvil_session::native_lifecycle::NativeRunDraft {
+                run_id: run_id.to_string(),
+                owner_session: session_id.to_string(),
+                mode: anvil_session::native_lifecycle::NativeRunMode::Async,
+                operation: anvil_session::native_lifecycle::NativeRunOperation::Single,
+                agents: vec!["scout".to_string()],
+                requested_model: None,
+                requested_thinking: Some("low".to_string()),
+                requested_timeout_ms: Some(30_000),
+                cwd: "/tmp/native-busy".to_string(),
+                label: Some("fixture-label".to_string()),
+                task_digest: None,
+                async_dir: Some(async_dir.display().to_string()),
+                parent: None,
+                created_at_ms,
+                host_deadline_cap_ms: None,
+            },
+        )
+        .expect("binding");
+        std::fs::write(
+            async_dir.join("status.json"),
+            serde_json::json!({
+                "runId": run_id,
+                "state": "complete",
+                "lifecycleArtifactVersion": 3,
+                "mode": "single",
+                "pid": 42001,
+                "turnCount": 1,
+                "startedAt": created_at_ms,
+                "endedAt": created_at_ms + 3_106,
+                "steps": [{
+                    "agent": "scout",
+                    "exitCode": 0,
+                    "model": "fixture/deterministic-1:low",
+                    "thinking": "low",
+                    "status": "completed"
+                }],
+                "processTerminal": { "version": 1, "runId": run_id, "state": "observed" }
+            })
+            .to_string(),
+        )
+        .expect("status artifact");
+        let mut store = anvil_session::Store::open(&database).expect("open ledger");
+        store
+            .set_status(
+                session_id,
+                anvil_session::model::SessionStatus::Running,
+                "2026-01-01T00:00:00Z",
+            )
+            .expect("mark running");
+        drop(store);
+
+        // Busy (ledger status Running): no wake may be claimed and the
+        // one-time delivery ledger must stay untouched for a later tick.
+        let busy = state.native_lifecycle_tick().expect("tick while busy");
+        assert!(busy.is_empty(), "busy session must not be woken: {busy:?}");
+        assert!(
+            anvil_session::native_lifecycle::read_delivery(&dir, run_id)
+                .expect("ledger read")
+                .is_none(),
+            "a busy session must not consume the one-time wake ledger"
+        );
+
+        // Idle in the ledger but a turn is claimed in flight: still busy.
+        let mut store = anvil_session::Store::open(&database).expect("open ledger");
+        store
+            .set_status(
+                session_id,
+                anvil_session::model::SessionStatus::Idle,
+                "2026-01-01T00:00:01Z",
+            )
+            .expect("mark idle");
+        drop(store);
+        let held = state.claim_turn(session_id).expect("claim in-flight turn");
+        let inflight = state.native_lifecycle_tick().expect("tick in flight");
+        assert!(
+            inflight.is_empty(),
+            "in-flight session must not be woken: {inflight:?}"
+        );
+        assert!(
+            anvil_session::native_lifecycle::read_delivery(&dir, run_id)
+                .expect("ledger read")
+                .is_none()
+        );
+        drop(held);
+
+        // Free again: the next tick claims the wake exactly once.
+        let woken = state.native_lifecycle_tick().expect("tick when free");
+        assert_eq!(woken.len(), 1, "{woken:?}");
+        assert_eq!(woken[0].0, session_id);
+        assert!(
+            anvil_session::native_lifecycle::read_delivery(&dir, run_id)
+                .expect("ledger read")
+                .is_some()
+        );
+        state.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

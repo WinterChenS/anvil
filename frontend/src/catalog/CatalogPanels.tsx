@@ -491,7 +491,8 @@ export function SubagentExtensionPanel({
   const check = useCallback(() => {
     setChecking(true)
     piSubagentStatus()
-      .then((next) => setStatus(next && next.extensionDir ? next : null))
+      // Native mode answers even when no legacy extension directory resolves.
+      .then((next) => setStatus(next && (next.native || next.extensionDir) ? next : null))
       .catch(() => setStatus(null))
       .finally(() => setChecking(false))
     reloadExtensions()
@@ -534,27 +535,32 @@ export function SubagentExtensionPanel({
       .finally(() => setBusy(false))
   }
 
-  const stale = installed && (status?.updateAvailable ?? false)
+  const native = status?.native === true
+  const stale = !native && installed && (status?.updateAvailable ?? false)
   const badge = checking && !status
     ? t('catalog.subagent.checking')
+    : native
+      ? t('catalog.subagent.nativeBadge')
+      : stale
+        ? t('catalog.subagent.updateBadge')
+        : installed
+          ? t('catalog.subagent.installedBadge')
+          : t('catalog.subagent.missingBadge')
+  const line = native
+    ? t('catalog.subagent.nativeLine')
     : stale
-      ? t('catalog.subagent.updateBadge')
-      : installed
-        ? t('catalog.subagent.installedBadge')
-        : t('catalog.subagent.missingBadge')
-  const line = stale
-    ? t('catalog.subagent.updateLine', {
-        agents: status?.agents ?? 0,
-        prompts: status?.prompts ?? 0,
-      })
-    : installed
-      ? t('catalog.subagent.installedLine', {
+      ? t('catalog.subagent.updateLine', {
           agents: status?.agents ?? 0,
           prompts: status?.prompts ?? 0,
         })
-      : status?.canInstall
-        ? t('catalog.subagent.missingLine')
-        : t('catalog.subagent.noSource')
+      : installed
+        ? t('catalog.subagent.installedLine', {
+            agents: status?.agents ?? 0,
+            prompts: status?.prompts ?? 0,
+          })
+        : status?.canInstall
+          ? t('catalog.subagent.missingLine')
+          : t('catalog.subagent.noSource')
 
   return (
     <div className="cat-subagent-wrap">
@@ -566,15 +572,17 @@ export function SubagentExtensionPanel({
         <span className="cat-subagent-title">
           <b>{t('catalog.subagent.title')}</b>
           <span
-            className={`cat-badge ${stale ? 'is-warn' : installed ? 'is-success' : checking ? '' : 'is-warn'}`}
-            data-status={stale ? 'stale' : installed ? 'installed' : 'missing'}
+            className={`cat-badge ${
+              native ? 'is-success' : stale ? 'is-warn' : installed ? 'is-success' : checking ? '' : 'is-warn'
+            }`}
+            data-status={native ? 'native' : stale ? 'stale' : installed ? 'installed' : 'missing'}
             data-testid="catalog-subagent-state"
           >
             <i />{badge}
           </span>
         </span>
         <span className="cat-sub">{line}</span>
-        {status ? (
+        {status && !native ? (
           <span className="cat-sub mono cat-subagent-path" title={status.extensionDir}>
             {status.extensionDir}
           </span>
@@ -604,7 +612,7 @@ export function SubagentExtensionPanel({
             {busy ? t('catalog.subagent.updating') : t('catalog.subagent.update')}
           </button>
         ) : null}
-        {installed ? null : (
+        {!native && !installed ? (
           <button
             type="button"
             className="cat-btn cat-btn-primary"
@@ -616,7 +624,7 @@ export function SubagentExtensionPanel({
             <Icon name="download" size={12} />
             {busy ? t('catalog.subagent.installing') : t('catalog.subagent.install')}
           </button>
-        )}
+        ) : null}
       </div>
       </div>
 

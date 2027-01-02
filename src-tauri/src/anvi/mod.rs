@@ -362,6 +362,12 @@ impl<B: BrowserBroker + Send + 'static> AnviBrowserRuntime<B> {
         self.session_id.clone()
     }
 
+    /// Whether this runtime was assembled with a live Tauri app handle (the
+    /// desktop host sets it so browser.open can wait for the pane to mount).
+    pub(crate) fn has_host_app(&self) -> bool {
+        self.lock().app.is_some()
+    }
+
     /// Registers the host sink that turns collaborative `AskUserForCredentials`
     /// actions into trusted credential cards. Wired once by the desktop host
     /// startup (weak coordinator handle); absent in pure runtime tests.

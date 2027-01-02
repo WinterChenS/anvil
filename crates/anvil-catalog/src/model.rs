@@ -436,30 +436,28 @@ pub const BUILTIN_TOOLS: [&str; 7] = ["read", "write", "edit", "bash", "grep", "
 
 /// Tools a runtime can expose *besides* its built-ins.
 ///
-/// `subagent` is what pi's official `subagent` extension registers, and what
-/// lets the runtime delegate to child agents. It has to be named in the tool
-/// list, because `--tools` is a whole allowlist: leaving it out hid the
-/// extension from the model, so a machine with the extension installed still
-/// could not delegate.
-///
-/// `background_worker` is Anvil's own extension: the same delegation, but the
-/// job outlives the turn so the conversation stays usable while it runs. Both
-/// are named together, because the policy that removes delegation has to remove
-/// both and a user who has neither extension gets two harmless names.
+/// `subagent` is registered by the bundled official `pi-subagents` extension
+/// and supports Pi's own foreground (`async: false`) and background
+/// (`async: true`) delegation modes. It has to be named in the tool list,
+/// because `--tools` is a whole allowlist: leaving it out hides delegation
+/// even when the extension is loaded.
 ///
 /// Naming a tool the runtime does not have is harmless — pi ignores unknown
 /// names rather than failing — so this belongs in the default set even when the
-/// extensions are not installed.
-pub const DELEGATION_TOOLS: [&str; 2] = ["subagent", "background_worker"];
+/// extension is not installed.
+pub const DELEGATION_TOOLS: [&str; 1] = ["subagent"];
 
 /// The one tool name that delegates; used where the policy has to remove it.
 pub const SUBAGENT_TOOL: &str = DELEGATION_TOOLS[0];
+
+/// Retired Anvil-owned tools kept only so stored allowlists can be cleaned.
+pub const RETIRED_TOOLS: [&str; 1] = ["background_worker"];
 
 /// The tool list a new agent gets: the built-ins plus delegation.
 ///
 /// Read-only mode deliberately excludes delegation: a child agent runs its own
 /// tools, so allowing it would let a "read only" turn write through one.
-pub const DEFAULT_TOOLS: [&str; 9] = [
+pub const DEFAULT_TOOLS: [&str; 8] = [
     "read",
     "write",
     "edit",
@@ -468,7 +466,6 @@ pub const DEFAULT_TOOLS: [&str; 9] = [
     "find",
     "ls",
     "subagent",
-    "background_worker",
 ];
 
 /// One agent: a name on a runtime+model pair plus the persona it runs with.
@@ -603,6 +600,7 @@ impl AgentRecord {
     #[must_use]
     pub fn runtime_tools(&self) -> Vec<String> {
         let mut tools = self.effective_tools();
+        tools.retain(|name| !RETIRED_TOOLS.contains(&name.as_str()));
         if self.delegation_policy != "never" {
             return tools;
         }
@@ -759,5 +757,16 @@ mod delegation_tests {
             agent.tools = vec!["read".to_string(), "subagent".to_string()];
             assert_eq!(agent.runtime_tools(), vec!["read", "subagent"], "{policy}");
         }
+    }
+
+    #[test]
+    fn retired_background_worker_is_removed_from_stored_allowlists() {
+        let mut agent = AgentRecord::default_persona();
+        agent.tools = vec![
+            "read".into(),
+            "subagent".into(),
+            "background_worker".into(),
+        ];
+        assert_eq!(agent.runtime_tools(), vec!["read", "subagent"]);
     }
 }

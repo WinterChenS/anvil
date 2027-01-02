@@ -1,0 +1,161 @@
+{
+  "plain_text": {
+    "prompt_len": 27,
+    "events": [
+      "response",
+      "message_start",
+      "message_start",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "message_end_assistant",
+      "turn_end",
+      "agent_end",
+      "agent_settled"
+    ],
+    "tool_starts": [],
+    "tool_ends": [],
+    "assistant_text_len": 16,
+    "assistant_text_sha": "8dc70babb5488bab",
+    "error": null,
+    "settled": true,
+    "closed": false
+  },
+  "app_capabilities": {
+    "prompt_len": 59,
+    "events": [
+      "response",
+      "message_start",
+      "message_start",
+      "message_end_assistant",
+      "message_start",
+      "turn_end",
+      "message_start",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "message_end_assistant",
+      "turn_end",
+      "agent_end",
+      "agent_settled"
+    ],
+    "tool_starts": [
+      "anvil_app_capabilities"
+    ],
+    "tool_ends": [
+      {
+        "tool": "anvil_app_capabilities",
+        "isError": false,
+        "result_len": 141
+      }
+    ],
+    "assistant_text_len": 68,
+    "assistant_text_sha": "5952a03d2f16152d",
+    "error": null,
+    "settled": true,
+    "closed": false
+  },
+  "subagent_tools": {
+    "prompt_len": 42,
+    "events": [
+      "response",
+      "message_start",
+      "message_start",
+      "message_end_assistant",
+      "message_start",
+      "turn_end",
+      "message_start",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "message_end_assistant",
+      "turn_end",
+      "agent_end",
+      "agent_settled"
+    ],
+    "tool_starts": [
+      "subagent_agents"
+    ],
+    "tool_ends": [
+      {
+        "tool": "subagent_agents",
+        "isError": false,
+        "result_len": 3140
+      }
+    ],
+    "assistant_text_len": 299,
+    "assistant_text_sha": "d0c6b00ebbb5954d",
+    "error": null,
+    "settled": true,
+    "closed": false
+  },
+  "subagent_sync": {
+    "prompt_len": 101,
+    "events": [
+      "response",
+      "message_start",
+      "message_start",
+      "message_end_assistant",
+      "message_start",
+      "turn_end",
+      "message_start",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "text_delta",
+      "message_end_assistant",
+      "turn_end",
+      "agent_end",
+      "agent_settled"
+    ],
+    "tool_starts": [
+      "subagent"
+    ],
+    "tool_ends": [
+      {
+        "tool": "subagent",
+        "isError": false,
+        "result_len": 1563
+      }
+    ],
+    "assistant_text_len": 73,
+    "assistant_text_sha": "2b96d400b4b1a6ed",
+    "error": null,
+    "settled": true,
+    "closed": false
+  },
+  "bridge_requests": [
+    {
+      "requestId": "call_97cfb93cafaa45f5b1caa66f",
+      "tool": "anvil_app_capabilities"
+    }
+  ],
+  "pi_exit": 0,
+  "stderr_tail": ""
+}

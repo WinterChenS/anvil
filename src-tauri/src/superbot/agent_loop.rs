@@ -12,8 +12,9 @@
 //! exact existing execution path.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, MutexGuard, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -79,6 +80,10 @@ pub(crate) const APP_ACTION_PROMPT_GUIDE: &str = "应用级功能用 app.read / 
 /// tests. It is never part of the production builtin catalog.
 #[cfg(test)]
 pub(crate) const TEST_SENSITIVE_TOOL: &str = "test.sensitive_write";
+
+/// Monotonic suffix for bridge calls whose caller-supplied id is missing or
+/// malformed, so standalone host-bridge calls still pass `ToolCall` validation.
+static HOST_TOOL_CALL_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 /// Runtime state for the main agent tool loop: persistent workspace and tool
 /// registry. A workspace open failure is logged and leaves workspace tools
@@ -1540,6 +1545,57 @@ fn execute_tool_call(
         }
     }
     ToolOutcome { result, untrusted }
+}
+
+/// Execute one host-bridge tool call through the same validated/policy/audit
+/// pipeline as the classic loop without depending on an active old turn. The
+/// runtime is opened lazily and a fresh turn policy is created with the
+/// workspace audit log; the busy-operation family is always cleared before
+/// returning so a standalone bridge call can never leave the UI stuck busy.
+pub(crate) fn execute_host_tool(
+    superbot: &Arc<Superbot>,
+    name: &str,
+    arguments: &Value,
+    call_id: &str,
+    at: i64,
+) -> ToolResult {
+    ensure_agent_runtime(superbot);
+    let mut policy = create_turn_policy(superbot);
+    let call_id = host_tool_call_id(call_id, at);
+    let call = ToolCall::new(&call_id, name, arguments.clone());
+    let result = if let Err(error) = call.validate_shape() {
+        ToolResult::failure(
+            &call_id,
+            &format!(
+                "工具调用无效：{}（{}）",
+                redact::sanitize_inline(error.detail(), 240),
+                error.code()
+            ),
+        )
+    } else {
+        // A hostile or buggy handler must not unwind the bridge worker; turn
+        // any panic into a bounded failure result instead.
+        match catch_unwind(AssertUnwindSafe(|| {
+            execute_tool_call(superbot, &call, "host-bridge", false, at, &mut policy)
+        })) {
+            Ok(outcome) => outcome.result,
+            Err(_) => ToolResult::failure(&call_id, "Anvi 工具执行内部错误，已停止本次调用"),
+        }
+    };
+    superbot.set_busy_operation(None);
+    result
+}
+
+fn host_tool_call_id(call_id: &str, at: i64) -> String {
+    let trimmed = call_id.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= redact::MAX_ID_BYTES
+        && !redact::has_control_chars(trimmed)
+    {
+        return trimmed.to_string();
+    }
+    let sequence = HOST_TOOL_CALL_SEQ.fetch_add(1, Ordering::SeqCst);
+    format!("host-{at}-{sequence}")
 }
 
 fn failure_outcome(call_id: &str, message: String, untrusted: bool) -> ToolOutcome {

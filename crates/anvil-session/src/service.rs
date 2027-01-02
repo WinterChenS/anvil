@@ -973,20 +973,7 @@ impl SessionService {
                     .map(|name| (*name).to_string())
                     .collect()
             } else {
-                // A conversation opened before this build learned to hand a job
-                // to the background still carries a list that names `subagent`
-                // only. `--tools` is a whole allowlist, so without this the new
-                // tool would be invisible in exactly the conversations that
-                // already delegate. The policy is still respected: a list
-                // without `subagent` is a session that must not delegate.
-                let mut tools = summary.tools.clone();
-                let delegates = tools
-                    .iter()
-                    .any(|tool| tool == anvil_catalog::model::SUBAGENT_TOOL);
-                if delegates && !tools.iter().any(|tool| tool == "background_worker") {
-                    tools.push("background_worker".to_string());
-                }
-                tools
+                summary.tools.clone()
             },
             agent_id: persona.agent_id,
             thinking,

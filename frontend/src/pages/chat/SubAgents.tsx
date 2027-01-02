@@ -33,7 +33,6 @@ import type {
   RailSubAgent,
   RailSubAgentStep,
   ReportedModelView,
-  WorkerInfo,
 } from '../../chat/client'
 import type { LiveSubAgent } from '../../chat/useChatSession'
 import { mergeModelEvidence } from '../../chat/useChatSession'
@@ -207,6 +206,15 @@ export function mergeSubAgents(
     if (leftLive !== rightLive) return leftLive - rightLive
     return left.turn - right.turn || left.id.localeCompare(right.id)
   })
+}
+
+function isFailedStatus(status: string): boolean {
+  return (
+    status === 'failed' ||
+    status === 'timed_out' ||
+    status === 'cancelled' ||
+    status === 'interrupted'
+  )
 }
 
 function counts(agents: SubAgentView[]): { running: number; failed: number } {
@@ -523,7 +531,6 @@ export interface NativeControlProps {
 
 export interface AgentActivityButtonProps extends NativeControlProps {
   agents: SubAgentView[]
-  workers?: WorkerInfo[]
   open: boolean
   onToggle: () => void
   /** Optional panel wiring: when the caller passes handlers this control also
@@ -536,13 +543,11 @@ export interface AgentActivityButtonProps extends NativeControlProps {
 }
 
 /**
- * The single control above the composer for both sub-agents and background
- * workers. A background worker is just an async child, so they share one
- * trigger and one panel, and both list the same way: task, model, state.
+ * The single control above the composer for sub-agents and native host runs.
+ * Both list the same way: task, model, state.
  */
 export function AgentActivityButton({
   agents,
-  workers = [],
   open,
   onToggle,
   activeId = null,
@@ -586,12 +591,19 @@ export function AgentActivityButton({
       document.removeEventListener('mousedown', onOutside, true)
     }
   }, [open])
-  const runningWorkers = workers.filter((worker) => worker.status === 'running')
   const agentCounts = counts(agents)
-  const running = agentCounts.running + runningWorkers.length
-  const failed = agentCounts.failed
-  const total = agents.length + runningWorkers.length
-  if (total === 0 && (nativeRuns?.length ?? 0) === 0) return null
+  const matchedRunIds = new Set<string>()
+  for (const agent of agents) {
+    const run = matchNativeRun(agent, nativeRuns)
+    if (run) matchedRunIds.add(run.runId)
+  }
+  const nativeOnlyRuns = (nativeRuns ?? []).filter((run) => !matchedRunIds.has(run.runId))
+  const nativeRunning = nativeOnlyRuns.filter((run) => isRunningStatus(run.state)).length
+  const nativeFailed = nativeOnlyRuns.filter((run) => isFailedStatus(run.state)).length
+  const running = agentCounts.running + nativeRunning
+  const failed = agentCounts.failed + nativeFailed
+  const total = agents.length + nativeOnlyRuns.length
+  if (total === 0) return null
   return (
     <>
       <button
@@ -640,7 +652,6 @@ export function AgentActivityButton({
       {open ? (
         <SubAgentList
           agents={agents}
-          workers={workers}
           activeId={activeId}
           onOpen={onOpen ?? (() => undefined)}
           onArchive={onArchive ?? (() => undefined)}
@@ -664,26 +675,9 @@ export function SubAgentButton(props: AgentActivityButtonProps) {
   return <AgentActivityButton {...props} />
 }
 
-/** Deprecated standalone worker control; it now renders the unified control. */
-export function BackgroundWorkerButton({ workers }: { workers: WorkerInfo[] }) {
-  const [open, setOpen] = useState(false)
-  return (
-    <div className="chat-subagent-slot">
-      <AgentActivityButton
-        agents={[]}
-        workers={workers}
-        open={open}
-        onToggle={() => setOpen((value) => !value)}
-        onClose={() => setOpen(false)}
-      />
-    </div>
-  )
-}
-
-/** The unified popover: visible sub-agents and running background workers. */
+/** The unified popover: visible sub-agents and native host runs. */
 export function SubAgentList({
   agents,
-  workers = [],
   activeId,
   onOpen,
   onArchive,
@@ -698,7 +692,6 @@ export function SubAgentList({
   onNativeControl,
 }: {
   agents: SubAgentView[]
-  workers?: WorkerInfo[]
   activeId: string | null
   onOpen: (id: string) => void
   onArchive: (id: string) => void
@@ -712,15 +705,13 @@ export function SubAgentList({
     .map((agent) => agent.id)
   const runningAgents = agents.filter((agent) => isRunningStatus(agent.status))
   const finishedAgents = agents.filter((agent) => !isRunningStatus(agent.status))
-  const runningWorkers = workers.filter((worker) => worker.status === 'running')
   const matchedRunIds = new Set<string>()
   for (const agent of agents) {
     const run = matchNativeRun(agent, nativeRuns)
     if (run) matchedRunIds.add(run.runId)
   }
   const nativeOnlyRuns = nativeRuns.filter((run) => !matchedRunIds.has(run.runId))
-  const hasContent =
-    agents.length > 0 || runningWorkers.length > 0 || nativeOnlyRuns.length > 0
+  const hasContent = agents.length > 0 || nativeOnlyRuns.length > 0
   return (
     <div
       ref={panelRef}
@@ -774,9 +765,6 @@ export function SubAgentList({
               onArchive={onArchive}
             />
           ))}
-          {runningWorkers.map((worker) => (
-            <WorkerRow key={`worker:${worker.id}`} worker={worker} />
-          ))}
           {finishedAgents.map((agent) => (
             <SubAgentRow
               key={agent.id}
@@ -808,39 +796,6 @@ export function SubAgentList({
         </section>
       ) : null}
     </div>
-  )
-}
-
-/** A running background worker: the same two lines a sub-agent row shows. */
-function WorkerRow({ worker }: { worker: WorkerInfo }) {
-  const { t } = useI18n()
-  const task = worker.task || worker.agent || t('chat.activity.badge.worker')
-  const model = (worker.model ?? '').trim()
-  return (
-    <li
-      className="chat-subagent-item chat-worker-item"
-      data-testid="chat-worker-item"
-      data-worker={worker.id}
-      data-kind="worker"
-      data-status={worker.status}
-    >
-      <span className="chat-subagent-dot is-live" data-status={worker.status} />
-      <span className="chat-subagent-item-copy">
-        <span className="chat-subagent-item-task" title={task}>
-          {task}
-        </span>
-        <span className="chat-subagent-item-meta">
-          {model ? (
-            <span className="chat-subagent-item-model" data-testid="chat-worker-row-model">
-              {model}
-            </span>
-          ) : null}
-          <span className="chat-subagent-item-status" data-testid="chat-worker-row-status">
-            {statusLabel(t, worker.status)}
-          </span>
-        </span>
-      </span>
-    </li>
   )
 }
 

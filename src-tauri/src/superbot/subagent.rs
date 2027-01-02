@@ -706,6 +706,7 @@ impl RpcChild {
         prompt: &str,
     ) -> Result<Self, String> {
         let mut command = Command::new(&bundle.node);
+        anvil_catalog::runtime::process::hide_console(&mut command);
         command
             .arg(&bundle.cli)
             .args(args)

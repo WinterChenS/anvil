@@ -20,13 +20,40 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+/// Data directory the running app is actually using.
+///
+/// An explicit non-blank `ANVIL_DATA_DIR` wins (isolated acceptance/profile
+/// runs); otherwise keep the per-user `%USERPROFILE%\.anvil` default. Pure
+/// helper [`active_data_dir_from`] keeps tests off the process environment.
+pub fn active_data_dir_from(raw: Option<String>) -> PathBuf {
+    match raw {
+        Some(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
+        _ => crate::host::default_data_dir(),
+    }
+}
+
+/// Resolve the active data directory from the process environment.
+pub fn active_data_dir() -> PathBuf {
+    active_data_dir_from(std::env::var(crate::host::DATA_DIR_ENV).ok())
+}
+
+/// `<data dir>/workspace` for an explicit data directory.
+fn workspace_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("workspace")
+}
+
+/// Workspace for an explicit raw `ANVIL_DATA_DIR` value (domain seam for tests).
+pub fn default_workspace_for(raw_data_dir: Option<String>) -> PathBuf {
+    workspace_in(&active_data_dir_from(raw_data_dir))
+}
+
 /// Root the app writes into: `<data dir>/workspace` (`%USERPROFILE%\.anvil\workspace`).
 ///
 /// The default used to be `<home>/Anvil`, a second location next to the app's
 /// data directory. Keeping the workspace inside `.anvil` means one place to find
 /// (or delete) everything the app created.
 pub fn default_workspace() -> PathBuf {
-    crate::host::default_data_dir().join("workspace")
+    default_workspace_for(std::env::var(crate::host::DATA_DIR_ENV).ok())
 }
 
 /// Where projects created from the app are placed: `<workspace>/Projects`.
@@ -663,6 +690,29 @@ mod tests {
         assert_eq!(workspace.file_name().unwrap(), "workspace");
         assert_eq!(workspace.parent().unwrap(), crate::host::default_data_dir());
         assert_eq!(projects_root().parent().unwrap(), workspace);
+    }
+
+    #[test]
+    fn explicit_data_dir_owns_workspace_and_projects() {
+        let data = Path::new("explicit-anvil-data");
+        let workspace = workspace_in(data);
+        assert_eq!(workspace, data.join("workspace"));
+        assert_eq!(workspace.join("Projects"), data.join("workspace").join("Projects"));
+        assert_eq!(
+            active_data_dir_from(Some(r"D:\anvil-accept\data".to_string())),
+            PathBuf::from(r"D:\anvil-accept\data")
+        );
+        assert_eq!(
+            default_workspace_for(Some(r"D:\anvil-accept\data".to_string())),
+            PathBuf::from(r"D:\anvil-accept\data").join("workspace")
+        );
+        // Blank/absent overrides fall back to the per-user default.
+        assert_eq!(active_data_dir_from(Some("   ".to_string())), crate::host::default_data_dir());
+        assert_eq!(active_data_dir_from(None), crate::host::default_data_dir());
+        assert_eq!(
+            default_workspace_for(None),
+            crate::host::default_data_dir().join("workspace")
+        );
     }
 
     #[test]

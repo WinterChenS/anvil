@@ -1,8 +1,7 @@
 // A conversation can still have work running after its main turn is over: a
-// delegated sub-agent or a background worker outlives the turn that started it.
-// The history row for that conversation keeps the same spinner, driven by a
-// visual-only hint that must not be confused with `runningId` (which gates the
-// queued-turn drain).
+// delegated sub-agent outlives the turn that started it. The history row for
+// that conversation keeps the same spinner, driven by a visual-only hint that
+// must not be confused with `runningId` (which gates the queued-turn drain).
 
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -11,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppRoutes } from '../../../App'
 import { LanguageProvider } from '../../../i18n/LanguageProvider'
 import { ChatHistoryProvider, useChatHistory, type ChatHistory } from '../../../chat/ChatHistoryProvider'
-import type { TauriInternals, WorkerInfo } from '../../../host/tauri'
+import type { TauriInternals } from '../../../host/tauri'
 import type { RailSubAgent, RailView, SessionDetail, SessionSummary } from '../../../chat/client'
 
 const ALPHA = 'pi-a'
@@ -115,20 +114,6 @@ function agent(status: string): RailSubAgent {
   }
 }
 
-function worker(status: string): WorkerInfo {
-  return {
-    id: 'worker-1',
-    sessionId: ALPHA,
-    agent: 'scout',
-    task: 'background job',
-    model: null,
-    status,
-    startedAt: '2026-12-11T00:00:00Z',
-    elapsedMs: 0,
-  }
-}
-
-let workerRows: WorkerInfo[] = []
 let railAgents: Record<string, RailSubAgent[]> = {}
 
 function installAppHost() {
@@ -157,7 +142,6 @@ function installAppHost() {
       if (command === 'session_events') return []
       if (command === 'session_context' || command === 'session_context_list') return null
       if (command === 'session_rail') return railView(railAgents[sessionId] ?? [])
-      if (command === 'worker_overview') return workerRows
       return null
     },
     listen: async () => () => undefined,
@@ -185,7 +169,6 @@ async function openAlpha(user: ReturnType<typeof userEvent.setup>) {
 beforeEach(() => {
   window.localStorage.clear()
   document.documentElement.lang = 'zh-CN'
-  workerRows = []
   railAgents = {}
 })
 
@@ -194,24 +177,18 @@ afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__
 })
 
-describe('history activity from sub-agents and workers', () => {
-  it('spins the idle conversation while a background worker runs and clears when it ends', async () => {
+describe('history activity from sub-agents', () => {
+  it('never requests worker_overview and never spins a removed background worker', async () => {
     const user = userEvent.setup()
-    workerRows = [worker('running')]
     const host = installAppHost()
     renderApp()
     await openAlpha(user)
-
-    await waitFor(() =>
-      expect(screen.getByTestId(`chat-history-running-${ALPHA}`)).toBeInTheDocument(),
-    )
-    expect(screen.queryByTestId(`chat-history-running-${BETA}`)).toBeNull()
-
-    workerRows = [worker('completed')]
-    await waitFor(() => expect(screen.queryByTestId(`chat-history-running-${ALPHA}`)).toBeNull(), {
-      timeout: 4000,
-    })
-    expect(host.calls).toContain('worker_overview')
+    await waitFor(() => expect(host.calls).toContain('session_detail'))
+    // Cross the old 1.5s worker poll interval: the removed command must never
+    // be requested, and nothing else may leave the history row spinning.
+    await new Promise((resolve) => setTimeout(resolve, 1650))
+    expect(host.calls).not.toContain('worker_overview')
+    expect(screen.queryByTestId(`chat-history-running-${ALPHA}`)).toBeNull()
   }, 10_000)
 
   it('spins the idle conversation while a sub-agent runs and clears when it finishes', async () => {
@@ -235,7 +212,7 @@ describe('history activity from sub-agents and workers', () => {
 
   it('drops the activity spinner when the reader leaves the chat page', async () => {
     const user = userEvent.setup()
-    workerRows = [worker('running')]
+    railAgents = { [ALPHA]: [agent('running')] }
     installAppHost()
     renderApp()
     await openAlpha(user)

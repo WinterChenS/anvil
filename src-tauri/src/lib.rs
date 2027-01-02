@@ -63,7 +63,6 @@ pub mod system_theme;
 pub mod tray;
 pub mod workbench;
 pub mod workspace;
-pub mod workers;
 
 /// Every app command the host registers, in ACL order.
 ///
@@ -136,7 +135,6 @@ pub const APP_COMMANDS: &[&str] = &[
     "path_reveal",
     "path_copy",
     "path_download",
-    "worker_overview",
     "browser_open",
     "browser_open_path",
     "browser_tabs",

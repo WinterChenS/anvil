@@ -76,6 +76,16 @@ pub fn roster_for(policy: &str, concurrency: u32) -> String {
     anvil_session::subagents::roster(&dir, policy, concurrency)
 }
 
+/// Delegation block for native Pi `subagent` mode (bundled `pi-subagents`).
+///
+/// Unlike [`roster_for`], this lists only native-allowed builtin roles and
+/// describes `subagent`'s own background/async behavior instead of the legacy
+/// host-owned `background_worker` extension.
+#[must_use]
+pub fn native_roster_for(policy: &str, concurrency: u32) -> String {
+    anvil_session::subagents::native_roster(policy, concurrency)
+}
+
 /// One catalog row's standing in pi's directory.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

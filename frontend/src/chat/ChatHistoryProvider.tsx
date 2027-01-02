@@ -58,11 +58,11 @@ export interface ChatHistory {
   runningId: string | null
   setRunningId: (id: string | null) => void
   /**
-   * The session with a running sub-agent or background worker, or `null`.
+   * The session with a running sub-agent, or `null`.
    *
    * Visual-only: it drives the same history-row spinner as `runningId`, but a
-   * child or worker can outlive its parent turn, so it must not be mistaken for
-   * a running turn by the queue drain (`runningId` still owns that decision).
+   * child can outlive its parent turn, so it must not be mistaken for a running
+   * turn by the queue drain (`runningId` still owns that decision).
    */
   activityId: string | null
   setActivityId: (id: string | null) => void

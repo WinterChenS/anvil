@@ -282,6 +282,31 @@ fn timeout_error_text(error_str: &str) -> bool {
     lower.contains("timed out") || lower.contains("timeout") || lower.contains("time out")
 }
 
+/// `WSAETIMEDOUT` on Windows. Localized Windows error text has no English
+/// keyword, so the numeric code and `ErrorKind` are the locale-independent
+/// signals that a transport failure was a timeout.
+const WSAETIMEDOUT: i32 = 10_060;
+
+/// True when any link in the `source` chain is an I/O timeout. `ureq` keeps
+/// the underlying `io::Error` as the transport error's source, and `Display`
+/// text on non-English Windows locales cannot be matched by `timeout_error_text`.
+fn timeout_error_source(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let Some(io_error) = err.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) || io_error.raw_os_error() == Some(WSAETIMEDOUT)
+            {
+                return true;
+            }
+        }
+        current = err.source();
+    }
+    false
+}
+
 fn read_bounded(reader: impl Read) -> Result<Vec<u8>, String> {
     let mut buffer = Vec::new();
     reader
@@ -325,7 +350,7 @@ pub(crate) fn send_with_timeout(
         }
         Err(ureq::Error::Transport(error)) => {
             let text = scrub_text(&error.to_string(), secrets);
-            if timeout_error_text(&text) {
+            if timeout_error_source(&error) || timeout_error_text(&text) {
                 return Err(format!("请求超时（{} 秒）", timeout.as_secs().max(1)));
             }
             return Err(format!("请求失败（检查地址、端口和网络）：{text}"));
@@ -687,5 +712,41 @@ mod tests {
         assert!(tools[0].read_only);
         assert!(tools[1].read_only);
         assert!(!tools[2].read_only);
+    }
+
+    /// Wrapper with a `source` link, mimicking the transport error `ureq`
+    /// returns on a non-English Windows locale.
+    #[derive(Debug)]
+    struct WrappedIo(Box<dyn std::error::Error + 'static>);
+
+    impl std::fmt::Display for WrappedIo {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Network Error")
+        }
+    }
+
+    impl std::error::Error for WrappedIo {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    #[test]
+    fn timeout_source_reads_io_error_kind_when_text_is_localized() {
+        let message =
+            "由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 (os error 10060)";
+        assert!(!timeout_error_text(message));
+
+        let localized = std::io::Error::new(std::io::ErrorKind::TimedOut, message);
+        assert!(timeout_error_source(&WrappedIo(Box::new(localized))));
+
+        // `WSAETIMEDOUT` is also recognized by raw code when no `ErrorKind`
+        // mapping is available.
+        let raw_os = std::io::Error::from_raw_os_error(WSAETIMEDOUT);
+        assert!(timeout_error_source(&WrappedIo(Box::new(raw_os))));
+
+        // A genuine connection failure must not be reported as a timeout.
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, message);
+        assert!(!timeout_error_source(&WrappedIo(Box::new(refused))));
     }
 }

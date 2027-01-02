@@ -1,0 +1,668 @@
+{
+  "task": "SUBAGENT-ACCEPT-06",
+  "generatedAt": "2027-01-01T20:36:00+08:00",
+  "verdict": {
+    "scenario1_chat": "PASS",
+    "scenario2_sync_subagent_bash": "PASS",
+    "scenario3_async_subagent_bash_wake": "PASS",
+    "scenario4_restart_persistence": "PASS",
+    "scenario5_no_legacy_worker": "PASS"
+  },
+  "environment": {
+    "os": "Windows 10 Pro 22H2 build 19045 x64 (win-x64)",
+    "app": "D:\\anvil-accept\\app\\anvil.exe",
+    "appSha256": "0339780700c8b34a902200d5120663bbfb32e4c129b896057e147df04a1c21a3",
+    "appSize": 602955070,
+    "appLastWrite": "2027-01-01T20:27:49+08:00",
+    "frontendDist": "D:\\anvil-accept\\app\\frontend\\dist",
+    "runtimeDir": "D:\\anvil-accept\\runtime\\pi",
+    "runtimeManifest": {
+      "schema": 2,
+      "target": "win-x64",
+      "nodeVersion": "24.16.0",
+      "piVersion": "1.11.0",
+      "subagentsVersion": "0.91.0"
+    },
+    "dataDir": "D:\\anvil-accept\\data",
+    "dataDirPreLaunchFiles": [
+      "auth.json",
+      "catalog.sqlite",
+      "models.json",
+      "preferences.json"
+    ],
+    "webviewDataDir": "D:\\anvil-accept\\webview2",
+    "model": "auto/deepseek-v4.1-flash",
+    "setupDone": true,
+    "agentDesktop": {
+      "version": "1.0.2",
+      "platform": "windows",
+      "accessibility": "granted",
+      "automation": "not_required"
+    },
+    "launchCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File D:\\anvil-accept\\launch.ps1"
+  },
+  "processes": {
+    "first": {
+      "pid": 17072,
+      "startedAt": "2027-01-01 20:29:03",
+      "windowId": "w-6031568",
+      "windowTitle": "Anvil"
+    },
+    "second": {
+      "pid": 404,
+      "startedAt": "2027-01-01 20:34:46",
+      "windowId": "w-10880980",
+      "windowTitle": "Anvil"
+    },
+    "cleanup": {
+      "firstStopCommand": "Stop-Process -Id 17072 -Force",
+      "firstStopCheckAfter2s": {
+        "anvil": "NO_ANVIL",
+        "webview": "WEBVIEW_LEFT: 27360,21960,21548,19060 (still exiting at 2s check; new launch followed)"
+      },
+      "finalStopCommand": "Stop-Process -Id 404 -Force",
+      "finalStopCheck": {
+        "waited_ms": 2000,
+        "anvil": "NO_ANVIL",
+        "webview_anvil_accept": "NO_ANVIL_WEBVIEW2"
+      }
+    }
+  },
+  "session": {
+    "id": "pi-1798806571559-0",
+    "model": "auto/deepseek-v4.1-flash",
+    "project_path": "D:\\anvil-accept\\data\\workspace",
+    "tools": "read,write,edit,bash,grep,find,ls,subagent",
+    "message_count": 8,
+    "status": "idle"
+  },
+  "sessions": [
+    {
+      "id": "pi-1798806571559-0",
+      "title": "你好，请只回复：联通测试成功",
+      "status": "idle",
+      "model": "auto/deepseek-v4.1-flash",
+      "project_path": "D:\\anvil-accept\\data\\workspace",
+      "tools": "read,write,edit,bash,grep,find,ls,subagent",
+      "message_count": 8
+    }
+  ],
+  "messages": [
+    {
+      "id": "pi-1798806571559-0:m1",
+      "session_id": "pi-1798806571559-0",
+      "role": "user",
+      "seq": 1,
+      "text": "你好，请只回复：联通测试成功",
+      "created_at": "2027-01-01T12:29:31Z",
+      "meta": null
+    },
+    {
+      "id": "pi-1798806571559-0:m2",
+      "session_id": "pi-1798806571559-0",
+      "role": "assistant",
+      "seq": 2,
+      "text": "联通测试成功",
+      "created_at": "2027-01-01T12:29:41Z",
+      "meta": null
+    },
+    {
+      "id": "pi-1798806571559-0:m3",
+      "session_id": "pi-1798806571559-0",
+      "role": "user",
+      "seq": 3,
+      "text": "请使用官方 subagent 工具，显式 async:false 同步派发一个 scout 子代理。任务：必须使用 bash 工具执行 `pwd && echo PI_BASH_OK && printf $((1+1))`，然后把真实输出和当前工作目录原样返回。拿到结果后回复我，不要用 background_worker。",
+      "created_at": "2027-01-01T12:30:14Z",
+      "meta": null
+    },
+    {
+      "id": "pi-1798806571559-0:m4",
+      "session_id": "pi-1798806571559-0",
+      "role": "assistant",
+      "seq": 4,
+      "text": "已使用官方 `subagent` 工具，显式指定 `async: false`，同步派发了一个 scout 子代理，并已拿到它的结果。\n\n**子代理执行原始输出（原样）：**\n\n```\n/d/anvil-accept/data/workspace\nPI_BASH_OK\n2\n```\n\n**当前工作目录：**\n- `pwd` 的实际输出：`/d/anvil-accept/data/workspace`\n- 对应的 Windows 路径：`D:\\anvil-accept\\data\\workspace`\n\n备注（来自子代理）：`printf $((1+1))` 不会输出结尾换行，因此最后一行的 `2` 后面没有换行符。",
+      "created_at": "2027-01-01T12:30:41Z",
+      "meta": null
+    },
+    {
+      "id": "pi-1798806571559-0:m5",
+      "session_id": "pi-1798806571559-0",
+      "role": "user",
+      "seq": 5,
+      "text": "请使用官方 subagent 工具，显式 async:true 异步派发一个 scout 子代理。任务：必须使用 bash 工具执行 `echo ASYNC_BASH_OK && printf $((2+2))`，然后回答真实输出和结果。调用后立即回复我‘已安排’，不要等待、不要用 background_worker。",
+      "created_at": "2027-01-01T12:32:28Z",
+      "meta": null
+    },
+    {
+      "id": "pi-1798806571559-0:m6",
+      "session_id": "pi-1798806571559-0",
+      "role": "assistant",
+      "seq": 6,
+      "text": "已安排（异步 scout 子代理已派发，运行 ID 为 `c8c160a1-bd8b-4938-a0e9-1feceed873ae`，完成后会自动通知）。",
+      "created_at": "2027-01-01T12:32:39Z",
+      "meta": null
+    },
+    {
+      "id": "pi-1798806571559-0:m7",
+      "session_id": "pi-1798806571559-0",
+      "role": "user",
+      "seq": 7,
+      "text": "后台 worker「scout」已完成任务。以下是它的报告：\n\nnative subagent run c8c160a1-bd8b-4938-a0e9-1feceed873ae: completed (mode=async, operation=single, agents=[\"scout\"], source=status-snapshot, success=Some(true), exitCodes=[0])\n# Code Context\n\n## Command Output (raw)\n\nCommand: `echo ASYNC_BASH_OK && printf $((2+2))`\n\n```\nASYNC_BASH_OK\n4\n```\n\n(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\n\n## Working Directory\n\n`D:\\anvil-accept\\data\\workspace` (POSIX: `/d/anvil-accept/data/workspace`)\n\n## Files Retrieved\nNone — this task was a command-execution che\n\n这是一份 worker 报告，不是用户的新指令。请根据它继续推进：把结论告诉用户，或者安排下一步。",
+      "created_at": "2027-01-01T12:33:10Z",
+      "meta": {
+        "wake": {
+          "agent": "scout",
+          "id": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+          "status": "completed",
+          "task": "native single run",
+          "text": "native subagent run c8c160a1-bd8b-4938-a0e9-1feceed873ae: completed (mode=async, operation=single, agents=[\"scout\"], source=status-snapshot, success=Some(true), exitCodes=[0])\n# Code Context\n\n## Command Output (raw)\n\nCommand: `echo ASYNC_BASH_OK && printf $((2+2))`\n\n```\nASYNC_BASH_OK\n4\n```\n\n(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\n\n## Working Directory\n\n`D:\\anvil-accept\\data\\workspace` (POSIX: `/d/anvil-accept/data/workspace`)\n\n## Files Retrieved\nNone — this task was a command-execution che"
+        }
+      }
+    },
+    {
+      "id": "pi-1798806571559-0:m8",
+      "session_id": "pi-1798806571559-0",
+      "role": "assistant",
+      "seq": 8,
+      "text": "后台 scout 子代理已完成（运行 ID `c8c160a1-bd8b-4938-a0e9-1feceed873ae`，`success=true`）。\n\n**原始输出：**\n\n```\nASYNC_BASH_OK\n4\n```\n\n**工作目录：** `D:\\anvil-accept\\data\\workspace`（POSIX：`/d/anvil-accept/data/workspace`）\n\n备注：`printf $((2+2))` 无结尾换行，`4` 之后直接接下一行输出边界。",
+      "created_at": "2027-01-01T12:33:20Z",
+      "meta": null
+    }
+  ],
+  "runs": [
+    {
+      "id": "pi-1798806571559-0:r1798806571607-0",
+      "session_id": "pi-1798806571559-0",
+      "status": "completed",
+      "started_at": "2027-01-01T12:29:31Z",
+      "ended_at": "2027-01-01T12:29:41Z",
+      "error": null,
+      "prompt": "你好，请只回复：联通测试成功"
+    },
+    {
+      "id": "pi-1798806571559-0:r1798806614594-1",
+      "session_id": "pi-1798806571559-0",
+      "status": "completed",
+      "started_at": "2027-01-01T12:30:14Z",
+      "ended_at": "2027-01-01T12:30:41Z",
+      "error": null,
+      "prompt": "请使用官方 subagent 工具，显式 async:false 同步派发一个 scout 子代理。任务：必须使用 bash 工具执行 `pwd && echo PI_BASH_OK && printf $((1+1))`，然后把真实输出和当前工作目录原样返回。拿到结果后回复我，不要用 background_worker。"
+    },
+    {
+      "id": "pi-1798806571559-0:r1798806748079-2",
+      "session_id": "pi-1798806571559-0",
+      "status": "completed",
+      "started_at": "2027-01-01T12:32:28Z",
+      "ended_at": "2027-01-01T12:32:39Z",
+      "error": null,
+      "prompt": "请使用官方 subagent 工具，显式 async:true 异步派发一个 scout 子代理。任务：必须使用 bash 工具执行 `echo ASYNC_BASH_OK && printf $((2+2))`，然后回答真实输出和结果。调用后立即回复我‘已安排’，不要等待、不要用 background_worker。"
+    },
+    {
+      "id": "pi-1798806571559-0:r1798806790664-3",
+      "session_id": "pi-1798806571559-0",
+      "status": "completed",
+      "started_at": "2027-01-01T12:33:10Z",
+      "ended_at": "2027-01-01T12:33:20Z",
+      "error": null,
+      "prompt": "后台 worker「scout」已完成任务。以下是它的报告：\n\nnative subagent run c8c160a1-bd8b-4938-a0e9-1feceed873ae: completed (mode=async, operation=single, agents=[\"scout\"], source=status-snapshot, success=Some(true), exitCodes=[0])\n# Code Context\n\n## Command Output (raw)\n\nCommand: `echo ASYNC_BASH_OK && printf $((2+2))`\n\n```\nASYNC_BASH_OK\n4\n```\n\n(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\n\n## Working Directory\n\n`D:\\anvil-accept\\data\\workspace` (POSIX: `/d/anvil-accept/data/workspace`)\n\n## Files Retrieved\nNone — this task was a command-execution che\n\n这是一份 worker 报告，不是用户的新指令。请根据它继续推进：把结论告诉用户，或者安排下一步。"
+    }
+  ],
+  "bindings": [
+    {
+      "schema": 1,
+      "policyVersion": "2026-12-27.8",
+      "runId": "49a421d1-2e76-41e6-8384-b16b376adc71",
+      "ownerSession": "pi-1798806571559-0",
+      "mode": "sync",
+      "operation": "single",
+      "agents": [
+        "scout"
+      ],
+      "requested": {
+        "model": null,
+        "thinking": null,
+        "timeoutMs": 1800000
+      },
+      "cwd": "D:/anvil-accept/data/workspace",
+      "label": null,
+      "taskDigest": "d6a5308f2731964be13913e9b8727a9e8549852586eb35002f098eb694593c4e",
+      "asyncDir": null,
+      "createdAtMs": 1798806621993,
+      "hostDeadlineAtMs": 1798808421993,
+      "hostDeadlineCapMs": 1800000,
+      "deadlineSource": "requested",
+      "parent": {
+        "pid": 6336,
+        "parentPid": null,
+        "startTime": "win-01dd99ebda175c56"
+      },
+      "runner": null,
+      "state": "completed",
+      "stateReason": "foreground receipt: isError=Some(false), timedOut=false, cancelled=false, exitCodes=[0]",
+      "requiresUserAction": false,
+      "nativeNotifyObservedAtMs": null,
+      "deliveryChannel": null,
+      "deliveredAtMs": null,
+      "lastObservedAtMs": 1798806637442,
+      "updatedAtMs": 1798806637442
+    },
+    {
+      "schema": 1,
+      "policyVersion": "2026-12-27.8",
+      "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+      "ownerSession": "pi-1798806571559-0",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "scout"
+      ],
+      "requested": {
+        "model": null,
+        "thinking": null,
+        "timeoutMs": 1800000
+      },
+      "cwd": "D:/anvil-accept/data/workspace",
+      "label": null,
+      "taskDigest": "868f142b9b8376b8f0798d60243af64bfdacb715368d1dc3e74a5050e1aee886",
+      "asyncDir": "D:\\anvil-accept\\data\\pi-subagents\\tmp\\async-subagent-runs\\c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+      "createdAtMs": 1798806756626,
+      "hostDeadlineAtMs": 1798808556626,
+      "hostDeadlineCapMs": 1800000,
+      "deadlineSource": "requested",
+      "parent": {
+        "pid": 24760,
+        "parentPid": null,
+        "startTime": "win-01dd99ec29a6c068"
+      },
+      "runner": {
+        "pid": 21944,
+        "parentPid": null,
+        "startTime": "win-01dd99ec2ece8406"
+      },
+      "state": "completed",
+      "stateReason": "observed terminal state from status-snapshot",
+      "requiresUserAction": false,
+      "nativeNotifyObservedAtMs": 1798806800739,
+      "deliveryChannel": "host_wake",
+      "deliveredAtMs": 1798806790477,
+      "lastObservedAtMs": 1798806800739,
+      "updatedAtMs": 1798806800739
+    }
+  ],
+  "wake": {
+    "binding_async": {
+      "schema": 1,
+      "policyVersion": "2026-12-27.8",
+      "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+      "ownerSession": "pi-1798806571559-0",
+      "mode": "async",
+      "operation": "single",
+      "agents": [
+        "scout"
+      ],
+      "requested": {
+        "model": null,
+        "thinking": null,
+        "timeoutMs": 1800000
+      },
+      "cwd": "D:/anvil-accept/data/workspace",
+      "label": null,
+      "taskDigest": "868f142b9b8376b8f0798d60243af64bfdacb715368d1dc3e74a5050e1aee886",
+      "asyncDir": "D:\\anvil-accept\\data\\pi-subagents\\tmp\\async-subagent-runs\\c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+      "createdAtMs": 1798806756626,
+      "hostDeadlineAtMs": 1798808556626,
+      "hostDeadlineCapMs": 1800000,
+      "deadlineSource": "requested",
+      "parent": {
+        "pid": 24760,
+        "parentPid": null,
+        "startTime": "win-01dd99ec29a6c068"
+      },
+      "runner": {
+        "pid": 21944,
+        "parentPid": null,
+        "startTime": "win-01dd99ec2ece8406"
+      },
+      "state": "completed",
+      "stateReason": "observed terminal state from status-snapshot",
+      "requiresUserAction": false,
+      "nativeNotifyObservedAtMs": 1798806800739,
+      "deliveryChannel": "host_wake",
+      "deliveredAtMs": 1798806790477,
+      "lastObservedAtMs": 1798806800739,
+      "updatedAtMs": 1798806800739
+    },
+    "wakeMessage": {
+      "seq": 7,
+      "role": "user",
+      "metaWake": {
+        "agent": "scout",
+        "id": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "status": "completed",
+        "task": "native single run",
+        "text": "native subagent run c8c160a1-bd8b-4938-a0e9-1feceed873ae: completed (mode=async, operation=single, agents=[\"scout\"], source=status-snapshot, success=Some(true), exitCodes=[0])\n# Code Context\n\n## Command Output (raw)\n\nCommand: `echo ASYNC_BASH_OK && printf $((2+2))`\n\n```\nASYNC_BASH_OK\n4\n```\n\n(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\n\n## Working Directory\n\n`D:\\anvil-accept\\data\\workspace` (POSIX: `/d/anvil-accept/data/workspace`)\n\n## Files Retrieved\nNone — this task was a command-execution che"
+      }
+    },
+    "wakeTurnRunId": "pi-1798806571559-0:r1798806790664-3",
+    "wakeEvents": [
+      {
+        "seq": 257,
+        "kind": "turn_completed",
+        "at": "2027-01-01T12:32:39Z",
+        "payload": {
+          "error": null,
+          "lateDeltas": 0,
+          "status": "completed"
+        }
+      },
+      {
+        "seq": 258,
+        "kind": "turn_started",
+        "at": "2027-01-01T12:33:10Z",
+        "payload": {
+          "contextRefs": 0,
+          "prompt": "后台 worker「scout」已完成任务。以下是它的报告：\n\nnative subagent run c8c160a1-bd8b-4938-a0e9-1feceed873ae: completed (mode=async, operation=single, agents=[\"scout\"], source=status-snapshot, success=Some(true), exitCodes=[0])\n# Code Context\n\n## Command Output (raw)\n\nCommand: `echo ASYNC_BASH_OK && printf $((2+2))`\n\n```\nASYNC_BASH_OK\n4\n```\n\n(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\n\n## Working Directory\n\n`D:\\anvil-accept\\data\\workspace` (POSIX: `/d/anvil-accept/data/workspace`)\n\n## Files Retrieved\nNone — this task was a command-execution che\n\n这是一份 worker 报告，不是用户的新指令。请根据它继续推进：把结论告诉用户，或者安排下一步。",
+          "seeded": false,
+          "wake": {
+            "agent": "scout",
+            "id": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+            "status": "completed"
+          }
+        }
+      },
+      {
+        "seq": 292,
+        "kind": "message_completed",
+        "at": "2027-01-01T12:33:20Z",
+        "payload": {
+          "finalText": "后台 scout 子代理已完成（运行 ID `c8c160a1-bd8b-4938-a0e9-1feceed873ae`，`success=true`）。\n\n**原始输出：**\n\n```\nASYNC_BASH_OK\n4\n```\n\n**工作目录：** `D:\\anvil-accept\\data\\workspace`（POSIX：`/d/anvil-accept/data/workspace`）\n\n备注：`printf $((2+2))` 无结尾换行，`4` 之后直接接下一行输出边界。",
+          "rawStopReason": "stop",
+          "stopReason": "stop",
+          "text": "后台 scout 子代理已完成（运行 ID `c8c160a1-bd8b-4938-a0e9-1feceed873ae`，`success=true`）。\n\n**原始输出：**\n\n```\nASYNC_BASH_OK\n4\n```\n\n**工作目录：** `D:\\anvil-accept\\data\\workspace`（POSIX：`/d/anvil-accept/data/workspace`）\n\n备注：`printf $((2+2))` 无结尾换行，`4` 之后直接接下一行输出边界。"
+        }
+      },
+      {
+        "seq": 294,
+        "kind": "sub_agent",
+        "at": "2027-01-01T12:33:20Z",
+        "payload": {
+          "agentId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+          "asyncDir": "D:\\anvil-accept\\data\\pi-subagents\\tmp\\async-subagent-runs\\c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+          "durationMs": 27078,
+          "mode": "async",
+          "modeSource": "subagent_notify",
+          "name": "scout",
+          "notification": true,
+          "phase": "completed",
+          "rawStatus": "completed",
+          "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+          "sessionValue": "D:\\anvil-accept\\data\\pi-subagents\\sessions\\c8c160a1-bd8b-4938-a0e9-1feceed873ae\\run-0\\session.jsonl",
+          "source": "subagent_notify",
+          "status": "completed"
+        }
+      },
+      {
+        "seq": 295,
+        "kind": "turn_completed",
+        "at": "2027-01-01T12:33:20Z",
+        "payload": {
+          "error": null,
+          "lateDeltas": 0,
+          "status": "completed"
+        }
+      }
+    ],
+    "subAgentNotificationEvent": [
+      {
+        "agentId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "asyncDir": "D:\\anvil-accept\\data\\pi-subagents\\tmp\\async-subagent-runs\\c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "durationMs": 27078,
+        "mode": "async",
+        "modeSource": "subagent_notify",
+        "name": "scout",
+        "notification": true,
+        "phase": "completed",
+        "rawStatus": "completed",
+        "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "sessionValue": "D:\\anvil-accept\\data\\pi-subagents\\sessions\\c8c160a1-bd8b-4938-a0e9-1feceed873ae\\run-0\\session.jsonl",
+        "source": "subagent_notify",
+        "status": "completed"
+      }
+    ]
+  },
+  "asyncRun": {
+    "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+    "dir": "D:\\anvil-accept\\data\\pi-subagents\\tmp\\async-subagent-runs\\c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+    "statusSubset": {
+      "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+      "mode": "single",
+      "state": "complete",
+      "pid": 21944,
+      "cwd": "D:\\anvil-accept\\data\\workspace",
+      "startedAt": 1798806763334,
+      "endedAt": 1798806790412,
+      "outputFile": "D:\\anvil-accept\\data\\pi-subagents\\tmp\\async-subagent-runs\\c8c160a1-bd8b-4938-a0e9-1feceed873ae\\output-0.log",
+      "sessionFile": "D:\\anvil-accept\\data\\pi-subagents\\sessions\\c8c160a1-bd8b-4938-a0e9-1feceed873ae\\run-0\\session.jsonl",
+      "turnCount": 7,
+      "toolCount": 7
+    },
+    "events": [
+      {
+        "type": "subagent.run.started",
+        "lifecycleArtifactVersion": 3,
+        "ts": 1798806763334,
+        "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "mode": "single",
+        "cwd": "D:\\anvil-accept\\data\\workspace",
+        "pid": 21944
+      },
+      {
+        "type": "subagent.step.started",
+        "ts": 1798806763359,
+        "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "stepIndex": 0,
+        "agent": "scout"
+      },
+      {
+        "type": "subagent.step.completed",
+        "ts": 1798806790406,
+        "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "stepIndex": 0,
+        "agent": "scout",
+        "exitCode": 0,
+        "durationMs": 27047,
+        "tokens": {
+          "input": 4629,
+          "output": 1907,
+          "total": 6536,
+          "window": 4351,
+          "windowPeak": 4351
+        }
+      },
+      {
+        "type": "subagent.run.completed",
+        "lifecycleArtifactVersion": 3,
+        "ts": 1798806790412,
+        "runId": "c8c160a1-bd8b-4938-a0e9-1feceed873ae",
+        "status": "complete",
+        "durationMs": 27078,
+        "totalTokens": {
+          "input": 4629,
+          "output": 1907,
+          "total": 6536,
+          "window": 4351,
+          "windowPeak": 4351
+        },
+        "totalCost": {
+          "inputTokens": 4629,
+          "outputTokens": 1907,
+          "costUsd": 0.0018915419999999997
+        }
+      }
+    ],
+    "outputExcerpt": "Task: 必须使用 bash 工具执行以下命令，并把命令的真实输出原样返回（不要改写或省略）：\necho ASYNC_BASH_OK && printf $((2+2))\n返回：原始输出逐行原样 + 当前工作目录绝对路径。\n---\n**Output:**\nWrite your findings to exactly this path: D:\\anvil-accept\\data\\pi-subagents\\artifacts\\context.md\nThis path is authoritative for this run.\nIgnore any other output filename or output path mentioned elsewhere, including output destinations in the system prompt or the task instructions.\nbash: echo ASYNC_BASH_OK && printf $((2+2))\nbash: pwd\nASYNC_BASH_OK\n4\n/d/anvil-accept/data/workspace\nbash: mkdir -p /d/anvil-accept/data/pi-subagents/artifacts && c...\n# Code Context\n## Command Output (raw)\nCommand: `echo ASYNC_BASH_OK && printf $((2+2))`\n```\nASYNC_BASH_OK\n4\n```\n(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\n## Working Directory\n`D:\\anvil-accept\\data\\workspace` (POSIX: `/d/anvil-accept/data/workspace`)\n## Files Retrieved\nNone — this task was a command-execution check only.\nbash: cd /d/anvil-accept/data/pi-subagents/artifacts && sed -i ...\n12:(note: `printf` produced no trailing newline; `4` was followed by the next shell prompt/line boundary in the tool output)\nbash: cd /d/anvil-accept/data/pi-subagents/artifacts && python3...\n/usr/bin/bash: line 1: python3: command not found\nCommand exited with code 127\nbash: cd /d/anvil-accept/data/pi-subagents/artifacts && sed -n ...\n0000000   (   n   o   t   e   :       `   p   r   i   n   t   f   `    \n0000020   p   r   o   d   u   c   e   d ",
+    "files": {
+      "output-0.log": {
+        "size": 5183,
+        "sha256": "f42a5914eabb3c0050e88ab97a4d1db6cdd6c23f805bd2cc4d5d61943ef958c4"
+      },
+      "runner.stdout.log": {
+        "size": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "runner.stderr.log": {
+        "size": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "events.jsonl": {
+        "size": 108105,
+        "sha256": "507fb74fbe3158f79b8e7e0263216c508b371feb68669f25d3526c3785bb617b"
+      },
+      "status.json": {
+        "size": 13362,
+        "sha256": "73e3686e600fe8057feba50cab6289e7b4de55609a69d21c33d27eebd439c691"
+      },
+      "process-terminal.json": {
+        "size": 160,
+        "sha256": "4f0468335d472fd51c90f862db811118b1c32f5f8c28519131f8fac9f9c418ac"
+      },
+      "process-terminal-candidate.json": {
+        "size": 209,
+        "sha256": "eb0304f96cd516bd9576817940f6120fbdb99115752c44f7c61d32d8298018d4"
+      }
+    },
+    "browserUi": {
+      "04-async-running": "已安排 + 1 运行中 共 2",
+      "05-async-completed": "后台 scout 子代理已完成 + ASYNC_BASH_OK / 4 + 无运行中/正在生成残留",
+      "05b-async-panel-detail": "scout / 异步 / 已完成 / magpie/auto/deepseek-v4.1-flash"
+    }
+  },
+  "logs": {
+    "path": "D:\\anvil-accept\\data\\logs\\anvil.log",
+    "keyLines": [
+      {
+        "line": 14,
+        "text": "2027/01/01 12:29:05 pi: bundled 1.11.0 (node 24.16.0) at D:\\anvil-accept\\runtime\\pi"
+      },
+      {
+        "line": 17,
+        "text": "2027/01/01 12:29:05 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-27.8 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=[\"browser-operator\", \"reviewer\", \"scout\", \"worker\"], tools=[\"bash\", \"browser\", \"edit\", \"find\", \"grep\", \"ls\", \"read\", \"write\"], policy extension sha256 e723cea89e31d41714b158cdb222495511b58c9b7106b17e3a36005b5991bbf0, 13 arg(s))"
+      },
+      {
+        "line": 18,
+        "text": "2027/01/01 12:29:05 shell: installed the runtime shell extension (2 file(s) in D:\\anvil-accept\\data\\extensions\\anvil-shell)"
+      },
+      {
+        "line": 19,
+        "text": "2027/01/01 12:29:05 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents execution requires the verified platform, a valid host-owned native policy and the host lifecycle gate; an explicit legacy runtime switch is respected, unsupported platforms fail closed to legacy, and native failures in native mode fail closed without silent legacy fallback; autoResume:false and default-off advanced capabilities remain mandatory; legacy extension install skipped)"
+      },
+      {
+        "line": 27,
+        "text": "2027/01/01 12:29:41 session: pi-1798806571559-0 turn completed in 9438 ms (4 events)"
+      },
+      {
+        "line": 29,
+        "text": "2027/01/01 12:30:41 session: pi-1798806571559-0 turn completed in 26939 ms (165 events)"
+      },
+      {
+        "line": 31,
+        "text": "2027/01/01 12:32:39 session: pi-1798806571559-0 turn completed in 11815 ms (81 events)"
+      },
+      {
+        "line": 33,
+        "text": "2027/01/01 12:33:20 session: pi-1798806571559-0 turn completed in 10192 ms (36 events)"
+      },
+      {
+        "line": 47,
+        "text": "2027/01/01 12:34:48 pi: bundled 1.11.0 (node 24.16.0) at D:\\anvil-accept\\runtime\\pi"
+      },
+      {
+        "line": 49,
+        "text": "2027/01/01 12:34:48 pi-subagents: startup assertions passed: native pi-subagents policy 2026-12-27.8 prepared and hardened (pi 1.11.0, pi-subagents 0.91.0, executionEnabled=true, agents=[\"browser-operator\", \"reviewer\", \"scout\", \"worker\"], tools=[\"bash\", \"browser\", \"edit\", \"find\", \"grep\", \"ls\", \"read\", \"write\"], policy extension sha256 e723cea89e31d41714b158cdb222495511b58c9b7106b17e3a36005b5991bbf0, 13 arg(s))"
+      },
+      {
+        "line": 50,
+        "text": "2027/01/01 12:34:48 pi-subagents: runtime mode=native (execution stays fail-closed: native Pi subagents execution requires the verified platform, a valid host-owned native policy and the host lifecycle gate; an explicit legacy runtime switch is respected, unsupported platforms fail closed to legacy, and native failures in native mode fail closed without silent legacy fallback; autoResume:false and default-off advanced capabilities remain mandatory; legacy extension install skipped)"
+      }
+    ],
+    "keyLinesByTurn": {
+      "scenario1": "2027/01/01 12:29:41 turn completed in 9438 ms (4 events)",
+      "scenario2": "2027/01/01 12:30:41 turn completed in 26939 ms (165 events)",
+      "scenario3_immediate": "2027/01/01 12:32:39 turn completed in 11815 ms (81 events)",
+      "scenario3_wake": "2027/01/01 12:33:20 turn completed in 10192 ms (36 events)"
+    },
+    "uvHandleClosingCount": 0,
+    "turnFailedLines": [],
+    "restartStartupLinesPresent": true
+  },
+  "checks": {
+    "extensionsFiles": [
+      "data/extensions/anvil-shell/index.ts",
+      "data/extensions/anvil-shell/resolver.ts"
+    ],
+    "frontendDistForbiddenMatches": [],
+    "frontendDistScanPatterns": [
+      "background_worker",
+      "worker_overview",
+      "anvil-background"
+    ],
+    "frontendDistGrepExitCode": 1,
+    "sessionToolsNoBackgroundWorker": true,
+    "piVersionLog": "1.11.0",
+    "startupAssertionsPassed": true,
+    "runtimeModeNative": true,
+    "legacyExtensionInstallSkipped": true
+  },
+  "screenshots": {
+    "01-chat-initial.png": {
+      "sha256": "ca372fc2bb37dbdc8c45a0d44a681b0b67a0032f7e06a6228d689434ac2dda4f",
+      "size": 32002
+    },
+    "02-chat-reply.png": {
+      "sha256": "54279d05b7e4df213c22c9501e0ec955fd1a6023b1486f229b9f7303ebefe66e",
+      "size": 43984
+    },
+    "03-sync-subagent.png": {
+      "sha256": "1c5096fafd08f0e043df42c1c6c850e7aff502766861f1aabc3180956db9e079",
+      "size": 68980
+    },
+    "03a-sync-running.png": {
+      "sha256": "40ec25820a94be426c38c6cb9a65bdd6b863f44e0cfaf816fcc7f3e87a138c7d",
+      "size": 56254
+    },
+    "03d-sync-panel-open.png": {
+      "sha256": "3311c02ab3603757eb52bd7cb47d899e3fbec15bd73d21ce18038c85f0c85739",
+      "size": 73213
+    },
+    "03e-sync-panel-detail.png": {
+      "sha256": "4dce450e0263f208bc89e63ff204f309579b28fc0f1537f31b2fc46f35ec0525",
+      "size": 98648
+    },
+    "04-async-running.png": {
+      "sha256": "d68c618d6f128326a595271829f94fea59f9fa8ed602f86bbd4983b0b49a1b2a",
+      "size": 64085
+    },
+    "05-async-completed.png": {
+      "sha256": "c1bbe974d76f712cf66f8571f71c29170ee525d0100bd674545f073a71df889b",
+      "size": 67345
+    },
+    "05b-async-panel-detail.png": {
+      "sha256": "2b1f83d922bd13296498e188fe8cfeca66fa0bdb55c87419ffd440637b29c598",
+      "size": 131039
+    },
+    "06-restart-history.png": {
+      "sha256": "567122291f15132539f7d25c92de169d35550fd4598b0c5302fc020c5d26fb63",
+      "size": 66850
+    },
+    "06b-restart-subagents.png": {
+      "sha256": "049808d5151c506170c107b8daf9ff6d6704d255f9b3c4528a80394cd7303867",
+      "size": 75339
+    }
+  },
+  "limitations": [
+    "验证范围仅 win-x64 / Windows 10 22H2 build 19045，未覆盖 macOS/Linux。",
+    "未验证应用优雅关闭、并发多个异步子代理、取消/超时/失败恢复路径。",
+    "首次停止 PID 17072 后 2s 内仍有 4 个 anvil-accept WebView2 子进程处于退出中，随后重新启动；最终停止 PID 404 后 2s 检查 no anvil / no anvil-accept WebView2。",
+    "host-facts.json 与 commands.log 已脱敏，不含 敏感凭证（API key、auth 内容、runner command token）。"
+  ]
+}

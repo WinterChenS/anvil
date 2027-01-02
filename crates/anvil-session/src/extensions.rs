@@ -44,6 +44,9 @@ const ENTRY_FILES: &[&str] = &["index.ts", "agents.ts", "README.md"];
 pub struct PiSubagentStatus {
     /// The extension entry point exists in the agent directory.
     pub installed: bool,
+    /// The bundled native `pi-subagents` runtime is the active delegation path.
+    /// In that mode the legacy example extension is intentionally unnecessary.
+    pub native: bool,
     /// `<agent-dir>`; shown so the user can open it.
     pub agent_dir: String,
     /// `<agent-dir>/extensions/subagent`; exists only after an install.
@@ -497,8 +500,13 @@ fn status_at(agent_dir: &Path, source: Option<&Path>, detected: bool) -> PiSubag
         (Some(installed), Some(packaged)) => installed != packaged,
         _ => false,
     };
+    let native = matches!(
+        crate::native_subagents::read_mode(agent_dir),
+        crate::native_subagents::SubagentRuntimeMode::Native
+    );
     PiSubagentStatus {
         installed,
+        native,
         agent_dir: display_path(agent_dir),
         extension_dir: display_path(&dir),
         source: source.map(display_path),
@@ -530,6 +538,7 @@ pub fn pi_subagent_status() -> PiSubagentStatus {
         }
         None => PiSubagentStatus {
             installed: false,
+            native: false,
             agent_dir: String::new(),
             extension_dir: String::new(),
             source: source.as_ref().map(|path| display_path(path)),
@@ -781,103 +790,58 @@ fn install_shell_extension_into(agent: &Path) -> Result<ShellExtensionInstall> {
     })
 }
 
-/// Directory name of the background-worker extension this build installs.
-pub const BACKGROUND_EXTENSION_NAME: &str = "anvil-background";
+/// Directory name of the retired `background_worker` extension. Kept private:
+/// the only remaining use is withdrawing a copy an older build installed.
+const BACKGROUND_EXTENSION_NAME: &str = "anvil-background";
 
-/// Source of the `background_worker` tool.
-///
-/// It is installed next to `subagent` on purpose: it imports `../subagent/agents.ts`
-/// for agent discovery, so an agent the user wrote once is visible to both
-/// shapes. Embedded for the same reason as the shell extension — the extension
-/// runs inside pi, not next to the frontend bundle.
-const BACKGROUND_EXTENSION_SOURCE: &str =
-    include_str!("../../../src-tauri/assets/anvil-background/index.ts");
-
-/// What one background-extension install wrote.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackgroundExtensionInstall {
-    /// `<agent-dir>/extensions/anvil-background`; shown so the reader can open it.
-    pub dir: String,
-    /// Files written; zero means the installed copy was already current.
-    pub written: usize,
-}
-
-/// Install (or update) the tool that hands a job to the host and returns.
-///
-/// Idempotent: a current copy is left untouched, so startup can call it every
-/// launch without touching the disk.
-pub fn install_background_extension() -> Result<BackgroundExtensionInstall> {
+/// Remove the retired host-owned `background_worker` extension so an older
+/// install cannot keep exposing a second, non-Pi delegation path beside the
+/// official `pi-subagents` tool. Idempotent.
+pub fn withdraw_background_extension() -> std::result::Result<bool, String> {
     let agent = agent_dir().ok_or_else(|| {
-        Error::NotFound(
-            "cannot resolve pi's agent directory: neither PI_CODING_AGENT_DIR nor HOME is set"
-                .to_string(),
-        )
+        "cannot resolve pi's agent directory: neither PI_CODING_AGENT_DIR nor HOME is set"
+            .to_string()
     })?;
-    install_background_at(&agent)
+    withdraw_background_extension_from(&agent)
 }
 
-/// The pure half: write (or withdraw) the companion under an explicit agent dir.
-fn install_background_at(agent: &Path) -> Result<BackgroundExtensionInstall> {
+/// Remove the retired `background_worker` extension from one explicit agent
+/// directory. Desktop startup passes the loaded bundle's `agent_dir` so a
+/// missing/broken bundle never falls back to the user's `~/.pi` tree.
+pub fn withdraw_background_extension_from(agent: &Path) -> std::result::Result<bool, String> {
+    withdraw_background_at(agent)
+}
+
+fn withdraw_background_at(agent: &Path) -> std::result::Result<bool, String> {
     let dir = agent.join("extensions").join(BACKGROUND_EXTENSION_NAME);
-    // This extension imports `../subagent/agents.ts`. pi treats a load error as
-    // fatal for the whole session, so a companion that cannot resolve its one
-    // dependency must not be left on disk: without this guard, removing the
-    // subagent extension would stop *every* turn from starting.
-    let companion = agent.join("extensions").join("subagent");
-    if !(has_entry(&companion) && companion.join("agents.ts").is_file()) {
-        // pi treats a load error as fatal for the whole session, so a companion
-        // that cannot resolve its dependency must not stay on disk: without
-        // this, removing the subagent extension would stop every turn.
-        let _ = std::fs::remove_dir_all(&dir);
-        return Ok(BackgroundExtensionInstall {
-            dir: display_path(&dir),
-            written: 0,
-        });
+    if !dir.exists() {
+        return Ok(false);
     }
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("index.ts");
-    let current = std::fs::read_to_string(&path).ok();
-    let mut written = 0;
-    if current.as_deref() != Some(BACKGROUND_EXTENSION_SOURCE) {
-        std::fs::write(&path, BACKGROUND_EXTENSION_SOURCE)?;
-        written = 1;
-    }
-    Ok(BackgroundExtensionInstall {
-        dir: display_path(&dir),
-        written,
-    })
+    std::fs::remove_dir_all(&dir)
+        .map_err(|error| format!("remove {}: {error}", dir.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The background tool is a companion: it imports the subagent extension's
-    /// agent discovery. Installing it while that dependency is absent would
-    /// make pi fail to load its extensions, which kills every turn - so the
-    /// install has to be able to withdraw its own copy too.
     #[test]
-    fn the_background_extension_follows_its_dependency() {
-        let root = temp_root("background");
-        let agent = root.join("agent");
-        let companion = agent.join("extensions/subagent");
-        std::fs::create_dir_all(&companion).expect("companion");
-        std::fs::write(companion.join("index.ts"), "export default function () {}\n").expect("index");
-        std::fs::write(companion.join("agents.ts"), "export const x = 1;\n").expect("agents");
+    fn withdraw_background_extension_from_only_touches_the_given_agent_dir() {
+        let root = temp_root("withdraw");
+        let bundled = root.join("bundled-agent");
+        let user = root.join("user-agent");
+        for agent in [&bundled, &user] {
+            let dir = agent.join("extensions/anvil-background");
+            std::fs::create_dir_all(&dir).expect("extension dir");
+            std::fs::write(dir.join("index.ts"), "export default function () {}\n").expect("index");
+        }
 
-        let installed = install_background_at(&agent).expect("install");
-        assert_eq!(installed.written, 1);
-        assert!(agent.join("extensions/anvil-background/index.ts").is_file());
-        // Idempotent: a second call writes nothing.
-        assert_eq!(install_background_at(&agent).expect("again").written, 0);
-
-        // Removing the dependency withdraws the companion, so pi can still
-        // start with the extension gone.
-        std::fs::remove_dir_all(&companion).expect("remove companion");
-        let withdrawn = install_background_at(&agent).expect("withdraw");
-        assert_eq!(withdrawn.written, 0);
-        assert!(!agent.join("extensions/anvil-background/index.ts").exists());
+        assert!(withdraw_background_extension_from(&bundled).expect("withdraw bundled"));
+        assert!(!bundled.join("extensions/anvil-background").exists());
+        assert!(user.join("extensions/anvil-background/index.ts").is_file());
+        assert!(!withdraw_background_extension_from(&bundled).expect("idempotent"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn temp_root(tag: &str) -> PathBuf {
@@ -1294,7 +1258,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_install_update_and_background_are_unchanged_by_a_native_switch() {
+    fn legacy_install_and_update_are_unchanged_by_a_native_switch() {
         use crate::native_subagents::{read_mode, write_mode, SubagentRuntimeMode};
 
         let root = temp_root("legacy-mode-regression");
@@ -1302,7 +1266,7 @@ mod tests {
         let agent_dir = root.join("agent");
         std::fs::create_dir_all(&agent_dir).expect("agent dir");
         // Native mode persisted in the isolated state file must not change the
-        // legacy copy/update/background paths or generate native config.
+        // legacy copy/update paths or generate native config.
         write_mode(&agent_dir, SubagentRuntimeMode::Native).expect("native switch");
         assert_eq!(read_mode(&agent_dir), SubagentRuntimeMode::Native);
 
@@ -1310,10 +1274,6 @@ mod tests {
         assert_eq!(first.written, 6, "{first:?}");
         assert_eq!(first.skipped, 0);
         assert!(first.status.installed);
-        let background = install_background_at(&agent_dir).expect("background companion");
-        assert_eq!(background.written, 1);
-        assert!(agent_dir.join("extensions/anvil-background/index.ts").is_file());
-
         // A user-edited agent survives the update and the extension source moves.
         let custom = agent_dir.join("agents/custom.md");
         std::fs::write(&custom, "# mine\n").expect("custom");

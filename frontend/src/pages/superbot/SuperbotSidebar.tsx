@@ -55,6 +55,8 @@ import {
   AnviAuditPanel,
   AnviWorkspacePanel,
   anviSubagentActiveCount,
+  piSubagentTaskActive,
+  uniquePiSubagentTasks,
 } from './AnviPanels'
 import type { AnviUiReadState } from './useAnviUi'
 
@@ -1272,7 +1274,17 @@ export default function SuperbotSidebar({
   }
 
   const active = TAB_META.find((entry) => entry.id === tab) ?? TAB_META[0]
-  const activeAgentCount = anviSubagentActiveCount(anvi.snapshot.subagents)
+  // Pi-native subagent work lives in the superbot snapshot's `tasks`; merge it
+  // with the legacy anvi_ui subagent rows without double-counting shared ids.
+  const piSubagentTasks = useMemo(
+    () => snapshot.tasks.filter((task) => task.kind === 'subagent'),
+    [snapshot.tasks],
+  )
+  const visiblePiTasks = uniquePiSubagentTasks(anvi.snapshot.subagents, piSubagentTasks)
+  const activeAgentCount =
+    anviSubagentActiveCount(anvi.snapshot.subagents) +
+    visiblePiTasks.filter(piSubagentTaskActive).length
+  const totalAgentCount = anvi.snapshot.subagents.length + visiblePiTasks.length
 
   return (
     <aside
@@ -1319,7 +1331,7 @@ export default function SuperbotSidebar({
                   data-testid="superbot-side-tab-agents-count"
                   aria-label={t('superbot.agents.count', {
                     active: activeAgentCount,
-                    total: anvi.snapshot.subagents.length,
+                    total: totalAgentCount,
                   })}
                 >
                   {activeAgentCount}
@@ -1395,6 +1407,7 @@ export default function SuperbotSidebar({
             language={language}
             t={t}
             onRefresh={onAnviRefresh}
+            piTasks={piSubagentTasks}
           />
         ) : null}
         {tab === 'audit' ? (

@@ -3,8 +3,9 @@
 // The panel only talks to two typed host commands: a throttled, read-only
 // status read (`native_subagents_status`, with optional bounded `reattach` for
 // one run) and an explicit trusted-UI control (`native_subagents_control`).
-// There is no log scan on panel open, no polling while the panel is closed or
-// the conversation is a sample, and no automatic resume/replay.
+// There is no log scan on panel open, no polling for a sample/sessionless view,
+// no automatic resume/replay, and leftover non-terminal local rows only extend
+// polling for a bounded window after the panel/turn activity ends.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -21,6 +22,25 @@ import {
 export const NATIVE_STATUS_POLL_MS = 4_000
 /** Minimum gap between read-only status reads (manual refresh throttle). */
 export const NATIVE_STATUS_MIN_INTERVAL_MS = 1_500
+/**
+ * How long leftover non-terminal local rows may keep the poller alive after
+ * the turn and panel/trigger are gone. A stale `pending`/`unknown` row must
+ * not poll forever.
+ */
+export const NATIVE_STATUS_PENDING_TIMEOUT_MS = 10 * 60_000
+
+/** Host terminal states; anything else still needs the host to settle it. */
+const NATIVE_TERMINAL_STATES: ReadonlySet<string> = new Set([
+  'completed',
+  'failed',
+  'cancelled',
+  'timed_out',
+  'interrupted',
+])
+
+export function isNativeRunTerminal(state: string): boolean {
+  return NATIVE_TERMINAL_STATES.has(state)
+}
 
 export interface NativeSubagentsClient {
   status: (input: { sessionId: string; runId?: string; reattach?: boolean }) => Promise<NativeRunView[]>
@@ -87,13 +107,19 @@ export function useNativeSubagents({
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [receipt, setReceipt] = useState<NativeControlReceipt | null>(null)
+  const hasPendingRuns = runs.some((row) => !isNativeRunTerminal(row.state))
+  const [pendingExpired, setPendingExpired] = useState(false)
 
   const clientRef = useRef(client)
   clientRef.current = client
   const sessionRef = useRef(sessionId)
   sessionRef.current = sessionId
-  const activeRef = useRef(Boolean(sessionId) && !sample && active)
-  activeRef.current = Boolean(sessionId) && !sample && active
+  const pendingSinceRef = useRef<number | null>(null)
+  // Poll when the page asks for it or while any local run is still
+  // non-terminal; sample and sessionless views never poll.
+  const polling = Boolean(sessionId) && !sample && (active || (hasPendingRuns && !pendingExpired))
+  const activeRef = useRef(polling)
+  activeRef.current = polling
   const generationRef = useRef(0)
   const lastFetchRef = useRef(Number.NEGATIVE_INFINITY)
   const busyRef = useRef<string | null>(null)
@@ -107,12 +133,31 @@ export function useNativeSubagents({
     generationRef.current += 1
     lastFetchRef.current = Number.NEGATIVE_INFINITY
     busyRef.current = null
+    pendingSinceRef.current = null
+    setPendingExpired(false)
     setRuns([])
     setError(null)
     setBusy(null)
     setReceipt(null)
     if (!sessionId || sample) return
   }, [sessionId, sample])
+
+  // Bound how long leftover non-terminal rows can extend polling on their own.
+  useEffect(() => {
+    if (sample || !sessionId || !hasPendingRuns) {
+      pendingSinceRef.current = null
+      setPendingExpired(false)
+      return
+    }
+    if (pendingSinceRef.current === null) pendingSinceRef.current = Date.now()
+    const remaining = NATIVE_STATUS_PENDING_TIMEOUT_MS - (Date.now() - pendingSinceRef.current)
+    if (remaining <= 0) {
+      setPendingExpired(true)
+      return
+    }
+    const timer = window.setTimeout(() => setPendingExpired(true), remaining)
+    return () => window.clearTimeout(timer)
+  }, [sample, sessionId, hasPendingRuns])
 
   const refresh = useCallback(async (force = false) => {
     const current = sessionRef.current
@@ -133,7 +178,7 @@ export function useNativeSubagents({
   }, [])
 
   useEffect(() => {
-    if (sample || !sessionId || !active) return
+    if (!polling) return
     let disposed = false
     void refresh(true)
     const timer = window.setInterval(() => {
@@ -145,7 +190,7 @@ export function useNativeSubagents({
       disposed = true
       window.clearInterval(timer)
     }
-  }, [sample, sessionId, active, refresh])
+  }, [polling, sessionId, refresh])
 
   const reattach = useCallback(async (runId: string) => {
     const current = sessionRef.current

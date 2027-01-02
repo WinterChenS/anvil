@@ -939,7 +939,6 @@ fn capability_grants_only_the_main_window_and_the_host_commands() {
             "allow-path-reveal",
             "allow-path-copy",
             "allow-path-download",
-            "allow-worker-overview",
             "allow-browser-open",
             "allow-browser-open-path",
             "allow-browser-tabs",

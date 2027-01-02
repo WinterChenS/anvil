@@ -124,9 +124,9 @@ describe('history panel running indicator', () => {
     expect(screen.queryByTestId('chat-history-running-s-1')).toBeNull()
   })
 
-  it('spins an idle row whose activityId has a running sub-agent or worker', () => {
+  it('spins an idle row whose activityId has a running sub-agent', () => {
     // The main turn already ended (status idle, runningId null) but a child
-    // agent or worker is still running in s-2.
+    // agent is still running in s-2.
     renderPanel(null, null, 's-2')
     expect(screen.getByTestId('chat-history-running-s-2')).toBeInTheDocument()
     expect(screen.queryByTestId('chat-history-running-s-1')).toBeNull()

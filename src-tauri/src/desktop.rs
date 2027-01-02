@@ -302,7 +302,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             crate::file_actions::path_reveal,
             crate::file_actions::path_copy,
             crate::file_actions::path_download,
-            crate::workers::worker_overview,
             crate::browser::browser_open,
             crate::browser::browser_open_path,
             crate::browser::browser_tabs,
@@ -746,8 +745,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // native switch is active (default on the verified platform; legacy
             // elsewhere) and the native execution gate/platform checks pass.
             let native_data_dir = app.state::<HostState>().config.data_dir.clone();
-            if anvil_session::native_subagents::read_mode(&native_data_dir)
-                == anvil_session::native_subagents::SubagentRuntimeMode::Native
+            let subagent_mode = anvil_session::native_subagents::read_mode(&native_data_dir);
+            if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native
                 && anvil_session::native_subagents::native_execution_enabled()
                 && anvil_session::native_subagents::native_platform_supported()
             {
@@ -763,9 +762,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             // send and the scheduler ticks only while enabled && proactive;
             // shutdown stops it on exit.
             app.manage(crate::superbot::host::start(app.handle().clone()));
-            // Background workers: the queue the `background_worker` tool writes
-            // to, the children this host owns, and the wake-up when they finish.
-            crate::workers::start(app.handle().clone());
             // Channel supervisors run after the window and worker plumbing are
             // ready; startup status flips are emitted for the UI to pick up.
             crate::channels::runtime::start(app.handle().clone());
@@ -789,9 +785,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // runtime ("Error opening file for writing"). Ask every session
                 // to stop before the process goes away.
                 handle.state::<SessionState>().shutdown();
-                // Workers are children of this process, not of pi: nothing else
-                // would stop them once the window is gone.
-                crate::workers::shutdown();
                 // PI-SUBAGENT-04: detached native subagent runners observed by
                 // this host are identity-verified, stopped and marked
                 // interrupted so nothing keeps working or auto-resumes after
@@ -952,6 +945,21 @@ fn start_bundled_runtime(app: &tauri::App) {
                     )),
                 }
             }
+            // The host-owned `background_worker` extension is retired: delegation
+            // is owned by the bundled official `pi-subagents` extension. Withdraw
+            // any copy an older build installed only from the verified bundle's
+            // own agent directory; a failed bundle load must never fall back to
+            // touching the user's `~/.pi`.
+            match anvil_session::extensions::withdraw_background_extension_from(&bundle.agent_dir) {
+                Ok(true) => host
+                    .config
+                    .log
+                    .info("pi: removed the retired background_worker extension"),
+                Ok(false) => {}
+                Err(error) => host.config.log.info(&format!(
+                    "pi: could not remove retired background_worker extension: {error}"
+                )),
+            }
         }
         Err(error) => {
             host.config.log.info(&format!(
@@ -1018,7 +1026,7 @@ fn start_bundled_runtime(app: &tauri::App) {
     }
 
     if subagent_mode == anvil_session::native_subagents::SubagentRuntimeMode::Native {
-        // Native mode is selected (default on verified macOS arm64): keep
+        // Native mode is selected (default on verified platforms): keep
         // legacy extension files/agents untouched and do not install legacy
         // subagent/background extensions. Platform/policy/lifecycle failures
         // still fail closed in `session.rs`; rollback is writing `legacy` to
@@ -1030,42 +1038,9 @@ fn start_bundled_runtime(app: &tauri::App) {
             "pi-subagents: runtime mode=native (execution stays fail-closed: {reason}; legacy extension install skipped)"
         ));
     } else {
-        // Delegation is part of the shipped runtime, not an optional plugin the
-        // reader has to discover in settings. Install it once when this build first
-        // sees a profile; `install_pi_subagent` is idempotent and leaves agent and
-        // prompt files the user edited alone.
-        {
-            use anvil_session::extensions::{install_pi_subagent, pi_subagent_status};
-            let before = pi_subagent_status();
-            if !before.installed && before.can_install {
-                match install_pi_subagent() {
-                    Ok(report) => host.config.log.info(&format!(
-                        "pi: installed the bundled subagent extension ({} agent(s), {} prompt(s))",
-                        report.status.agents, report.status.prompts
-                    )),
-                    Err(error) => host.config.log.info(&format!(
-                        "pi: could not install the bundled subagent extension: {}",
-                        error.to_wire()
-                    )),
-                }
-            }
-        }
-
-        // The tool that lets a long job outlive its turn. Installed next to
-        // `subagent` (it imports that extension's agent discovery), and refreshed
-        // on every launch so an upgrade replaces the copy the old build wrote.
-        match anvil_session::extensions::install_background_extension() {
-            Ok(report) if report.written > 0 => host.config.log.info(&format!(
-                "pi: installed the background worker extension at {}",
-                report.dir
-            )),
-            Ok(_) => {}
-            Err(error) => host.config.log.info(&format!(
-                "pi: could not install the background worker extension: {}",
-                error.to_wire()
-            )),
-        }
-
+        // The retired `subagent` example extension is no longer copied at
+        // startup: delegation belongs to the bundled official `pi-subagents`
+        // plugin. Saved sub-agent rows are still reconciled below.
         // A sub agent saved by an older build has a row and no file, so pi has never
         // been able to delegate to it. Reconcile once at startup instead of waiting
         // for the user to press 保存 again.

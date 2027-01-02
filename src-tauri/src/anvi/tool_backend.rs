@@ -52,6 +52,7 @@ pub(crate) const MAX_WAIT_EVENTS: usize = 30;
 pub(crate) const MAX_WAIT_WORKSPACE_EVENTS: usize = 12;
 const MAX_ERROR_CHARS: usize = 300;
 const MAX_DETAIL_CHARS: usize = 300;
+const PANEL_SETTLE_POLL_MS: u64 = 100;
 
 /// Supervisor-facing runtime surface used by the generic tool backend. The
 /// production implementation is `AnviBrowserRuntime<B>` for any broker `B`
@@ -149,6 +150,11 @@ pub(crate) trait AnviSupervisorRuntime: Send + Sync + 'static {
     ) -> Result<(PageContent, BrowserObservation, super::DirectLoginPreparation), SessionError>;
     /// Direct explicit close of the owned page binding.
     fn direct_close(&self, session: &BrowserSessionId) -> Result<bool, SessionError>;
+    /// Bounded settle window for the pane mount/show race after browser.open.
+    /// Test/fake runtimes keep the zero default so their errors stay instant.
+    fn panel_settle_budget(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 impl<B: BrowserBroker + Send + 'static> AnviSupervisorRuntime
@@ -290,6 +296,14 @@ impl<B: BrowserBroker + Send + 'static> AnviSupervisorRuntime
 
     fn direct_close(&self, session: &BrowserSessionId) -> Result<bool, SessionError> {
         super::AnviBrowserRuntime::direct_close(self, session)
+    }
+
+    fn panel_settle_budget(&self) -> Duration {
+        if super::AnviBrowserRuntime::has_host_app(self) {
+            Duration::from_millis(2_000)
+        } else {
+            Duration::ZERO
+        }
     }
 }
 
@@ -630,6 +644,35 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher>
         String::from(
             "browser.operator.* 已停用：Anvi 主模型现在直接操作专属隔离浏览器页面，请改用 browser.open / browser.observe / browser.text / browser.html / browser.act / browser.close，不要等待或启动嵌套 browser-operator 子代理。",
         )
+    }
+
+    /// Retry fail-closed `Unavailable` results briefly while the host browser
+    /// pane mounts after browser.open. Other errors (TabClosed/NotFound/policy/
+    /// approval) are never retried, and a zero budget returns immediately.
+    fn with_panel_settle<T>(
+        &self,
+        mut call: impl FnMut() -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        let budget = self.runtime.panel_settle_budget();
+        if budget.is_zero() {
+            return call();
+        }
+        let deadline = Instant::now() + budget;
+        loop {
+            match call() {
+                Err(error @ SessionError::Broker(anvil_browser_session::BrokerError::Unavailable(_))) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(error);
+                    }
+                    let sleep = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(PANEL_SETTLE_POLL_MS));
+                    thread::sleep(sleep);
+                }
+                other => return other,
+            }
+        }
     }
 
     fn session_from_args(&self, args: &Value) -> Result<BrowserSessionId, String> {
@@ -1193,8 +1236,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
         let session = self.session_from_args(args)?;
         let url = Self::http_url(&Self::required_text(args, "url")?)?;
         let (outcome, prep) = self
-            .runtime
-            .direct_open(&session, &url)
+            .with_panel_settle(|| self.runtime.direct_open(&session, &url))
             .map_err(|error| session_error("打开页面", error))?;
         let tab_id = Some(outcome.tab.tab_id.clone()).filter(|id| !id.trim().is_empty());
         Ok(self.observation_result(&session, tab_id, &outcome.observation, Some(&prep)))
@@ -1203,8 +1245,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
     fn observe(&self, args: &Value) -> Result<Value, String> {
         let session = self.session_from_args(args)?;
         let (observation, prep) = self
-            .runtime
-            .direct_observe(&session)
+            .with_panel_settle(|| self.runtime.direct_observe(&session))
             .map_err(|error| session_error("观察页面", error))?;
         let tab_id = self.tab_id_for(&session);
         Ok(self.observation_result(&session, tab_id, &observation, Some(&prep)))
@@ -1214,8 +1255,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
         let session = self.session_from_args(args)?;
         let selector = Self::optional_selector(args)?;
         let (content, observation, prep) = self
-            .runtime
-            .direct_page_text(&session, selector.as_deref())
+            .with_panel_settle(|| self.runtime.direct_page_text(&session, selector.as_deref()))
             .map_err(|error| session_error("读取页面文本", error))?;
         let max_chars = args
             .get("maxChars")
@@ -1247,8 +1287,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
         let session = self.session_from_args(args)?;
         let selector = Self::optional_selector(args)?;
         let (content, observation, prep) = self
-            .runtime
-            .direct_page_html(&session, selector.as_deref())
+            .with_panel_settle(|| self.runtime.direct_page_html(&session, selector.as_deref()))
             .map_err(|error| session_error("读取页面 HTML", error))?;
         let max_chars = args
             .get("maxChars")
@@ -1279,8 +1318,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
     fn close(&self, args: &Value) -> Result<Value, String> {
         let session = self.session_from_args(args)?;
         let closed = self
-            .runtime
-            .direct_close(&session)
+            .with_panel_settle(|| self.runtime.direct_close(&session))
             .map_err(|error| session_error("关闭页面", error))?;
         Ok(json!({
             "ok": true,
@@ -1305,7 +1343,7 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
             unreachable!("close handled above")
         };
         let kind = act.kind_name();
-        match self.runtime.direct_act(&session, act) {
+        match self.with_panel_settle(|| self.runtime.direct_act(&session, act.clone())) {
             Ok((observation, prep)) => {
                 let tab_id = self.tab_id_for(&session);
                 let mut value =
@@ -1657,5 +1695,284 @@ impl<R: AnviSupervisorRuntime, L: CollaborativeOperatorLauncher> BrowserToolBack
             }
         }
         stopped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct SettleFakeRuntime {
+        observe_failures: AtomicUsize,
+        act_failures: AtomicUsize,
+        budget_ms: u64,
+        observe_calls: AtomicUsize,
+        act_calls: AtomicUsize,
+        tab_closed: AtomicBool,
+    }
+
+    impl SettleFakeRuntime {
+        fn new(observe_failures: usize, act_failures: usize, budget_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                observe_failures: AtomicUsize::new(observe_failures),
+                act_failures: AtomicUsize::new(act_failures),
+                budget_ms,
+                observe_calls: AtomicUsize::new(0),
+                act_calls: AtomicUsize::new(0),
+                tab_closed: AtomicBool::new(false),
+            })
+        }
+
+        fn ready_observation() -> BrowserObservation {
+            BrowserObservation {
+                url: "https://example.test/page".into(),
+                title: "Example".into(),
+                text_summary: "ready".into(),
+                refs_summary: None,
+                refs: Vec::new(),
+                auth_state: anvil_browser_session::PageAuthState::None,
+                document_id: None,
+                snapshot_id: None,
+                untrusted: true,
+            }
+        }
+
+        fn ready_prep() -> crate::anvi::DirectLoginPreparation {
+            crate::anvi::DirectLoginPreparation {
+                status: None,
+                auto_filled: Vec::new(),
+                card_requested: false,
+                card_request_id: None,
+                note: None,
+            }
+        }
+
+        fn unavailable() -> SessionError {
+            SessionError::Broker(anvil_browser_session::BrokerError::Unavailable(
+                "browser pane is mounting".into(),
+            ))
+        }
+    }
+
+    impl AnviSupervisorRuntime for SettleFakeRuntime {
+        fn default_session(&self) -> BrowserSessionId {
+            BrowserSessionId::from("default")
+        }
+
+        fn start_operator(
+            &self,
+            _session: &BrowserSessionId,
+            _goal: &str,
+        ) -> Result<ActivationStarted, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn start_operator_at(
+            &self,
+            _session: &BrowserSessionId,
+            _goal: &str,
+            _url: &str,
+        ) -> Result<ActivationStarted, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn send_supervisor_command(
+            &self,
+            _session: &BrowserSessionId,
+            _command: SupervisorCommand,
+        ) -> Result<MachineOutcome, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn stop_operator(
+            &self,
+            _session: &BrowserSessionId,
+            _reason: Option<&str>,
+        ) -> Result<MachineOutcome, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn events_since(
+            &self,
+            _session: &BrowserSessionId,
+            _cursor: u64,
+            _limit: usize,
+        ) -> Result<EventBatch, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn activation_status(
+            &self,
+            _session: &BrowserSessionId,
+        ) -> Result<Option<ActivationSummary>, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn session_record(
+            &self,
+            _session: &BrowserSessionId,
+        ) -> Result<BrowserSessionRecord, SessionError> {
+            Err(SessionError::NoActiveActivation)
+        }
+
+        fn workspace_events_since(
+            &self,
+            _after_seq: u64,
+            _limit: usize,
+        ) -> Result<Vec<anvil_agent::events::AgentEvent>, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn latest_workspace_event_seq(&self) -> u64 {
+            0
+        }
+
+        fn apply_operator_event(
+            &self,
+            _session: &BrowserSessionId,
+            _event: OperatorEvent,
+        ) -> Result<MachineOutcome, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn user_supplied_credentials(
+            &self,
+            _session: &BrowserSessionId,
+            _request_id: &RequestId,
+        ) -> Result<MachineOutcome, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn collaboration_for(
+            _runtime: &Arc<Self>,
+            _session: &BrowserSessionId,
+        ) -> Arc<dyn OperatorCollaboration> {
+            unimplemented!("not used")
+        }
+
+        fn direct_open(
+            &self,
+            _session: &BrowserSessionId,
+            _url: &str,
+        ) -> Result<(OpenOutcome, crate::anvi::DirectLoginPreparation), SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn direct_observe(
+            &self,
+            _session: &BrowserSessionId,
+        ) -> Result<(BrowserObservation, crate::anvi::DirectLoginPreparation), SessionError> {
+            let call = self.observe_calls.fetch_add(1, Ordering::SeqCst);
+            if self.tab_closed.load(Ordering::SeqCst) {
+                return Err(SessionError::Broker(
+                    anvil_browser_session::BrokerError::TabClosed,
+                ));
+            }
+            if call < self.observe_failures.load(Ordering::SeqCst) {
+                return Err(Self::unavailable());
+            }
+            Ok((Self::ready_observation(), Self::ready_prep()))
+        }
+
+        fn direct_act(
+            &self,
+            _session: &BrowserSessionId,
+            _act: BrowserAct,
+        ) -> Result<(BrowserObservation, crate::anvi::DirectLoginPreparation), SessionError> {
+            let call = self.act_calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.act_failures.load(Ordering::SeqCst) {
+                return Err(Self::unavailable());
+            }
+            Ok((Self::ready_observation(), Self::ready_prep()))
+        }
+
+        fn direct_page_text(
+            &self,
+            _session: &BrowserSessionId,
+            _selector: Option<&str>,
+        ) -> Result<(PageContent, BrowserObservation, crate::anvi::DirectLoginPreparation), SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn direct_page_html(
+            &self,
+            _session: &BrowserSessionId,
+            _selector: Option<&str>,
+        ) -> Result<(PageContent, BrowserObservation, crate::anvi::DirectLoginPreparation), SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn direct_close(&self, _session: &BrowserSessionId) -> Result<bool, SessionError> {
+            unimplemented!("not used")
+        }
+
+        fn panel_settle_budget(&self) -> Duration {
+            Duration::from_millis(self.budget_ms)
+        }
+    }
+
+    struct NoopLauncher;
+
+    impl CollaborativeOperatorLauncher for NoopLauncher {
+        fn launch(
+            &self,
+            _goal: &str,
+            _control: &Receiver<Value>,
+            _progress: &mut dyn FnMut(Value),
+            _gate_open: bool,
+            _tab_id: &str,
+            _collaboration: Arc<dyn OperatorCollaboration>,
+        ) -> Result<Value, String> {
+            Err("unused".into())
+        }
+    }
+
+    fn fake_backend(runtime: Arc<SettleFakeRuntime>) -> AnviRuntimeBrowserToolBackend<SettleFakeRuntime, NoopLauncher> {
+        AnviRuntimeBrowserToolBackend::new(runtime, Arc::new(NoopLauncher))
+    }
+
+    #[test]
+    fn panel_settle_retries_unavailable_until_pane_is_ready() {
+        let runtime = SettleFakeRuntime::new(2, 1, 500);
+        let backend = fake_backend(Arc::clone(&runtime));
+        let started = Instant::now();
+        let observed = backend
+            .observe(&json!({}))
+            .expect("observe should retry until the panel is ready");
+        assert_eq!(observed["ok"], json!(true));
+        assert_eq!(runtime.observe_calls.load(Ordering::SeqCst), 3);
+        assert!(started.elapsed() < Duration::from_millis(800));
+
+        let acted = backend
+            .act(&json!({"action": "click", "selector": "#go"}))
+            .expect("act should retry only on Unavailable");
+        assert_eq!(acted["action"], json!("click"));
+        assert_eq!(runtime.act_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn panel_settle_zero_budget_and_hard_errors_fail_fast() {
+        let runtime = SettleFakeRuntime::new(5, 0, 0);
+        let backend = fake_backend(Arc::clone(&runtime));
+        let started = Instant::now();
+        let error = backend
+            .observe(&json!({}))
+            .expect_err("zero budget must not retry");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(runtime.observe_calls.load(Ordering::SeqCst), 1);
+        assert!(error.contains("浏览器面板未打开或页面暂不可用"), "{error}");
+
+        let runtime = SettleFakeRuntime::new(5, 0, 500);
+        runtime.tab_closed.store(true, Ordering::SeqCst);
+        let backend = fake_backend(Arc::clone(&runtime));
+        let started = Instant::now();
+        let error = backend
+            .observe(&json!({}))
+            .expect_err("TabClosed must not retry");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(runtime.observe_calls.load(Ordering::SeqCst), 1);
+        assert!(error.contains("页面已关闭"), "{error}");
     }
 }
